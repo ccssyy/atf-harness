@@ -2,11 +2,12 @@
  * 批㊶Q增补三 段1——放行账本单源收口（偿还 10-08 在册债：cr_r2 三连败实锚）。
  *
  * 双轴根因（本批实证）：写入方＝内核 generate_train_launch.py --record-training-release
- * 经受控执行宿主（home=execHome 轴）落账本；检查器＝train.sh 在 tmux 会话内解析
- * ${ATF_APPROVAL_LEDGER:-$HOME/...}（tmux 服务端 env 不随客户端新变量传播——旧服务端
+ * 落账本（当时经受控执行宿主、home=execHome 轴；现由 trainingRelease.ts 在「启动训练」里
+ * 调同一命令，继承本进程 env，账本取启动清单声明的路径）；检查器＝train.sh 在 tmux 会话内
+ * 解析 ${ATF_APPROVAL_LEDGER:-$HOME/...}（tmux 服务端 env 不随客户端新变量传播——旧服务端
  * HOME 为另一轴）→ 写读分轴。收口三件：
  *   ① 实例 env 统一注入 ATF_APPROVAL_LEDGER 绝对路径（deploy/instances/*.env——写入方
- *      经 scratchExec ATF_* 白名单自动透传；检查器经 trainingFace tmux 命令显式前缀注入）；
+ *      继承本进程 env；检查器经 trainingFace tmux 命令显式前缀注入）；
  *   ② 启动校验（本模块）：env 与进程 $HOME 推导不一致 → 启动即告警（日志明示两路径，
  *      杜绝静默分轴）；env 显式配置而目录不可写 → fail-fast（atf-tools apply 抛错拒绝启动）；
  *   ③ train.sh 生成面审计注释（appendLedgerAuditComment）：harness 启动前把生效路径写入

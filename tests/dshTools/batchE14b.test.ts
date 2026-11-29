@@ -43,10 +43,10 @@ const toolOf = (ctx: { get(service: string): unknown }): DshToolLike =>
   ({ name: "atf_pipeline_stage", execute: (buildPipelineTool(ctx, `node ${join(import.meta.url.replace("file://", ""), "..", "..", "..", "tests", "fixtures", "mock_pipeline_argv.mjs")}`, 30_000) as unknown as DshToolLike).execute });
 
 describe("A-E14b——training_prep base_model_path 参数面（卡前快败）", () => {
-  it("缺参 → base_model_path_missing 指路 ATF_MODEL_ROOT＋清单；审批零触达", async () => {
+  it("带单据类型（只给这一类做准备）缺参 → base_model_path_missing 指路 ATF_MODEL_ROOT＋清单；审批零触达", async () => {
     const approvals: string[] = [];
     const result = (await toolOf(approvalCtx(approvals)).execute(
-      { stage: "training_prep", run_id: "e14b-a", workspace_path: tempRoot() },
+      { stage: "training_prep", run_id: "e14b-a", workspace_path: tempRoot(), doc_type: "invoice" },
       fakeExec,
     )) as Record<string, unknown>;
     expect(result["ok"]).toBe(false);
@@ -54,6 +54,12 @@ describe("A-E14b——training_prep base_model_path 参数面（卡前快败）"
     expect(String(result["note"])).toContain("ATF_MODEL_ROOT");
     expect(String(result["note"])).toContain("不可当路径用");
     expect(approvals).toHaveLength(0); // 不触审批面板
+    // 不带单据类型＝装配：豁免基模型必填（基模型由内核盘上再水合）；任务里没有数据时拦在装配前检查
+    const assembling = (await toolOf(approvalCtx(approvals)).execute(
+      { stage: "training_prep", run_id: "e14b-a2", workspace_path: tempRoot() },
+      fakeExec,
+    )) as Record<string, unknown>;
+    expect(assembling["error"]).toBe("assemble_slots_missing");
   });
   it("传家族名（qwen3_vl）→ harness 层 base_model_path_not_absolute；审批零触达", async () => {
     const approvals: string[] = [];

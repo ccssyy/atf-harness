@@ -120,7 +120,7 @@ export const FLAG_BY_PARAM: Readonly<Record<string, string>> = {
   // 并随段 argv 下传（re-pin b10 后快照已含该声明面——豁免同步退役）
   training_overrides: "--training-overrides",
   // E8·H1：training_prep 段装配旗标（内核 b12 walkthrough 声明面 store_true；显式给，
-  // 或没带 doc_type 时自动给——与 --doc-type 的互斥由内核裁决、harness 如实透传）
+  // 或没带 doc-type 时自动给——与 --doc-type 互斥，显式装配时不下传 doc-type）
   assemble: "--assemble",
   // E8·H2 配套：基模型家族全局参数（内核缺省 qwen3_vl；显式给才追加）
   base_model_family: "--base-model-family",

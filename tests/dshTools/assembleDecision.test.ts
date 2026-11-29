@@ -54,13 +54,18 @@ describe("D3 assembleDecisionOf（装配判定）", () => {
 const MOCK_PIPELINE_PARAMS = join(import.meta.dirname, "..", "fixtures", "mock_pipeline_params.mjs");
 
 /** 走一次训练准备段，取替身段命令收到的参数与回执。 */
-const trainingPrep = async (root: string, runId: string, args: Record<string, unknown>): Promise<{ argv: string[]; receipt: Record<string, unknown> }> => {
+const trainingPrep = async (
+  root: string,
+  runId: string,
+  args: Record<string, unknown>,
+  opts: { withoutBaseModel?: boolean } = {},
+): Promise<{ argv: string[]; receipt: Record<string, unknown> }> => {
   const ctx = { get: () => undefined };
   const tool = buildPipelineTool(ctx, `node ${MOCK_PIPELINE_PARAMS}`, 30_000) as unknown as {
     execute: (args: unknown, exec: unknown) => Promise<Record<string, unknown>>;
   };
   const receipt = await tool.execute(
-    { stage: "training_prep", run_id: runId, workspace_path: root, base_model_path: join(root, "models", "fake"), ...args },
+    { stage: "training_prep", run_id: runId, workspace_path: root, ...(opts.withoutBaseModel ? {} : { base_model_path: join(root, "models", "fake") }), ...args },
     { callId: "assemble-decision" },
   );
   return { argv: (receipt["summary"] as { argv?: string[] } | undefined)?.argv ?? [], receipt };
@@ -89,14 +94,41 @@ describe("L-修8 带了单据类型就不自动装配（带类型＝给这一类
     expect(receipt["assemble_auto"]).toBe("no_doc_type");
   });
 
-  it("显式 assemble=true 与 doc_type 同在 → 两个参数都如实下传（互斥由内核裁决，本工具不吞参数）", async () => {
+  it("显式 assemble=true 与 doc_type 同在 → 只下传 --assemble（单据类型被忽略，E8·H1 互斥），回执如实标注已忽略", async () => {
     const root = tempRoot();
     withAssemblableRun(root, "two-docs", { pl: 1, swb: 1 });
     const { argv, receipt } = await trainingPrep(root, "two-docs", { assemble: true, doc_type: "swb" });
     expect(argv, `实际下传：${JSON.stringify(argv)}`).toContain("--assemble");
-    expect(argv, `实际下传：${JSON.stringify(argv)}`).toContain("--doc-type");
-    expect(argv[argv.indexOf("--doc-type") + 1]).toBe("swb");
+    expect(argv, `实际下传：${JSON.stringify(argv)}`).not.toContain("--doc-type"); // 装配按槽位枚举，不按单类执行
     expect(receipt["assemble_auto"]).toBe("explicit_on");
+    expect(receipt["assemble_effective"]).toBe(true);
+    expect(receipt["doc_type_ignored"]).toBe("本次显式装配，已忽略单据类型 swb"); // 不静默丢参数
+    // 没给单据类型的装配：回执不出这条标注
+    const plain = await trainingPrep(root, "two-docs", { assemble: true });
+    expect(plain.receipt["assemble_effective"]).toBe(true);
+    expect(plain.receipt["doc_type_ignored"]).toBeUndefined();
+    const auto = await trainingPrep(root, "two-docs", {});
+    expect(auto.receipt["assemble_effective"]).toBe(true);
+    expect(auto.receipt["doc_type_ignored"]).toBeUndefined();
+  });
+});
+
+describe("基模型必填的豁免按本次是否装配（显式 assemble=true，或不带单据类型的自动装配）", () => {
+  it("不带单据类型、不带 base_model_path → 照常装配，argv 不含 --base-model（基模型由内核盘上再水合）", async () => {
+    const root = tempRoot();
+    withAssemblableRun(root, "assemble-no-base", { pl: 1 });
+    const { argv, receipt } = await trainingPrep(root, "assemble-no-base", {}, { withoutBaseModel: true });
+    expect(receipt["error"], JSON.stringify(receipt)).toBeUndefined();
+    expect(argv).toContain("--assemble");
+    expect(argv).not.toContain("--base-model");
+    expect(argv).not.toContain("--doc-type");
+  });
+
+  it("带了单据类型（只给这一类做准备）、不带 base_model_path → 仍必填：base_model_path_missing", async () => {
+    const root = tempRoot();
+    withAssemblableRun(root, "typed-no-base", { pl: 1 });
+    const { receipt } = await trainingPrep(root, "typed-no-base", { doc_type: "pl" }, { withoutBaseModel: true });
+    expect(receipt["error"]).toBe("base_model_path_missing");
   });
 });
 

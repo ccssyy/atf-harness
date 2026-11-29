@@ -44,7 +44,7 @@ import { editsFromFormAnswers, formAskQuestion, type ChoiceAskQuestion, type For
 import { appendAskFailureDiagnostic } from "./askDiagnostics.js";
 import { appendSegmentFact } from "@atf/dsh-atf-core";
 import {
-  latestCheckpointOf, readTrainingExitCode, readTrainingStartedAt, writeTrainingCompletion, writeTrainingStartedAt,
+  latestCheckpointOf, readTrainingExitCode, readTrainingStartedAt, recordFirstLaunchAt, writeTrainingCompletion, writeTrainingStartedAt,
 } from "@atf/dsh-atf-core";
 import { appendNotification } from "@atf/dsh-atf-core";
 import { appendBinding, readNumTrainEpochs, writeProgress } from "@atf/dsh-atf-core";
@@ -337,7 +337,7 @@ export const bindToolRunSuccess = (exec: unknown, runId: string, workspace: stri
 /** 批㊶-P1 S3：同 run_id 双启请示闸（防御纵深）——作用域会话在场＝同 run 已有训练会话，
  *  经请示卡（DSH user-questions——ask_user_for_input 通道）问用户是否清旧重启；确认词
  *  恰为 `yes` 才放行，取消（ASK_CANCELLED）/其他应答/服务缺失一律拒绝（fail-closed——
- *  不静默双启不静默清场）。审批≠请示：danger 卡已过≠同意丢旧现场，重启须显式二次确认。 */
+ *  不静默双启不静默清场）。审批≠请示：启动确认卡已确认≠同意丢旧现场，重启须显式二次确认。 */
 export const confirmDoubleLaunch = async (
   ctx: { get(service: string): unknown },
   exec: { agent?: unknown; callId?: string; signal?: unknown },
@@ -796,7 +796,7 @@ export const checkModelPublishPrereq = (runDir: string): ModelPublishCheck => {
   return { ok: true, four_set_ready: true };
 };
 
-/** danger 卡端口冲突文案（根因上卡面——撞前知道）。 */
+/** 启动确认卡上的端口冲突附注（根因上卡面——撞前知道）。 */
 export function formatPortConflictNote(port: number, occupant: PortOccupant): string {
   const who = occupant.pid > 0
     ? `进程 ${occupant.pid}(${(occupant.cmdline || occupant.name || "未知").slice(0, 120)})`
@@ -1069,7 +1069,8 @@ export function renderTaskCardText(value: TrainingStatusValue): string | null {
   ].join("\n");
 }
 
-/** atf_run_training（action: start/status）——danger 必确认。B3 起带终态回流（D5）。 */
+/** atf_run_training（action: start/status）——启动确认卡必确认（有人值守；无人值守档由 agent 决定并记账）。
+ *  B3 起带终态回流（D5）。 */
 export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg: TrainingToolsConfig): ReturnType<typeof defineTool> =>
   instrumentTrainOutcome(defineTool({
     name: "atf_run_training",
@@ -1281,7 +1282,8 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
           },
         });
       }
-      // —— start：路径校验 → 预启动报告 → 模型复核 → 端口预检 → danger 必确认 → DRY_RUN 校验 → 启动 ——
+      // —— start：路径校验 → 启动前报告在场 → 训练配置在场 → 模型复核 → 端口预检 → 启动确认卡 → DRY_RUN 校验
+      //    → 方案确认值对账 → 显卡排队 → 双启请示 → 登记放行记录 → 启动 ——
       // 路径校验（审批前四项检查之首）：train_sh 必须绝对路径，且位于 run 树（runsRoot）或本
       // run 目录内（run_tree_escape）；相对路径一律拒（cwd 不可依赖）。确认前不执行模型指定的脚本。
       if (!isAbsolute(args.train_sh)) {
@@ -1445,7 +1447,7 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
         // 批㊶-W F6 ③：整组判定所需卡数＝train.sh NPROC_PER_NODE ＞ 确认快照 nproc ＞ 1（保守）
         requiredCards = Math.max(1, Number.parseInt(reconcile.extracted["nproc_per_node"] ?? confirmedBaseline["nproc_per_node"] ?? "1", 10) || 1);
       }
-      // 批㊶-K 项 1：GPU 排队编排（真跑 danger 放行后入队——批㊶-W F6 四合一：整组 nproc 卡
+      // 批㊶-K 项 1：GPU 排队编排（确认之后、登记放行之前入队——批㊶-W F6 四合一：整组 nproc 卡
       // 空闲判定＋compute-apps 归属＋快速二次确认；命中→琥珀再确认卡人工放行（真跑守门不变）；
       // 无超时；编排器零启动调用。env ATF_GPU_POLL_MS 可配，缺省 30s）
       const gpuPollMs = gpuQueuePollMsFromEnv(process.env);
@@ -1556,6 +1558,8 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
           how_to_fix: releaseFailureFixesOf(release.reason),
         });
       }
+      // 首次放行时间（launch-kpi.json 的 first_launch_at——首写固定，重复启动不覆盖；写失败不阻塞启动）
+      recordFirstLaunchAt(runDir, new Date().toISOString());
       try { execSync(tmuxCommand(`kill-session -t ${sessionName} 2>/dev/null`)); } catch { /* 无旧会话 */ }
       // D50：spawn 面两件——started.at（completion.started 数据源）＋tmux 尾声真退出码捕获
       // （tee 管道下 $?＝tee 的；PIPESTATUS[0] 才是 train.sh 的）→ training/exit.code

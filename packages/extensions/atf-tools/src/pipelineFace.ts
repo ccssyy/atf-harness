@@ -60,11 +60,11 @@
  *   命令面（段模式）：--workspace 必填／--stage 取段闭集之一／--run-id 建议显式／
  *   --source-root 仅 register 必填其余可省／--base-model 仅 training_prep（本地模型目录
  *   绝对路径；K-E14a 拆分后渲染位吃 --base-model-family，内核段模式另有盘上只读再水合，
- *   harness 案 a＝必填显式值卡前快败；E8 起 assemble 模式豁免——run 级装配由内核
- *   再水合单源，恢复不了内核 blocked 指路）／--assemble 仅 training_prep（E8 store_true：
+ *   harness 案 a＝必填显式值卡前快败；本次装配时豁免——装配的 base-model 由内核盘上
+ *   只读再水合单源，恢复不了内核 blocked 指路）／--assemble 仅 training_prep（E8 store_true：
  *   枚举单据槽位合并＋生成训练数据、迭代配置与启动件；显式给，或没带 --doc-type 时自动
- *   给——带了 --doc-type 即只给这一类做准备、不装配；与 --doc-type 的互斥由内核裁决，
- *   本工具如实透传不代为丢弃）／--base-model-family 全局（内核缺省 qwen3_vl
+ *   给——带了 --doc-type 即只给这一类做准备、不装配；显式 --assemble 与 --doc-type 互斥，
+ *   显式装配时不传 --doc-type，回执标注已忽略）／--base-model-family 全局（内核缺省 qwen3_vl
  *   不下传；显式给且非空才追加——渲染口径用）／--auto-style-cluster 仅 family_split（三态
  *   auto|on|off，缺省 auto；其它段不下传不报错）／--grouping-preset 仅 experiment_setup
  *   （A|B，缺省 B；未给不下传——按内核缺省处理，D89）／--negative-ratio-target 仅
@@ -2238,6 +2238,9 @@ export const labelQcResumeHintOf = (stage: string, code: number | null): Record<
  * 自动装配，带类型的那一次会同时下传 --doc-type 与 --assemble，内核见到两者同在即报
  * 互斥；那一本该是「给这一类准备」的调用也变成了装配。
  *
+ * 显式 assemble=true 恒装配（E8·H1）：装配按槽位枚举、不按单类执行，此时 doc_type 与之
+ * 互斥——本工具不下传它，并在回执里如实标注已忽略（不静默丢参数）。
+ *
  * @param requested - 工具参数 assemble（显式值；undefined＝未给）。
  * @param docTypeProvided - 工具参数 doc_type 是否给了非空值。
  * @returns assemble＝是否装配；source＝判定来源（显式开／显式关／没给单据类型／给了单据类型）。
@@ -2310,13 +2313,15 @@ export const applyOversample = (
   return { ok: true, text: `${out.join("\n")}\n`, changed: true, final_rows: out.length };
 };
 
-/** 倍率账读侧（启动确认卡用）：任务目录里有账＝账里的单据清单、各类行数×倍率与随机种子；
- *  没有账或账不可读＝null（卡上不出训练数据那一段）。 */
+/** 倍率账读侧：任务目录里有账＝账里的倍率对象、随机种子、单据清单与各类行数×倍率；没有账
+ *  或账不可读＝null。两个消费方——启动确认卡据此出训练数据那一段；训练方案卡确认后自动
+ *  重触发训练准备时把倍率与种子原样带回（不带倍率重跑装配会把倍率重置）。 */
 /** 装配落点候选链里首个在场的子目录（合并数据、合并账与倍率账都并列在这里）；两处皆无＝null。 */
 const assembledVariantsRootOf = (runDir: string, markerFile: string): string | null =>
   runSubdirCandidates(runDir, "prep/variants").find((candidate) => existsSync(join(candidate, markerFile))) ?? null;
 
 export const readOversampleNote = (runDir: string): {
+  ratios: Record<string, number>;
   seed: number;
   classes: Array<{ doc_type: string; source_rows: number; ratio: number; final_rows: number }>;
   merged_rows: number;
@@ -2326,12 +2331,14 @@ export const readOversampleNote = (runDir: string): {
   if (notePath === null) return null;
   try {
     const note = JSON.parse(readFileSync(join(notePath, OVERSAMPLE_NOTE_FILENAME), "utf8")) as {
+      ratios?: unknown;
       seed?: unknown;
       classes?: Array<{ doc_type?: unknown; source_rows?: unknown; ratio?: unknown; final_rows?: unknown }>;
       merged?: { row_count?: unknown };
     };
     if (!Array.isArray(note.classes) || note.classes.length === 0) return null;
     return {
+      ratios: Object.fromEntries(Object.entries(note.ratios ?? {}).filter((entry): entry is [string, number] => typeof entry[1] === "number")),
       seed: typeof note.seed === "number" ? note.seed : 0,
       classes: note.classes.map((entry) => ({
         doc_type: String(entry?.doc_type ?? ""),
@@ -2727,8 +2734,8 @@ export const buildPipelineTool = (
           "候选=agent 判读产物（按段一回执导出的候选工单生产：workorder_digest 原样抄回+23 键闭集）。" +
           "工单落点见 contract 段首跑回执（candidate_workorder）。",
       },
-      base_model_path: { type: "string", description: "本地模型目录绝对路径（含 config.json）；模型家族名（如 qwen3_vl）不可当路径用（training_prep 段必填，其它段忽略；assemble=true 时豁免——内核盘上再水合单源，恢复不了内核 blocked 指路）" },
-      assemble: { type: "boolean", description: "装配（仅 training_prep 段有效，其它段忽略）：下传 --assemble——内核枚举 run 的单据槽位（prep/variants/<doc>/）合并生成训练数据、迭代配置与启动件。训练流程：每类各准备一次（带 doc_type）→ 最后不带 doc_type 再跑一次完成装配并生成启动件。不给本参时：没带 doc_type＝装配（回执 assemble_auto=no_doc_type）；带了 doc_type＝只给这一类做准备、不装配（assemble_auto=doc_type_given）。与 doc_type 的互斥由内核裁决（同传会被内核拒绝，本工具不代为丢弃任一参数）——要装配就不要传 doc_type；回执的 launch_artifacts 恒说明启动件是否已生成" },
+      base_model_path: { type: "string", description: "本地模型目录绝对路径（含 config.json）；模型家族名（如 qwen3_vl）不可当路径用（training_prep 段必填，其它段忽略；本次装配时豁免——不带 doc_type 或显式 assemble=true：装配的基模型由内核盘上再水合，恢复不了内核 blocked 指路）" },
+      assemble: { type: "boolean", description: "装配（仅 training_prep 段有效，其它段忽略）：下传 --assemble——内核枚举 run 的单据槽位（prep/variants/<doc>/）合并生成训练数据、迭代配置与启动件。训练流程：每类各准备一次（带 doc_type）→ 最后不带 doc_type 再跑一次完成装配并生成启动件。不给本参时：没带 doc_type＝装配（回执 assemble_auto=no_doc_type）；带了 doc_type＝只给这一类做准备、不装配（assemble_auto=doc_type_given）。与 doc_type 互斥：显式给 true 时不下传 doc_type（给了也在回执里标注已忽略）；回执的 launch_artifacts 恒说明启动件是否已生成" },
       base_model_family: { type: "string", description: "基模型家族标识（内核全局参数，渲染口径用，缺省 qwen3_vl 不下传；显式给且非空才追加）" },
       auto_style_cluster: {
         type: "string",
@@ -3132,6 +3139,7 @@ export const buildPipelineTool = (
             },
           },
           launch_next: { type: "string", description: "启动件缺席时的修复指引（training_prep 段且未产启动件时）" },
+          doc_type_ignored: { type: "string", description: "显式装配（assemble=true）时忽略了所给的单据类型——如实标注，不静默（training_prep 段）" },
           output_dir: { type: "string", description: "训练输出目录终值（training_prep 段）" },
           output_dir_source: { type: "string", description: "输出目录来源（iteration-config 实值/内核布局预期）" },
           visible_devices: { oneOf: [{ type: "string" }, { type: "null" }], description: "卡位终值（training_prep 段——空＝null 即走 deploy 缺省）" },
@@ -3219,12 +3227,23 @@ export const buildPipelineTool = (
       // 指路 ATF_MODEL_ROOT 清单；不触审批面板）；其它段忽略该参（不报错、不下传）。
       // harness 只查非空与绝对路径（家族名形态在此 fail-closed，不等内核 exit 2）——
       // 路径是否合法（目录在位/config.json 在场）＝内核闸单源，harness 不复制。
-      // E8（H1）：assemble 模式豁免必填——run 级联合装配的 base-model 由内核盘上只读
-      // 再水合单源（experiment-config/iteration-config/launch argv 三源），恢复不了内核
-      // blocked 指路；harness 不复制再水合（禁第二套水合面）。
-      const assembleMode = args.stage === "training_prep" && args.assemble === true;
-      const needsBaseModel = args.stage === "training_prep" && !assembleMode;
+      // 装配判定只看参数（显式 assemble、有没有带单据类型），先在这里算出——基模型必填的
+      // 豁免、doc_type 是否下传、回执与下方装配前检查同用这一份结论。
+      const docTypeGiven =
+        typeof args.doc_type === "string" && args.doc_type.trim() !== "";
+      const assembleDecision =
+        args.stage === "training_prep"
+          ? assembleDecisionOf(args.assemble, docTypeGiven)
+          // 非 training_prep 段恒不装配（来源值不进回执——下方 training_prep 分支才带两键）
+          : { assemble: false, source: "doc_type_given" as const };
+      // 本次装配时豁免必填（显式 assemble=true，或不带 doc_type 的自动装配）：装配的 base-model
+      // 由内核盘上只读再水合单源（experiment-config/iteration-config/launch argv 三源），
+      // 恢复不了内核 blocked 指路；harness 不复制再水合（禁第二套水合面）。
+      const needsBaseModel = args.stage === "training_prep" && !assembleDecision.assemble;
       const baseModelPath = typeof args.base_model_path === "string" ? args.base_model_path.trim() : "";
+      // 本次是否显式下传基模型（给了路径就下传，不论装配与否）——argv 与回执的对账来源同用这一判据；
+      // 不能借用必填标志：装配豁免必填，但给了路径仍是显式下传
+      const baseModelPassedDown = args.stage === "training_prep" && baseModelPath !== "";
       if (needsBaseModel && baseModelPath === "") {
         return asToolValue({ ok: false, stage: args.stage, run_id: args.run_id, error: "base_model_path_missing", note: baseModelPathGuidance() });
       }
@@ -3262,15 +3281,6 @@ export const buildPipelineTool = (
         return asToolValue({ ok: false, stage: args.stage, run_id: args.run_id, error: resolvedRun.error, note: resolvedRun.note });
       }
       const runDir = resolvedRun.runDir;
-      // D3：装配判定（显式 assemble 优先；未给时看有没有带单据类型——不带＝装配，带了＝只给
-      // 这一类做准备）。argv 与回执同用这一份结论，避免"装配了但回执说没装配"。
-      const docTypeGiven =
-        typeof args.doc_type === "string" && args.doc_type.trim() !== "";
-      const assembleDecision =
-        args.stage === "training_prep"
-          ? assembleDecisionOf(args.assemble, docTypeGiven)
-          // 非 training_prep 段恒不装配（来源值不进回执——下方 training_prep 分支才带两键）
-          : { assemble: false, source: "doc_type_given" as const };
       // 本次要装配：装配之前先过装配前检查（槽位、已登记与已备一致、数据非空、倍率键集）——
       // 拦住就不跑内核，不留下半截产物。不装配时方案只留「有没有给倍率」，回执说明用。
       let assemblePlan: AssemblePlan = { ratios: assembleParams.ratios, effectiveRatios: {}, slotRows: [] };
@@ -3855,11 +3865,9 @@ let visualSummary: Record<string, unknown> | undefined;
       // 显式给的基模型一律下传（assemble 模式亦然）：再水合只是「没给」时的兜底，
       // 不能把用户显式值静默丢掉（不静默原则——丢了就是 blocked 与卡上填值不符）。
       // 只有训练准备段接受 --base-model（其它段内核不声明该参数，传了会被 argparse 拒）。
-      // 段内：非 assemble 必传（上方已校验非空）；assemble 形态此前被 needsBaseModel 判成
+      // 段内：不装配时必传（上方已校验非空）；装配形态此前被 needsBaseModel 判成
       // 「不需要」而把显式值一起丢掉——真机事故：卡上填了基模型、系统报「路径未提供」。
-      if (args.stage === "training_prep" && (needsBaseModel || baseModelPath !== "")) {
-        argv.push("--base-model", baseModelPath);
-      }
+      if (baseModelPassedDown) argv.push("--base-model", baseModelPath);
       if (args.stage === "register") {
         const clustersSource = typeof args.style_clusters_source === "string"
           ? args.style_clusters_source.trim()
@@ -3959,10 +3967,11 @@ let visualSummary: Record<string, unknown> | undefined;
       if (args.stage === "family_split" && args.merge_small_clusters === true) argv.push("--merge-small-clusters");
       // D82：单据类型三件透传（给才追加、trim 后非空才上线，缺省不上送——内核自行推断，
       // doc_type 推断不出即 blocked；各段均有效）。与上方段特定追加逻辑并存，零触碰其语义。
-      // 与 --assemble 的互斥由内核裁决、如实透传：显式给了 doc_type 就下传，本工具不替模型
-      // 吞参数（装配时不要传 doc_type——见 assemble 参数说明）。
+      // E8·H1：显式装配（assemble=true）与 doc_type 互斥（内核 argparse 同裁）——装配按槽位
+      // 枚举、不按单类执行，显式装配时 doc_type 一律不下传，回执如实标注已忽略（不静默）。
       const docType = typeof args.doc_type === "string" ? args.doc_type.trim() : "";
-      if (docType !== "") argv.push("--doc-type", docType);
+      const docTypeIgnored = assembleDecision.source === "explicit_on" && docType !== "";
+      if (docType !== "" && !docTypeIgnored) argv.push("--doc-type", docType);
       // A2 lane 退役+A5 显式捆绑:lane_suffix argv 通道退役（内核 argparse 已删该旗标,
       // 真传必报 unrecognized——跨仓断裂修复）;--unit-bindings 显式声明通道接管
       const unitBindings = args.unit_bindings;
@@ -4398,6 +4407,7 @@ let visualSummary: Record<string, unknown> | undefined;
               return {
                 assemble_auto: assembleDecision.source,
                 assemble_effective: assembleDecision.assemble,
+                ...(docTypeIgnored ? { doc_type_ignored: `本次显式装配，已忽略单据类型 ${docType}` } : {}),
                 launch_artifacts: artifacts,
                 ...(artifacts.present || !(result.code === 0)
                   ? {}
@@ -4432,7 +4442,7 @@ let visualSummary: Record<string, unknown> | undefined;
             ? { io_projection: (summary as Record<string, unknown>)["io_projection"] }
             : {}),
         // A-E14b：base_model 对账值（explicit＝显式下传优先；对端摘要携带 source 时透传）
-        ...(baseModelSourceOf(needsBaseModel, summary) !== undefined ? { base_model_source: baseModelSourceOf(needsBaseModel, summary) } : {}),
+        ...(baseModelSourceOf(baseModelPassedDown, summary) !== undefined ? { base_model_source: baseModelSourceOf(baseModelPassedDown, summary) } : {}),
         // D89：分组方案标注（仅 experiment_setup 段）——「缺省不静默」：显式给标注 explicit，
         // 未给标 undeclared——内核无内置预设，分组唯一来源是 field-config 的 group 键
         // （可见、可对账；其它段不加两键）

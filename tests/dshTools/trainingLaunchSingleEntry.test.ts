@@ -25,7 +25,7 @@ import { join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildRunTrainingTool } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 import { buildPipelineTool, OVERSAMPLE_NOTE_FILENAME } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
-import { releaseSubjectShaOf, resolveLaunchSessionName, trainingSessionBase } from "@atf/dsh-atf-core";
+import { readLaunchKpi, releaseSubjectShaOf, resolveLaunchSessionName, trainingSessionBase } from "@atf/dsh-atf-core";
 import type { awaitGpuWindow } from "../../packages/extensions/atf-tools/src/gpuQueueFace.js";
 import { launchConfirmCtx, readReleaseLedger, withAssemblableRun, writeStubKernel, type StubAskQuestion } from "../fixtures/trainingLaunchStub.js";
 import { guardTrainingLock } from "../fixtures/trainingLock.js";
@@ -215,6 +215,8 @@ describe("L-基1／L-基2——启动训练先写放行记录；找不到训练�
     expect(String(rows[0]?.["note"])).toBe("用户在启动训练的确认卡上确认"); // 备注是 harness 写死的那句
     expect(execLogOf(f)).toEqual(["1", "0"]); // 确认之后的校验遍＋登记之后的真跑遍，各恰一次
     expect((result["release"] as Record<string, unknown>).result).toBe("recorded");
+    // 首次放行时间进了 KPI（launch-kpi.json）——登记放行记录成功之后写
+    expect(typeof readLaunchKpi(f.runDir)?.first_launch_at).toBe("string");
   });
 
   it("L-基2 任务目录里没有训练配置 → 不执行启动脚本、不写放行记录，回执带两条改法", async () => {
@@ -266,6 +268,7 @@ describe("L-修1——写放行记录：登记在所有启动前检查之后，�
     expect(Array.isArray(fixes) && (fixes as string[]).length).toBeGreaterThanOrEqual(2);
     expect(execLogOf(f)).toEqual(["1"]); // 只有确认后的校验遍——没进 tmux
     expect(tmuxAbsent()).toBe(true);
+    expect(readLaunchKpi(f.runDir)).toBeNull(); // 放行记录没写成——首次放行时间也不写
   });
 
   it("L-修1 训练配置与启动清单里的指纹不一致 → 不启动、不写记录", async () => {
@@ -300,6 +303,8 @@ describe("L-修1——写放行记录：登记在所有启动前检查之后，�
     expect(noteOf(first)).toContain("已新登记");
     expect(noteOf(first)).toContain("用户在确认卡上确认");
     expect(readReleaseLedger(f.ledger)).toHaveLength(1);
+    const firstLaunchAt = readLaunchKpi(f.runDir)?.first_launch_at;
+    expect(typeof firstLaunchAt).toBe("string");
     // 首轮替身脚本约 4 秒后自退——等会话消失再重推（否则落进双启闸）
     await awaitSessionGone();
     expect(tmuxAbsent()).toBe(true);
@@ -311,6 +316,7 @@ describe("L-修1——写放行记录：登记在所有启动前检查之后，�
     expect(second["release"]).toMatchObject({ result: "already_recorded", decided_by: "user" });
     expect(noteOf(second)).toContain("沿用既有");
     expect(execLogOf(f)).toEqual(["1", "0"]);
+    expect(readLaunchKpi(f.runDir)?.first_launch_at).toBe(firstLaunchAt); // 首写固定——重复启动不覆盖
   });
 });
 

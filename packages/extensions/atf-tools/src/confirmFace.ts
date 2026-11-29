@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { buildConfigConfirmFields, saveConfigSnapshot, renderTokenBudgetRows, pixelPairViolationOf, READONLY_CONFIG_KEYS, configFieldPlaceholderOf, configBlockOf, configChoiceValuesOf } from "@atf/dsh-atf-core";
-import { buildPipelineTool } from "./pipelineFace.js";
+import { buildPipelineTool, readOversampleNote } from "./pipelineFace.js";
 
 /** 卡面字段（buildConfigConfirmFields 返回形态——本地结构类型；批㊶-Q 增第四态 agent_recommend，
  *  仅全自动档采纳 agent 参数推荐时由本文件后处理标注，buildConfigConfirmFields 不产出该态）。
@@ -595,13 +595,18 @@ export const trainingPrepAutoOf = (result: Record<string, unknown>): { ok: boole
 /** 三期批 1a：确认落账后自动重触发 training_prep 段（T7 时序硬规则下移——确认的新值
  *  即时进 iteration-config 与启动件,确认后不存在「旧参数产物」状态;失败不遮蔽确认成功,
  *  回执 training_prep_auto 如实投影并带显式重调指引）。innerCtx 里对 atf_pipeline_stage 的
- *  审批请求直通（确认刚完成的段重触发不再弹审批）。 */
+ *  审批请求直通（确认刚完成的段重触发不再弹审批）。
+ *
+ * 不带 doc_type 的 training_prep 即装配,所以任务目录里已有倍率账（harness-oversample.json）
+ * 时要把账里的倍率与种子原样带上——不带倍率重跑装配会把合并数据重置成未加倍率的状态,
+ * 用户在确认卡上看到过的倍率不能被一次自动重跑悄悄重置。没有倍率账就不带。 */
 export const autoRetriggerTrainingPrep = async (
   deps: ConfirmDeps,
   ctx: { get(service: string): unknown },
   exec: unknown,
   runId: string,
   workspacePath: string | undefined,
+  runDir: string,
 ): Promise<{ ok: boolean; note: string } | { skipped: string }> => {
   if (deps.pipeline === undefined) {
     return { skipped: "pipeline 未装配（非生产装配形态）——快照已落盘。改法一:显式调 atf_pipeline_stage(stage=training_prep) 刷新启动件;改法二:核对装配面——生产 index.ts 装配 buildConfirmTools 必传 pipeline(与段工具同源 pipelineCommand)" };
@@ -622,9 +627,15 @@ export const autoRetriggerTrainingPrep = async (
   const innerPipeline = buildPipelineTool(innerCtx, deps.pipeline.command, deps.pipeline.timeoutMs) as {
     execute: (args: Record<string, unknown>, exec: unknown) => Promise<Record<string, unknown>>;
   };
+  const oversampleNote = readOversampleNote(runDir);
   try {
     const result = await innerPipeline.execute(
-      { stage: "training_prep", run_id: runId, ...(workspacePath !== undefined ? { workspace_path: workspacePath } : {}) },
+      {
+        stage: "training_prep",
+        run_id: runId,
+        ...(workspacePath !== undefined ? { workspace_path: workspacePath } : {}),
+        ...(oversampleNote !== null ? { oversample: oversampleNote.ratios, seed: oversampleNote.seed } : {}),
+      },
       exec,
     );
     return trainingPrepAutoOf(result);
@@ -1231,7 +1242,7 @@ export const buildConfirmTools = (deps: ConfirmDeps): unknown[] => {
         if (sessionIdAuto !== undefined) appendBinding(runDir, sessionIdAuto);
         injectBashRunWorkspace(runDir); // 批㊶-S1 门2修复：围栏可写根随 run 切换更新
         // 三期批 1a：确认即自动重触发 training_prep（T7 时序下移机制）
-        const trainingPrepAuto = await autoRetriggerTrainingPrep(deps, ctx, exec, args.run_id, typeof args.workspace_path === "string" ? args.workspace_path : undefined);
+        const trainingPrepAuto = await autoRetriggerTrainingPrep(deps, ctx, exec, args.run_id, typeof args.workspace_path === "string" ? args.workspace_path : undefined, runDir);
         return asToolValue({
           ok: true,
           run_id: args.run_id,
@@ -1443,7 +1454,7 @@ export const buildConfirmTools = (deps: ConfirmDeps): unknown[] => {
       if (sessionIdCfg !== undefined) appendBinding(runDir, sessionIdCfg);
       injectBashRunWorkspace(runDir); // 批㊶-S1 门2修复
       // 三期批 1a：确认即自动重触发 training_prep（T7 时序下移机制）
-      const trainingPrepAuto = await autoRetriggerTrainingPrep(deps, ctx, exec, args.run_id, typeof args.workspace_path === "string" ? args.workspace_path : undefined);
+      const trainingPrepAuto = await autoRetriggerTrainingPrep(deps, ctx, exec, args.run_id, typeof args.workspace_path === "string" ? args.workspace_path : undefined, runDir);
       return asToolValue({ ok: true, run_id: args.run_id, run_dir: runDir, run_dir_source: runDirSource, confirmed: true, fields, snapshot: "runtime/webui/config-snapshot.json", training_prep_auto: trainingPrepAuto, ...(preflightNote !== undefined ? { preflight: preflightNote } : {}), ...(amendNote !== undefined ? { amend: amendNote } : {}) });
     },
   });
