@@ -246,6 +246,8 @@ describe("投影面护栏：MODEL_TOOL_NAMES ⊆ 契约定义单源（G5 后=TOO
     expect(MODEL_TOOL_NAMES).toContain("atf_label_qc_resolve");
     // G5（2026-11-22）：MCP 化模型面全量投影——10→14（fact_scan/data_admission_request/
     // preparation_propose/style_cluster_execute 四件经 MCP tools/list 进 DSH 面）
-    expect(MODEL_TOOL_NAMES).toHaveLength(11);
+    // 2026-11-29：训练编排执行点（atf_launch_execute）退役——模型面上能启动训练的只剩
+    // atf_run_training，桥接面不再列它 → 11→10
+    expect(MODEL_TOOL_NAMES).toHaveLength(10);
   });
 });

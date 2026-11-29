@@ -4,7 +4,8 @@
  * 机器半对账：跑与清单同一份扫描逻辑（execEntryScan.ts），与
  * tests/dshTools/execEntryInventory.json 的 machine.files 逐字比对——
  * 新增子进程调用点没登记 → 红并指出文件；调用点已删/改名（清单里多了）→ 红提示更新。
- * 九入口防误删：任务书 C3 的 9 个入口名必须全部出现在清单 entries 里。
+ * 入口防误删：必备入口名必须全部出现在清单 entries 里（2026-11-29：「启动执行」与
+ * 「联合训练」两个入口退役，自必备清单去掉——训练启动只剩 atf_run_training 一个入口）。
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -19,13 +20,11 @@ const inventory = JSON.parse(
   entries: Array<{ entry: string }>;
 };
 
-/** 任务书 C3 表的 9 个入口（逐字——防清单人工半被误删）。 */
+/** 必备入口（逐字——防清单人工半被误删）。 */
 const REQUIRED_ENTRIES = [
   "vendor bash（禁用中）",
   "atf_run_training",
-  "atf_joint_train",
   "atf_quantize_annotations",
-  "atf_launch_execute",
   "atf_pipeline_stage",
   "atf_evaluate",
   "atf-ui 服务端显存不足时的自动降档重发",
@@ -48,7 +47,7 @@ describe("执行入口清单与守卫（P0 追加批）", () => {
     expect(scanned).toEqual(listed);
   });
 
-  it("M-C12 任务书九入口全部在清单 entries 里（防误删）", () => {
+  it("M-C12 必备入口全部在清单 entries 里（防误删）", () => {
     const names = new Set(inventory.entries.map((entry) => entry.entry));
     const missing = REQUIRED_ENTRIES.filter((name) => !names.has(name));
     expect(missing, `清单人工半缺入口：${missing.join("、")}`).toEqual([]);

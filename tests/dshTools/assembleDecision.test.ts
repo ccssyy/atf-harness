@@ -1,15 +1,21 @@
 /**
- * D3 测试锚——training_prep 的启动件可发现性 + 多单据槽位自动联合装配。
+ * D3 测试锚——training_prep 的启动件可发现性 + 装配判定。
  *
  * 现场依据（2026-10-28 dev）：八段链跑完 training_prep 后 launch/、training/、
  * config/iteration-config 三个目录都是空的——内核 manual 档只产数据面，启动件归 assemble；
- * 而 assemble 缺省不传、回执不提，agent 只能 ls 才发现，随后 atf_joint_train 又无参数无法补。
+ * 而 assemble 缺省不传、回执不提，agent 只能 ls 才发现，又没有参数可补。
+ *
+ * 装配判定（L-修8，2026-11-29）：训练只有一种——每类各准备一次（带 doc_type）→ 最后不带
+ * doc_type 跑一次完成装配并生成启动件。带了单据类型就不自动装配：此前「任务里已有多类
+ * 数据时自动装配」会让带类型的那一次同时下传 --doc-type 与 --assemble，内核见到两者
+ * 同在即报互斥。
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { assembleDecisionOf, launchArtifactsOf, slotDocCountOf } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
+import { withAssemblableRun } from "../fixtures/trainingLaunchStub.js";
+import { assembleDecisionOf, buildPipelineTool, launchArtifactsOf, slotDocCountOf } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
 
 const tempRoots: string[] = [];
 const tempRoot = (): string => {
@@ -21,29 +27,76 @@ afterEach(() => {
   for (const root of tempRoots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-describe("D3 assembleDecisionOf（联合装配判定）", () => {
-  it("显式 true 恒装配（用户说了算，与槽位数无关）", () => {
-    expect(assembleDecisionOf(true, 0)).toEqual({ assemble: true, source: "explicit_on" });
-    expect(assembleDecisionOf(true, 5)).toEqual({ assemble: true, source: "explicit_on" });
+describe("D3 assembleDecisionOf（装配判定）", () => {
+  it("显式 true 恒装配（用户说了算）", () => {
+    expect(assembleDecisionOf(true, false)).toEqual({ assemble: true, source: "explicit_on" });
+    expect(assembleDecisionOf(true, true)).toEqual({ assemble: true, source: "explicit_on" });
   });
 
-  it("未给且多单据槽位 → 自动联合装配（多类不装配等于产不出启动件）", () => {
-    expect(assembleDecisionOf(undefined, 2, true)).toEqual({ assemble: true, source: "multi_doc_slots" });
-    expect(assembleDecisionOf(undefined, 9, true)).toEqual({ assemble: true, source: "multi_doc_slots" });
-  });
-
-  it("给了 doc_type 且单类/零槽位 → 保持旧行为（不装配，但回执会明示启动件缺席）", () => {
-    expect(assembleDecisionOf(undefined, 1, true)).toEqual({ assemble: false, source: "single_doc" });
-    expect(assembleDecisionOf(undefined, 0, true)).toEqual({ assemble: false, source: "single_doc" });
+  it("L-修8 带了 doc_type → 不自动装配（带类型＝给这一类做准备，与任务里已有几类数据无关）", () => {
+    expect(assembleDecisionOf(undefined, true)).toEqual({ assemble: false, source: "doc_type_given" });
   });
 
   it("没给 doc_type → 自动装配（没有单类入口，不装配就产不出启动件）", () => {
-    expect(assembleDecisionOf(undefined, 1)).toEqual({ assemble: true, source: "no_doc_type" });
-    expect(assembleDecisionOf(undefined, 0)).toEqual({ assemble: true, source: "no_doc_type" });
+    expect(assembleDecisionOf(undefined)).toEqual({ assemble: true, source: "no_doc_type" });
+    expect(assembleDecisionOf(undefined, false)).toEqual({ assemble: true, source: "no_doc_type" });
   });
 
   it("显式 false 压过自动推断（用户说不要，工具不得替他改主意）", () => {
-    expect(assembleDecisionOf(false, 3)).toEqual({ assemble: false, source: "explicit_off" });
+    expect(assembleDecisionOf(false, false)).toEqual({ assemble: false, source: "explicit_off" });
+    expect(assembleDecisionOf(false, true)).toEqual({ assemble: false, source: "explicit_off" });
+  });
+});
+
+// ── L-修8：判定落到下传参数上（替身段命令记录收到的参数，argv 回显在 summary.argv）──
+
+/** 记录收到的参数的替身段命令（tests/fixtures/mock_pipeline_params.mjs——恒 exit 0）。 */
+const MOCK_PIPELINE_PARAMS = join(import.meta.dirname, "..", "fixtures", "mock_pipeline_params.mjs");
+
+/** 走一次训练准备段，取替身段命令收到的参数与回执。 */
+const trainingPrep = async (root: string, runId: string, args: Record<string, unknown>): Promise<{ argv: string[]; receipt: Record<string, unknown> }> => {
+  const ctx = { get: () => undefined };
+  const tool = buildPipelineTool(ctx, `node ${MOCK_PIPELINE_PARAMS}`, 30_000) as unknown as {
+    execute: (args: unknown, exec: unknown) => Promise<Record<string, unknown>>;
+  };
+  const receipt = await tool.execute(
+    { stage: "training_prep", run_id: runId, workspace_path: root, base_model_path: join(root, "models", "fake"), ...args },
+    { callId: "assemble-decision" },
+  );
+  return { argv: (receipt["summary"] as { argv?: string[] } | undefined)?.argv ?? [], receipt };
+};
+
+describe("L-修8 带了单据类型就不自动装配（带类型＝给这一类做准备；不带类型＝装配）", () => {
+  it("带 doc_type 重跑训练准备、任务里已有两类数据 → 只给这一类做准备：--doc-type 在、--assemble 不在", async () => {
+    const root = tempRoot();
+    withAssemblableRun(root, "two-docs", { pl: 1, swb: 1 });
+    const { argv, receipt } = await trainingPrep(root, "two-docs", { doc_type: "swb" });
+    expect(argv, `实际下传：${JSON.stringify(argv)}`).toContain("--doc-type");
+    expect(argv, `实际下传：${JSON.stringify(argv)}`).not.toContain("--assemble");
+    expect(receipt["assemble_effective"]).toBe(false);
+    expect(receipt["assemble_auto"]).toBe("doc_type_given");
+    // 启动件没生成（替身不产件）→ 指路「不带单据类型再跑一次」，不再指向任何别的工具
+    expect(String(receipt["launch_next"])).toContain("不带单据类型");
+  });
+
+  it("不带 doc_type → 装配：--assemble 在、--doc-type 不在", async () => {
+    const root = tempRoot();
+    withAssemblableRun(root, "two-docs", { pl: 1, swb: 1 });
+    const { argv, receipt } = await trainingPrep(root, "two-docs", {});
+    expect(argv, `实际下传：${JSON.stringify(argv)}`).toContain("--assemble");
+    expect(argv).not.toContain("--doc-type");
+    expect(receipt["assemble_effective"]).toBe(true);
+    expect(receipt["assemble_auto"]).toBe("no_doc_type");
+  });
+
+  it("显式 assemble=true 与 doc_type 同在 → 两个参数都如实下传（互斥由内核裁决，本工具不吞参数）", async () => {
+    const root = tempRoot();
+    withAssemblableRun(root, "two-docs", { pl: 1, swb: 1 });
+    const { argv, receipt } = await trainingPrep(root, "two-docs", { assemble: true, doc_type: "swb" });
+    expect(argv, `实际下传：${JSON.stringify(argv)}`).toContain("--assemble");
+    expect(argv, `实际下传：${JSON.stringify(argv)}`).toContain("--doc-type");
+    expect(argv[argv.indexOf("--doc-type") + 1]).toBe("swb");
+    expect(receipt["assemble_auto"]).toBe("explicit_on");
   });
 });
 

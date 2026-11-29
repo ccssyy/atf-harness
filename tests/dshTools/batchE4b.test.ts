@@ -29,6 +29,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { withAssemblableRun } from "../fixtures/trainingLaunchStub.js";
 import {
   buildPipelineTool,
   resolveTrainingOverrides,
@@ -103,7 +104,7 @@ const D173_PROPOSAL = {
 
 describe("E4b-H1 training_overrides（training_prep 段训练参数单源桥）", () => {
   it("显式键注入面：argv --training-overrides <json> 下传（E5·H1 D139 段命令通路）＋返回体 delivery=segment_argv；数值形态＋来源 user_confirmed；convention 键呈现不注入", async () => {
-    const ws = tempRoot("e4b-ws-");
+    const ws = withAssemblableRun(tempRoot("e4b-ws-"), "e4b-explicit");
     const result = await toolOf().execute(
       { stage: "training_prep", run_id: "e4b-explicit", workspace_path: ws, base_model_path: join(ws, "model"), training_overrides: { learning_rate: "2e-4", lora_rank: 32, warmup_ratio: 0.1 } },
       fakeExec,
@@ -134,7 +135,7 @@ describe("E4b-H1 training_overrides（training_prep 段训练参数单源桥）"
       expect(record).toEqual([]); // 卡前快败不进审批
     }
     const forbidden = await toolOf([]).execute(
-      { stage: "training_prep", run_id: "e4b-bad2", workspace_path: tempRoot("e4b-ws-"), base_model_path: "/m", training_overrides: { image_min_pixels: 65536 } },
+      { stage: "training_prep", run_id: "e4b-bad2", workspace_path: withAssemblableRun(tempRoot("e4b-ws-"), "e4b-bad2"), base_model_path: "/m", training_overrides: { image_min_pixels: 65536 } },
       fakeExec,
     );
     expect((forbidden as Record<string, unknown>)["error"]).toBe("training_overrides_forbidden_key");
@@ -145,6 +146,7 @@ describe("E4b-H1 training_overrides（training_prep 段训练参数单源桥）"
     const ws = tempRoot("e4b-ws-");
     const runDir = join(ws, "runs", "e4b-snap");
     mkdirSync(runDir, { recursive: true });
+    withAssemblableRun(ws, "e4b-snap");
     const snapshotNine: Record<string, string> = {
       per_device_train_batch_size: "2",
       gradient_accumulation_steps: "16",
@@ -175,6 +177,8 @@ describe("E4b-H1 training_overrides（training_prep 段训练参数单源桥）"
     const ws = tempRoot("e4b-ws-");
     const runDir = join(ws, "runs", "e4b-derive");
     mkdirSync(runDir, { recursive: true });
+    withAssemblableRun(ws, "e4b-derive");
+    withAssemblableRun(ws, "e4b-nondiv");
     writeSnapshot(runDir, { per_device_train_batch_size: "2", nproc_per_node: "8" });
     const result = await toolOf([]).execute(
       { stage: "training_prep", run_id: "e4b-derive", workspace_path: ws, base_model_path: join(ws, "model") },
@@ -234,6 +238,7 @@ describe("E4b-H1 training_overrides（training_prep 段训练参数单源桥）"
     const ws = tempRoot("e4b-ws-");
     const runDir = join(ws, "runs", "e4b-bs");
     mkdirSync(runDir, { recursive: true });
+    withAssemblableRun(ws, "e4b-bs");
     writeSnapshot(runDir, { cutoff_len: "12800" });
     const result = await toolOf([]).execute(
       { stage: "training_prep", run_id: "e4b-bs", workspace_path: ws, base_model_path: join(ws, "model") },

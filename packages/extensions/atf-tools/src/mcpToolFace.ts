@@ -4,7 +4,7 @@
  * toAtfAgentTool（src/agent/atfAgentTools.ts：参数校验 → 桥接 request → canonical
  * 校验 → 结构化 rejected 回填），本层只做 DSH defineTool 包装＋DSH 审批 seam 前置。
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AtfMcpConnection } from "../../../../src/mcp/connection.js";
 import { createMcpToolDefinition } from "@deepseek-ai/dsh-mcp-client";
@@ -15,18 +15,14 @@ import {
   checkSchema,
   requiresUserConfirmationOf,
   validateCanonicalOutput,
-  type LaunchGpuQueueFace,
   type LocalToolHost,
   type SchemaNode,
   type ToolDefinition,
 } from "@atf/dsh-atf-core";
 import { rpcMethodFor } from "@atf/dsh-atf-core";
-import { appendNotification } from "@atf/dsh-atf-core";
 import { registeredWorkspaceRoots, resolveDshHome } from "../../../../src/core/workspace/workspaceRegistry.js";
-import { awaitGpuWindow, formatCardTable, gpuQueuePollMsFromEnv } from "./gpuQueueFace.js";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { translateParameters, renderAsJsonText, asToolValue } from "./schemaTranslate.js";
-import { approvalDeniedResult, buildApprovalReason, requestApproval } from "./approvalFace.js";
 import { askWithTimeout, ASK_TIMEOUT_MS_DEFAULT, type FormAskService } from "./confirmFace.js";
 import type { ChoiceAskQuestion } from "./confirmFace.js";
 import { APPROVAL_SEMANTICS_BY_TOOL } from "@atf/dsh-atf-core";
@@ -125,10 +121,6 @@ export const MODEL_TOOL_NAMES: readonly string[] = [
   // （toolDefinition.ts:394、approvalCopy.ts:93），缺的只是这张名单。
   "atf_label_qc_resolve",
   "atf_gate",
-  // 批㊶-S4b-T4b（owner 产品裁定 2026-10-15「1甲」）：编排执行点对 DSH 面开放——
-  // 桥接面六件→七件；本地治理径（WORKSPACE_TOOL_HANDLERS）经 mcpToolFace 既有分派执行，
-  // GPU 排队面（createLaunchGpuQueueFace）随 localHandler 注入同场生效。
-  "atf_launch_execute",
   // 目录结构 v1 工具链（设计基线 D4/D5/D6）：工作区治理两件对 DSH 面开放——七件→九件。
   // 同为本地治理径（WORKSPACE_TOOL_HANDLERS），确定性文件操作单源 workspaceRegistry.ts；
   // 注册表写入语义（备份/原子落盘/实例重启生效）随工具回执如实携带。
@@ -345,66 +337,6 @@ export const localHostFor = (localRoots: { runsRoot: string; kernelDir: string; 
   };
 };
 
-/** 批㊶-S4b T1：编排主路径 GPU 排队面（host.gpuQueueFace 注入实现——gpuQueueFace 既有面
- *  同型挂法，对照 trainingFace atf_run_training :636–668 既有接线：ATF_GPU_POLL_MS 同源
- *  0＝直启旁路；整组 nproc 卡空闲判定＋compute-apps 归属；首探命中 7s 复探；无超时等待；
- *  gpu_queue 通报面（首探＋空闲数变化再报）；命中琥珀卡＝requestApproval 既有审批面
- *  （exec 信号 abort 直通）。requiredCards=null＝卡数不可判 fail-closed 不排队但发通报，
- *  不阻塞主线（owner 裁定固化）。core 直引 gpuQueueFace 不可达（dist 构建图 rootDir=src
- *  不含 packages/）——经 host 面注入是既有面的唯一干净复用通道。 */
-export const createLaunchGpuQueueFace = (
-  ctx: { get(service: string): unknown },
-  exec: { agent?: unknown; callId?: string; signal?: unknown } | undefined,
-  overrides?: {
-    awaitWindow?: typeof awaitGpuWindow;
-    env?: NodeJS.ProcessEnv;
-  },
-): LaunchGpuQueueFace => ({
-  gateLaunch: async (input) => {
-    const pollMs = gpuQueuePollMsFromEnv(overrides?.env ?? process.env);
-    if (pollMs === null) return { verdict: "proceed", queued: false }; // ATF_GPU_POLL_MS=0＝直启旁路
-    if (input.requiredCards === null) {
-      appendNotification(input.runDir, {
-        level: "warn",
-        kind: "gpu_queue",
-        reason: "GPU 排队：launch.sh／launch_manifest 均未声明 nproc——卡数不可判、未排队（不阻塞主线，直接启动）",
-        since: new Date().toISOString(),
-      });
-      return { verdict: "proceed", queued: false, queue_note: "required_cards_unknown_not_queued" };
-    }
-    let lastNotifiedIdle = -1;
-    const windowState = await (overrides?.awaitWindow ?? awaitGpuWindow)({
-      pollMs,
-      requiredCards: input.requiredCards,
-      signal: exec?.signal as { aborted: boolean } | undefined,
-      onQueueStatus: (status) => {
-        if (status.idle === lastNotifiedIdle) return;
-        lastNotifiedIdle = status.idle;
-        const short = status.idle < status.required
-          ? `空闲不足（${status.required} 卡才能开跑）——等待释放，或在聊天显式降档 nproc 后重走确认卡`
-          : "整组空闲数已满足——复探后开跑";
-        appendNotification(input.runDir, {
-          level: status.idle < status.required ? "warn" : "info",
-          kind: "gpu_queue",
-          reason: `GPU 排队：需 ${status.required} 卡、现空闲 ${status.idle}（已等待 ${status.waitedText}）——${short}`,
-          since: new Date().toISOString(),
-        });
-      },
-    });
-    if (windowState.kind === "aborted") return { verdict: "aborted" };
-    // 命中琥珀卡（放行守门——编排启动的工具审批此前已放行；此处为等待后的二次人工确认）
-    const amber = await requestApproval(ctx, exec ?? {}, "atf_launch_execute",
-      buildApprovalReason({
-        action: "启动训练编排",
-        target: `（GPU ${windowState.snapshot.gpuIndexes.join("、")} 空闲命中，已等待 ${windowState.snapshot.waitedText}；launch.sh=${input.launchShRel}）`,
-        effect: "占用 GPU 与写训练编排产物",
-        reversible: "不可自动回滚（产物可人工清理）",
-      }) + `\n${formatCardTable(windowState.snapshot.table)}`);
-    if (!amber.ok) return { verdict: "denied", outcome: amber.outcome };
-    return { verdict: "proceed", queued: true, waited_text: windowState.snapshot.waitedText, amber: "approved" };
-  },
-});
-
 /** G5 MCP 工厂装配面门控（阶段 1：atf_workspace_status 先行验证；阶段 2 扩至 9 件）。 */
 const MCP_FACTORY_NAMES: ReadonlySet<string> = new Set([
   "atf_workspace_status",
@@ -461,15 +393,13 @@ export const buildMcpTools = async (
     const governedTool = defineTool({
         name: definition.name,
         description: definition.description,
-        // 参数面单一真相源＝定义处（workspaceTools 的 LAUNCH_EXECUTE_PARAMS 已含
-        // run_id／workspace_path／launch_sh 三形态／config 自动探测）——此处只做投影，
-        // 不得二次增删参数：投影层加的参数 handler 不读，是假参数（真机踩过，
+        // 参数面单一真相源＝定义处——此处只做投影，不得二次增删参数：投影层加的参数 handler 不读，是假参数（真机踩过，
         // 模型照 schema 传了却被 handler 判缺参）。
         parameters: translateParameters(definition.parameters),
         output: {
           // 声明面（保守——候裁默认动作：族并集共有键）：本位一位多工具（MODEL_TOOL_NAMES
-          // 十一件：workspace_status/admit_data/label_qc_inspect/label_qc_resolve/scratch_exec/
-          // skill_read/gate/launch_execute/create_experiment/rebind_workspace），各工具成功
+          // 十件：workspace_status/admit_data/label_qc_inspect/label_qc_resolve/scratch_exec/
+          // skill_read/gate/create_experiment/rebind_workspace），各工具成功
           // details 形态由内核 canonical 各自定义（run_id/admitted_count/counts/scope_ref 等）
           // ——单工具特有键不入声明。跨全族稳定的顶层键＝包装层守卫早退与桥接执行径
           // rejected 面的并集：resolve 缺参 {error,tool,missing,how_to_fix}；确认卡暂停两态
@@ -480,7 +410,7 @@ export const buildMcpTools = async (
             type: "object",
             additionalProperties: true,
             properties: {
-              error: { type: "string", description: "拒绝码（label_qc_resolve_params_missing/user_decision_paused/launch_paused_by_user/rejected/schema_violation 或内核业务拒绝码）——note/message 里带对应说明" },
+              error: { type: "string", description: "拒绝码（label_qc_resolve_params_missing/user_decision_paused/rejected/schema_violation 或内核业务拒绝码）——note/message 里带对应说明" },
               tool: { type: "string", description: "产生本回执的工具名（atf_* 桥接/治理工具名）" },
               note: { type: "string", description: "人读说明与行为指引（确认卡暂停/附加说明等）" },
               message: { type: "string", description: "参数校验拒绝说明（error=schema_violation 时）" },
@@ -639,157 +569,6 @@ const userDecisionConfirmCardOf = async (
   }
 };
 
-/** D186 训练启动确认卡：完全权限档下替代 DSH 审批卡（owner 2026-11-04 裁定——
- * 不弹审批卡，停下来给用户汇报完整实验准备与参数设置报告，确认后再启动）。
- * 报告数据全部只读自 run 树（variants_report/iteration-config/train.sh/prelaunch 报告）。 */
-const launchConfirmCardOf = async (
-  ctx: { get(service: string): unknown },
-  exec: { agent?: unknown; signal?: unknown },
-  args: Record<string, unknown>,
-): Promise<{ ok: boolean; note: string }> => {
-  const svc = ctx.get("userQuestions") as { ask?: (payload: unknown) => Promise<{ answers: Array<{ selected?: string[]; custom?: string }> }> } | undefined;
-  if (svc === undefined || typeof svc.ask !== "function") {
-    // 无人值守档（unattended）＝agent 自决档——通道缺席不改变其自决启动路径（owner 2026-11-24）；
-    // 有人值守档 fail-closed：通道不可用＝确认拿不到＝不执行不登记放行（ADR-0022 禁半截链）。
-    if (permissionTierOf(ctx as never, exec as never) === "unattended") {
-      return { ok: true, note: "无人值守档：确认卡通道缺席，按全自动模式的规则继续启动（该模式下确认卡本就交回模型自决；本工具不另记「谁决定」）" };
-    }
-    return { ok: false, note: "确认卡通道不可用，训练启动未执行——未登记放行。改法：① 检查会话是否在前台、宿主提问服务（userQuestions）是否装配，恢复后重推同一调用；② 确属无人值守场景时，由用户在界面上把会话切到全自动训练预设（atf-unattended）后再发起启动——换预设是用户的界面动作，模型不得自行换档（该档由 agent 决定并记账）。" };
-  }
-  const runId = typeof args["run_id"] === "string" ? args["run_id"] : "";
-  const workspacePath = typeof args["workspace_path"] === "string" ? args["workspace_path"] : "";
-  const lines: string[] = [];
-  let paramTable = "";
-  let scriptLink = "";
-  if (runId !== "" && workspacePath !== "") {
-    const resolved = resolvePipelineRunDir(workspacePath, runId);
-    if (!("error" in resolved)) {
-      const runDir = resolved.runDir;
-      // ① 数据集组成（D259②:详报归对话流——本卡只留一行引用+增强缺口警示;
-      //    完整 kind 组成/token 门/负样本对账在 variants-analysis-<doc>.md 与对话流报告）
-      lines.push("### 数据构造状态");
-      const variantsRoot = join(runDir, "data", "variants");
-      if (existsSync(variantsRoot)) {
-        const docs = readdirSync(variantsRoot).filter((doc) =>
-          existsSync(join(variantsRoot, doc, "variants_report.json")));
-        if (docs.length > 0) {
-          const analysisLinks = docs
-            .map((doc) => `[variants-analysis-${doc}.md](${join(runDir, "analysis", `variants-analysis-${doc}.md`)})`)
-            .join(" ｜ ");
-          lines.push(`- 构造已完成（${docs.join("、")}）——完整构造报告已在对话流展示，验收报告：${analysisLinks}`);
-          // D210(e2e 轮实锚,保留):增强缺口是治理必要披露——缺口与原因必须在卡面可见
-          for (const doc of docs) {
-            try {
-              const report = JSON.parse(readFileSync(join(variantsRoot, doc, "variants_report.json"), "utf8")) as {
-                mode5?: { status?: string; requested_rows_total?: number; effective_rows_total?: number; shortfall_rows?: number; support_note?: string };
-                kind_counts?: Record<string, number>;
-              };
-              const m5 = report.mode5;
-              if (m5 !== undefined && m5.status === "completed_with_shortfall") {
-                lines.push(`  - ⚠ ${doc} 增强缺口：请求 ${String(m5.requested_rows_total ?? "?")} 条、实产 ${String(m5.effective_rows_total ?? "?")} 条（差 ${String(m5.shortfall_rows ?? "?")}）——${m5.support_note ?? "字段池/尝试预算耗尽"}`);
-              }
-              const tg2 = (report as { targeted?: { advice_source?: string } | null }).targeted;
-              if (tg2 !== undefined && tg2 !== null && tg2.advice_source === "guard_unavailable") {
-                lines.push(`  - ⚠ ${doc} 重点增强守护缺席（advice_source=guard_unavailable）：重点字段的选择依据未经守护校验，产出条数参考价值有限`);
-              }
-              if (report.kind_counts !== undefined && report.kind_counts["targeted"] === undefined) {
-                lines.push(`  - ⚠ ${doc} 未含 targeted 重点增强（建议确认链未走或构造链缺陷 D261——详见对话流报告）`);
-              }
-            } catch { /* 报告不可读按缺省呈现 */ }
-          }
-        } else {
-          lines.push("-（构造产物目录缺席）");
-        }
-      } else {
-        lines.push("-（构造产物目录缺席）");
-      }
-      // ② 参数设置报告（iteration-config 关键训练参数）
-      const configCandidates = [
-        join(runDir, "config", "iteration-config", "iteration-config.json"),
-        join(runDir, "prep", "iteration-config", "iteration-config.json"),
-      ];
-      const configPath = configCandidates.find((candidate) => existsSync(candidate));
-      if (configPath !== undefined) {
-        try {
-          const config = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
-          const training = (config["training"] ?? {}) as Record<string, unknown>;
-          // D213(e2e 轮实锚,owner 反验收):卡数与卡位入参数表——用户确认训练方案时
-          // 必须看到「占多少卡/占哪几张卡」(GPU 占用是启动确认的核心代价面)。
-          const cardBinding = (training["card_binding"] ?? {}) as Record<string, unknown>;
-          const visibleDevices = [cardBinding["visible_devices"], training["visible_devices"], config["visible_devices"]]
-            .find((v) => typeof v === "string" && v !== "");
-          const nproc = [cardBinding["nproc_per_node"], training["nproc_per_node"], config["nproc_per_node"]]
-            .find((v) => v !== undefined && v !== null);
-          const resourceKeys: Array<[string, unknown]> = [
-            ["nproc_per_node(卡数)", nproc],
-            ["visible_devices(卡位)", visibleDevices],
-          ];
-          const keys = ["learning_rate", "num_train_epochs", "per_device_train_batch_size",
-            "gradient_accumulation_steps", "global_batch_size", "optim", "lora_rank", "lora_alpha",
-            "cutoff_len", "warmup_ratio"];
-          const rows = [
-            ...resourceKeys
-              .filter(([, v]) => v !== undefined)
-              .map(([label, v]) => `| ${label} | ${String(v)} |`),
-            ...keys
-              .filter((key) => training[key] !== undefined || config[key] !== undefined)
-              .map((key) => `| ${key} | ${String(training[key] ?? config[key] ?? "")} |`),
-          ];
-          // D260:accum 生效值+派生依据随卡（方案 C 口径——accum 是派生披露面,
-          // derived_accum_below_floor 只披露不改写;用户确认训练参数必须含 accum）。
-          const accumDerivation = (training["accum_derivation"] ?? {}) as
-            { accum?: number; formula?: string; gb_target?: number; source?: string } | undefined;
-          if (accumDerivation?.accum !== undefined) {
-            rows.push(`| gradient_accumulation_steps(派生) | ${String(accumDerivation.accum)}`
-              + `（${String(accumDerivation.formula ?? "")}，目标 global_batch=${String(accumDerivation.gb_target ?? "?")}`
-              + `，来源 ${String(accumDerivation.source ?? "?")}） |`);
-          }
-          if (rows.length > 0) paramTable = "\n### 训练参数\n\n| 参数 | 值 |\n|---|---|\n" + rows.join("\n");
-        } catch { /* 配置不可读按缺省呈现 */ }
-      }
-      // ③ 训练脚本链接（train.sh——vendor 本地文件链接原生可点击）
-      const trainSh = join(runDir, "launch", "train.sh");
-      if (existsSync(trainSh)) {
-        scriptLink = `\n\n[查看训练脚本 train.sh](${trainSh})`;
-        const prelaunch = join(runDir, "launch", "prelaunch-report.md");
-        if (existsSync(prelaunch)) {
-          scriptLink += ` ｜ [完整启动前报告](${prelaunch})`;
-        }
-      }
-    }
-  }
-  try {
-    const answers = await svc.ask({
-      questions: [{
-        id: `launch-confirm-${runId}`,
-        question: `训练启动确认 — ${runId}`,
-        header: "训练启动",
-        detail: [lines.join("\n"), paramTable,
-          "\n\n确认后将写入放行记录并启动训练；暂停则不启动，可先改参数。",
-          scriptLink].filter((part) => part !== "").join(""),
-        options: [
-          { label: "确认启动", description: "已查看上述实验准备与参数，写入放行记录并启动" },
-          { label: "暂停，我要改参数", description: "不启动；告诉我你想改什么，改完再确认" },
-        ],
-        multiSelect: false,
-      }],
-      agent: exec.agent,
-      signal: exec.signal,
-    });
-    const first = answers.answers[0];
-    const picked = [...(first?.selected ?? [])].join("") || (first?.custom ?? "");
-    const confirmed = picked.includes("确认启动");
-    return { ok: confirmed, note: confirmed ? "用户已确认启动（确认卡留痕）" : "用户暂停启动（可在对话里说想改什么参数）" };
-  } catch (error) {
-    // 同缺席分支：无人值守档 agent 自决（不因通道异常改变其启动路径）；有人值守 fail-closed。
-    if (permissionTierOf(ctx as never, exec as never) === "unattended") {
-      console.warn(`[approval] 无人值守档：启动确认卡通道异常（${String(error instanceof Error ? error.message : error).slice(0, 80)}），按全自动模式的规则继续启动`);
-      return { ok: true, note: "无人值守档：确认卡通道异常，按全自动模式的规则继续启动（本工具不另记「谁决定」）" };
-    }
-    return { ok: false, note: "确认卡通道不可用，训练启动未执行——未登记放行。改法：① 修复会话卡片通道后重推同一调用；② 确属无人值守场景时，由用户在界面上把会话切到全自动训练预设（atf-unattended）后再发起启动——换预设是用户的界面动作，模型不得自行换档（该档由 agent 决定并记账）。" };
-  }
-};
-
           // 确认卡前置（ADR-0022 后：requiresUserConfirmationOf 语义为唯一判定源——
           // 原档位审批轴退役；chain_advance 直通留痕写账，stderr 通报保留可审计）。
           const approvalContext = {
@@ -804,9 +583,6 @@ const launchConfirmCardOf = async (
             console.warn(`[approval] ${definition.name} 链内推进直通放行(chain 留痕,ADR-0022,写 run 域内可逆)`);
           }
           if (requiresUserConfirmationOf(definition, args)) {
-            // D186(owner 2026-11-04 裁定):完全权限档下训练启动不弹审批卡——改停等
-            // 「训练启动确认卡」(完整实验准备+参数报告+脚本链接),确认即用户决定
-            // (审计=卡面回执+放行账本);暂停不启动。guarded 档审批卡照旧。
             // D192:裁决决定(user_decision 类)任何档位都先过用户确认卡——逐项呈现
             // decisions(item/两值/agent 建议),确认才执行;暂停不执行。修复
             // chain_advance 误分类导致的完全权限免审代裁(1104-5 实锤)。
@@ -888,31 +664,19 @@ const launchConfirmCardOf = async (
               // D318（1117-2 真机实锚「老问题又弹审批卡」）：user_decision 的卡面
               // 终点=上方逐项业务确认卡（决策内容形态）——不再落宿主泛化审批卡
               // （「执行训练流程操作」零决策内容文案与逐项确认卡重复，双卡冗余；
-              // 拒绝动作由确认卡拒绝承载，决定能力不损失）。governance（launch）
-              // 宿主面板照旧——治理点双保险不动。
-            } else if (definition.name === "atf_launch_execute") {
-              const launchConfirm = await launchConfirmCardOf(ctx, exec, args);
-              if (!launchConfirm.ok) {
-                return asToolValue({ error: "launch_paused_by_user", tool: definition.name, note: launchConfirm.note });
-              }
+              // 拒绝动作由确认卡拒绝承载，决定能力不损失）。
             }
             // D318：泛化审批卡调用点删除（ADR-0022「禁止留半截调用链」）——
-            // requiresUserConfirmationOf=true 仅 governance（launch 专属确认卡）与
-            // user_decision（逐项确认卡）两类，各有 B 层卡面终点，泛化 fallback
-            // （「执行训练流程操作」+空 target）不可达且属 A 层审批拦截残留形态。
+            // requiresUserConfirmationOf=true 现仅 user_decision（逐项确认卡）一类，有 B 层
+            // 卡面终点；泛化 fallback（「执行训练流程操作」+空 target）不可达且属 A 层
+            // 审批拦截残留形态。训练启动不在此分派：它的确认卡与登记放行在 atf_run_training 内。
           }
-          // 执行径分派（复用面与手搓一致）：工作区治理面（scratch_exec/skill_read）走
-          // WORKSPACE_TOOL_HANDLERS 本地执行；桥接契约面走 runKernelViaMcp（G5 MCP 径）。
+          // 执行径分派（复用面与手搓一致）：工作区治理面走 WORKSPACE_TOOL_HANDLERS 本地执行；
+          // 桥接契约面走 runKernelViaMcp（G5 MCP 径）。
           const localHandler = WORKSPACE_TOOL_HANDLERS[definition.name];
           if (localHandler !== undefined) {
             if (localRoots === undefined) throw new Error(`本地治理工具 ${definition.name} 缺 localRoots 装配（runsRoot/kernelDir/execHome）`);
-            // 批㊶-S4b T1：编排主路径排队面注入（atf_launch_execute 专用——其余本地工具不受影响；
-            // 审批上下文 ctx/exec 与 gpuQueueFace 既有原语在此装配点同场可达）
-            const host = localHostFor(localRoots, args, exec);
-            if (definition.name === "atf_launch_execute") {
-              host.gpuQueueFace = createLaunchGpuQueueFace(ctx, exec as { agent?: unknown; callId?: string; signal?: unknown } | undefined);
-            }
-            const localResult = await localHandler(args, host);
+            const localResult = await localHandler(args, localHostFor(localRoots, args, exec));
             if (localResult.kind === "executed") return asToolValue(localResult.result);
             return asToolValue({ error: "rejected", tool: definition.name, reason: localResult.reason, ...(localResult.detail !== undefined ? { detail: localResult.detail } : {}) });
           }

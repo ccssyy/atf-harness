@@ -1,36 +1,31 @@
 /**
- * atf_joint_train 单 run 槽位联合训练测试锚（E8 第二批重写；内核 pin v0.7.25b12）。
+ * 训练准备的装配（「按段推进」atf_pipeline_stage 的 training_prep 段）测试锚。
  *
- * 覆盖面（H5：argv 快照／N=1 单槽位／槽位缺失拒绝／双类倍率）：
- * - schema 面：新六参数（run_id/workspace_path/oversample/seed/base_model_family/
- *   prelaunch_report）在位；旧键（datasets/field_specs/target_run_id/train_sh）零残留；
- * - 卡前快败（零审批零段调用）：run_id 缺／workspace 非绝对／run 解析不到／槽位缺失／
- *   某类槽位数据为空／倍率值或键集非法／seed 非法；
- * - assemble argv 快照：--stage training_prep＋--assemble 下传、--doc-type 恒不出现
- *   （互斥压制）、base_model_family 缺省不透传/显式才透传（mock_pipeline_params 回显面）；
- * - N=1 单槽位全链：装配 ok＋倍率全 1 直通（合并件逐字节不变）＋训练直调被证
- *   （atf_run_training 执行函数回传 run_id/train_sh）＋整链恰一张训练启动确认卡；
- * - 双类倍率：行级账驱动确定性复制（行数＝Σ类行数×倍率、行序确定）＋倍率账
- *   harness-oversample.json 落盘（无时间戳可复现）；assemble 失败（mock exit 2）→
- *   joint_assemble_failed＋零倍率账零训练直调；
- * - 纯函数 applyJointOversample 三态锚（E4-乙先例保留）＋jointTrainState 单 run
- *   消息锚（E8 第一批——与 jointTrainUi.test.ts 双钉同源）。
- * mock 对端＝tests/fixtures/mock_pipeline_params.mjs（argv 回显恒 exit 0——pipelineFace
- * 摘要回读面）；装配盘面产物（合并件/启动件）由夹具按内核 b12 assemble 落点预置。
+ * 2026-11-29 起「联合训练」工具退役：装配由训练准备承担——不带 doc_type 的 training_prep＝装配，
+ * 带了 doc_type＝只给这一类做准备。原联合训练工具上的能力各归其位，本文件照新形态测：
+ * - 参数面：oversample（按单据类型的倍率）与 seed（随机种子）两个可选参数在位；
+ * - 形态校验与装配前检查（跑内核之前就拒，不留下半截产物）：倍率值或键集非法、种子非法、
+ *   槽位缺失、某类数据为空、已登记单据与已备槽位不一致、登记清单形态非法；
+ * - 装配之后：倍率落到内核的合并数据上（行级账驱动、行内容逐字不动、行序确定），倍率账
+ *   harness-oversample.json 落盘（没给倍率＝全 1、不碰合并件；账每次装配都写）；随机种子记账；
+ * - 传了倍率而本次没有装配 → 不生效，回执写明原因与怎么让它生效；
+ * - 纯函数 applyOversample 三态锚、槽位枚举单源；
+ * - 状态面（atf-ui jointTrainState）三条不动。
+ * 段命令替身＝tests/fixtures/mock_pipeline_assemble.mjs（argv 回显＋按内核装配的落点形态产件）。
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildJointTrainTool, applyJointOversample, JOINT_OVERSAMPLE_NOTE_FILENAME } from "../../packages/extensions/atf-tools/src/jointTrainFace.js";
-import { writeStubKernel } from "../fixtures/trainingLaunchStub.js";
+import { applyOversample, buildPipelineTool, OVERSAMPLE_NOTE_FILENAME } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
+import { seedAssemblableRun, withAssemblableRun } from "../fixtures/trainingLaunchStub.js";
 import { buildJointTrainMessage, jointSpecIssues, normalizeJointFieldSpec } from "../../packages/extensions/atf-ui/src/jointTrainState.js";
 import { listDocSlots } from "../../packages/extensions/atf-ui/src/docSlots.js";
 
 const tempRoots: string[] = [];
 const tempRoot = (): string => {
-  const root = mkdtempSync(join(tmpdir(), "e8-joint-"));
+  const root = mkdtempSync(join(tmpdir(), "prep-assemble-"));
   tempRoots.push(root);
   return root;
 };
@@ -38,286 +33,269 @@ afterEach(() => {
   for (const root of tempRoots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-const fakeExec = { callId: "t", agent: { session: { id: "sess-e8-joint" } } };
+const fakeExec = { callId: "t", agent: { session: { id: "sess-prep-assemble" } } };
 type Tool = { name: string; parameters: Record<string, unknown>; execute: (args: unknown, exec: unknown) => Promise<Record<string, unknown>> };
 
-const MOCK_PIPELINE = join(import.meta.dirname, "..", "fixtures", "mock_pipeline_params.mjs");
+const MOCK_ASSEMBLE = join(import.meta.dirname, "..", "fixtures", "mock_pipeline_assemble.mjs");
+const MOCK_ARGV_ECHO = join(import.meta.dirname, "..", "fixtures", "mock_pipeline_params.mjs");
 
-const makeCtx = () => {
-  let calls = 0;
-  let card = "";
-  const ctx = {
-    get: (service: string) => service === "approval"
-      ? { request: async (req: { reason: string }) => { calls += 1; card = req.reason; return "allowed-once"; } }
-      : service === "userQuestions"
-      // 轮三:装配审批卡→训练启动确认卡(userQuestions 形态);mock 用户选「确认启动」。
-      // 卡文案记入同一 card/calls 轨(断言面单源:一张确认卡,文案含构造结果与参数)。
-      ? { ask: async (q: { questions: Array<{ id: string; question: string; detail?: string }> }) => {
-          calls += 1;
-          card = q.questions.map((qq) => `${qq.question}\n${qq.detail ?? ""}`).join("\n");
-          return { answers: q.questions.map(() => ({ selected: ["确认启动"], custom: "" })) };
-        } }
-      : undefined,
-  };
-  return { ctx, calls: (): number => calls, card: (): string => card };
+/** 一个工作区：其下 runs/<runId> 里每类一个已登记的单据槽位（rows＝每类行数）；返回工作区根。 */
+const workspaceWith = (runId: string, rows: Readonly<Record<string, number>> = { pl: 1 }): string =>
+  withAssemblableRun(tempRoot(), runId, rows, "v3");
+
+/** 跑一次训练准备（缺省带基模型路径；装配不产合并件、只回显参数的替身可用 command 换）。 */
+const trainingPrep = async (ws: string, runId: string, args: Record<string, unknown> = {}, command: string = `node ${MOCK_ASSEMBLE}`): Promise<Record<string, unknown>> => {
+  const tool = buildPipelineTool({ get: () => undefined }, command, 30_000) as unknown as Tool;
+  const modelDir = join(ws, "models", "fake-model");
+  mkdirSync(modelDir, { recursive: true });
+  return await tool.execute({ stage: "training_prep", run_id: runId, workspace_path: ws, base_model_path: modelDir, ...args }, fakeExec);
 };
+const notePathOf = (ws: string, runId: string): string => join(ws, "runs", runId, "data", "variants", OVERSAMPLE_NOTE_FILENAME);
+const mergedRowsOf = (ws: string, runId: string): string[] =>
+  readFileSync(join(ws, "runs", runId, "data", "variants", "train.jsonl"), "utf8").trim().split("\n").map((line) => (JSON.parse(line) as { row: string }).row);
 
-const buildTool = (root: string, ctx: ReturnType<typeof makeCtx>["ctx"], opts: { pipelineCommand?: string } = {}): Tool =>
-  buildJointTrainTool(ctx, {
-    runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir,
-    pipelineCommand: opts.pipelineCommand ?? `node ${MOCK_PIPELINE}`, pipelineTimeoutMs: 30_000,
-    registryWorkspaces: [],
-  }) as unknown as Tool;
-
-/** 槽位夹具：每类 prep/variants/<doc>/train.jsonl（行＝{"row":"<doc>-<i>"}）＋登记清单
- *  run.json docs[]（E8b·内核 b13 形态——已登记与已备槽位一致，卡前校验通过）。 */
-const seedSlots = (root: string, runId: string, classes: ReadonlyArray<{ doc: string; rows: number }>): string => {
-  const runDir = join(root, "runs", runId);
-  for (const c of classes) {
-    mkdirSync(join(runDir, "prep", "variants", c.doc), { recursive: true });
-    writeFileSync(join(runDir, "prep", "variants", c.doc, "train.jsonl"), Array.from({ length: c.rows }, (_, i) => JSON.stringify({ row: `${c.doc}-${i}` })).join("\n") + "\n");
-  }
-  writeFileSync(join(runDir, "run.json"), `${JSON.stringify({
-    run_id: runId,
-    layout_version: "RunLayout/v1",
-    docs: [...classes]
-      .sort((a, b) => (a.doc < b.doc ? -1 : 1))
-      .map((c) => ({ doc_type: c.doc, registered_at: "2026-10-25T00:00:00+00:00" })),
-  }, null, 1)}\n`);
-  return runDir;
-};
-
-/** 装配产物预置（内核 b12 assemble 落点——mock assemble 成功后的盘面形态）：
- *  合并件 train.jsonl（字典序逐类拼接）＋行级账 merge_manifest.json＋启动件 train.sh
- *  （DRY_RUN 必败形态——训练直调被证被调且零 tmux 零端口）。 */
-const seedAssembleArtifacts = (runDir: string, classes: ReadonlyArray<{ doc: string; rows: number }>): void => {
-  const variantsRoot = join(runDir, "prep", "variants");
-  mkdirSync(variantsRoot, { recursive: true });
-  const lines: string[] = [];
-  const rows: Array<{ row_index: number; doc_type: string }> = [];
-  let cursor = 0;
-  for (const c of [...classes].sort((a, b) => (a.doc < b.doc ? -1 : 1))) {
-    for (let i = 0; i < c.rows; i += 1) {
-      rows.push({ row_index: cursor, doc_type: c.doc });
-      lines.push(JSON.stringify({ row: `${c.doc}-${i}` }));
-      cursor += 1;
-    }
-  }
-  const text = `${lines.join("\n")}\n`;
-  writeFileSync(join(variantsRoot, "train.jsonl"), text);
-  writeFileSync(join(variantsRoot, "merge_manifest.json"), `${JSON.stringify({
-    schema_version: "JointDatasetMergeManifest/v1",
-    merged: { path: "train.jsonl", row_count: cursor, sha256: createHash("sha256").update(text).digest("hex") },
-    rows,
-  }, null, 1)}\n`);
-  mkdirSync(join(runDir, "launch"), { recursive: true });
-  // DRY_RUN 过关形态＋prelaunch 在场——训练段推进到训练配置在场检查（无 iteration-config
-  // 即 iteration_config_missing 结构化拒——该载荷带 run_id/train_sh，训练直调被证面）
-  writeFileSync(join(runDir, "launch", "train.sh"), "#!/bin/bash\necho 'SHA=pass ADMISSION=pass'\n");
-  writeFileSync(join(runDir, "launch", "prelaunch.md"), "# prelaunch\n");
-};
-
-describe("E8——atf_joint_train 单 run 槽位联合训练（schema 面＋卡前快败＋assemble 链＋倍率＋训练直调）", () => {
-  it("schema 面：新六参数在位（业务语言描述）；旧参数键零残留（datasets/field_specs/target_run_id/train_sh 整链退役）", async () => {
-    const root = tempRoot();
-    const tool = buildTool(root, makeCtx().ctx);
+describe("训练准备的装配——参数面", () => {
+  it("oversample 与 seed 两个可选参数在位（说明写清只在训练准备段且本次实际装配时生效）", () => {
+    const tool = buildPipelineTool({ get: () => undefined }, `node ${MOCK_ARGV_ECHO}`, 30_000) as unknown as Tool;
     const props = (tool.parameters as { properties?: Record<string, unknown> }).properties ?? tool.parameters;
-    for (const key of ["run_id", "workspace_path", "oversample", "seed", "base_model_family", "prelaunch_report"]) {
-      expect(props[key], key).toBeDefined();
+    expect((props["oversample"] as { type?: string }).type).toBe("object");
+    expect((props["seed"] as { type?: string }).type).toBe("integer");
+    for (const key of ["oversample", "seed"]) {
+      const description = String((props[key] as { description?: string }).description);
+      expect(description, key).toContain("training_prep");
+      expect(description, key).toContain("本次实际装配时生效");
     }
-    for (const gone of ["datasets", "field_specs", "target_run_id", "train_sh"]) {
-      expect(props[gone], gone).toBeUndefined();
-    }
-    expect((props["oversample"] as { type?: string }).type).toBe("object"); // vendor json 键作者侧专用先例
-    const desc = JSON.stringify(props);
-    expect(desc).toContain("单据槽位");
-    expect(desc).not.toContain("target_run_id");
+  });
+});
+
+describe("训练准备的装配——形态校验与装配前检查（跑内核之前就拒）", () => {
+  it("零槽位：任务里还没有单据数据 → 拒并指路（先每类各带类型跑一次，再不带类型跑装配）", async () => {
+    const ws = tempRoot();
+    mkdirSync(join(ws, "runs"), { recursive: true });
+    const result = await trainingPrep(ws, "bare-run");
+    expect(result["ok"]).toBe(false);
+    expect(result["error"]).toBe("assemble_slots_missing");
+    expect(String(result["note"])).toContain("单据槽位");
+    expect(String(result["note"])).toContain("不带 doc_type");
+    expect(String(result["note"])).not.toMatch(/prep\/|data\//); // 业务语言，不漏内部路径
+    expect(result["summary"]).toBeUndefined(); // 没跑内核
   });
 
-  it("卡前快败——七态全覆盖（run 缺／workspace 非绝对／run 解析不到／槽位缺失／某类空数据／倍率非法／seed 非法）：零审批零段调用", async () => {
-    const root = tempRoot();
-    const ctx = makeCtx();
-    const tool = buildTool(root, ctx.ctx);
-    // run_id 缺
-    expect((await tool.execute({}, fakeExec))["error"]).toBe("joint_run_missing");
-    // workspace_path 缺（必填——与 atf_pipeline_stage 同裁）／非绝对
-    expect((await tool.execute({ run_id: "r" }, fakeExec))["error"]).toBe("workspace_path_missing");
-    expect((await tool.execute({ run_id: "r", workspace_path: "rel/ws" }, fakeExec))["error"]).toBe("workspace_path_not_absolute");
-    // run 解析不到（落点 <wp>/runs/<run_id> 不存在）
-    expect((await tool.execute({ run_id: "absent", workspace_path: root }, fakeExec))["error"]).toBe("joint_run_unresolved");
-    // 槽位缺失（run 在场但无 prep/variants/<doc>/train.jsonl）
-    mkdirSync(join(root, "runs", "bare-run"), { recursive: true });
-    const missing = await tool.execute({ run_id: "bare-run", workspace_path: root }, fakeExec);
-    expect(missing["error"]).toBe("joint_slots_missing");
-    expect(String(missing["note"])).toContain("单据槽位");
-    expect(String(missing["note"])).not.toContain("prep/");
-    // 某类槽位数据为空（0 行）
-    seedSlots(root, "empty-slot", [{ doc: "pl", rows: 2 }, { doc: "swb", rows: 0 }]);
-    const empty = await tool.execute({ run_id: "empty-slot", workspace_path: root }, fakeExec);
-    expect(empty["error"]).toBe("joint_slot_empty");
-    expect(empty["empty"]).toEqual(["swb"]);
-    // 倍率值非法＋键集不齐
-    seedSlots(root, "bad-ratio", [{ doc: "pl", rows: 1 }]);
-    expect((await tool.execute({ run_id: "bad-ratio", workspace_path: root, oversample: { pl: 0 } }, fakeExec))["error"]).toBe("joint_oversample_invalid");
-    expect((await tool.execute({ run_id: "bad-ratio", workspace_path: root, oversample: { swb: 2 } }, fakeExec))["error"]).toBe("joint_oversample_keyset_mismatch");
-    // seed 非法
-    expect((await tool.execute({ run_id: "bad-ratio", workspace_path: root, seed: -1 }, fakeExec))["error"]).toBe("joint_seed_invalid");
-    expect(ctx.calls()).toBe(0); // 全部零审批零段调用
+  it("某类槽位的训练数据是空的（0 行）→ 拒并点名是哪一类", async () => {
+    const ws = workspaceWith("empty-slot", { pl: 2, swb: 0 });
+    const result = await trainingPrep(ws, "empty-slot");
+    expect(result["error"]).toBe("assemble_slot_empty");
+    expect(result["empty"]).toEqual(["swb"]);
+    expect(String(result["note"])).toContain("swb");
+    expect(result["summary"]).toBeUndefined();
   });
 
-  it("N=1 单槽位全链：assemble argv 下传快照（--assemble 在／--doc-type 恒不在）＋倍率全 1 直通＋训练直调被证＋恰一张训练启动确认卡", async () => {
-    const root = tempRoot();
-    const ctx = makeCtx();
-    const tool = buildTool(root, ctx.ctx);
-    const runDir = seedSlots(root, "n1-run", [{ doc: "pl", rows: 3 }]);
-    seedAssembleArtifacts(runDir, [{ doc: "pl", rows: 3 }]);
-    const result = await tool.execute({ run_id: "n1-run", workspace_path: root }, fakeExec);
+  it("倍率值非法（<1、非整数）→ 拒并回显是哪一类什么值；不是对象由宿主参数校验拒", async () => {
+    const ws = workspaceWith("bad-ratio", { pl: 1 });
+    const zero = await trainingPrep(ws, "bad-ratio", { oversample: { pl: 0 } });
+    expect(zero["error"]).toBe("oversample_invalid");
+    expect(zero["doc_type"]).toBe("pl");
+    expect(zero["value"]).toBe(0);
+    expect(String(zero["note"])).toContain("倍率须为 ≥1 的整数");
+    const fraction = await trainingPrep(ws, "bad-ratio", { oversample: { pl: 1.5 } });
+    expect(fraction["error"]).toBe("oversample_invalid");
+    // 不是对象：宿主的参数校验在工具执行之前就拒（进不到工具回执）
+    await expect(trainingPrep(ws, "bad-ratio", { oversample: "pl:2" })).rejects.toThrow(/must be an object/);
+  });
+
+  it("种子非法（负数）→ 拒并回显原值；非整数由宿主参数校验拒", async () => {
+    const ws = workspaceWith("bad-seed", { pl: 1 });
+    const negative = await trainingPrep(ws, "bad-seed", { seed: -1 });
+    expect(negative["error"]).toBe("seed_invalid");
+    expect(negative["seed"]).toBe(-1); // 原值回显
+    await expect(trainingPrep(ws, "bad-seed", { seed: 1.5 })).rejects.toThrow(/must be an integer/);
+  });
+
+  it("倍率键集与槽位类型不一致 → 拒，回执指明缺哪些键、多哪些键", async () => {
+    const ws = workspaceWith("keyset", { pl: 1, swb: 2 });
+    const missing = await trainingPrep(ws, "keyset", { oversample: { pl: 1 } });
+    expect(missing["error"]).toBe("oversample_keyset_mismatch");
+    expect(missing["missing_keys"]).toEqual(["swb"]);
+    expect(missing["extra_keys"]).toEqual([]);
+    const extra = await trainingPrep(ws, "keyset", { oversample: { pl: 1, swb: 1, ci: 2 } });
+    expect(extra["error"]).toBe("oversample_keyset_mismatch");
+    expect(extra["missing_keys"]).toEqual([]);
+    expect(extra["extra_keys"]).toEqual(["ci"]);
+    expect(existsSync(notePathOf(ws, "keyset"))).toBe(false);
+  });
+
+  it("已登记两类只备了一类的数据 → 拒，回执指明缺哪一类的槽位（不会静默只装配其余类）", async () => {
+    const ws = tempRoot();
+    const runDir = seedAssemblableRun(join(ws, "runs", "partial-prep"), { do: 2 }, "v3");
+    // 再登记一类 swb（登记清单是多类的，数据只备了 do）
+    writeFileSync(join(runDir, "run.json"), `${JSON.stringify({
+      run_id: "partial-prep", layout_version: "RunLayout/v3",
+      docs: [{ doc_type: "do" }, { doc_type: "swb" }],
+    })}\n`);
+    const result = await trainingPrep(ws, "partial-prep");
+    expect(result["error"]).toBe("assemble_docs_slots_mismatch");
+    expect(result["missing_slots"]).toEqual(["swb"]);
+    expect(result["registered"]).toEqual(["do", "swb"]);
+    expect(result["prepared_slots"]).toEqual(["do"]);
+    expect(String(result["note"])).toContain("不会静默只装配其余类");
+    expect(String(result["note"])).toContain("先对缺的类逐类跑数据准备段");
+  });
+
+  it("槽位里有没登记的类型 → 拒，回执指明哪一类没登记", async () => {
+    const ws = tempRoot();
+    const runDir = seedAssemblableRun(join(ws, "runs", "unreg-slot"), { do: 1, swb: 1 }, "v3");
+    writeFileSync(join(runDir, "run.json"), `${JSON.stringify({
+      run_id: "unreg-slot", layout_version: "RunLayout/v3", docs: [{ doc_type: "do" }],
+    })}\n`);
+    const result = await trainingPrep(ws, "unreg-slot");
+    expect(result["error"]).toBe("assemble_docs_slots_mismatch");
+    expect(result["unregistered_slots"]).toEqual(["swb"]);
+    expect(String(result["note"])).toContain("来历与登记记录不一致");
+  });
+
+  it("登记清单（run.json 的 docs）形态非法 → 拒（清单不可信即不装配）", async () => {
+    const ws = tempRoot();
+    const runDir = seedAssemblableRun(join(ws, "runs", "broken-docs"), { do: 1 }, "v3");
+    writeFileSync(join(runDir, "run.json"), `${JSON.stringify({ run_id: "broken-docs", layout_version: "RunLayout/v3", docs: "not-a-list" })}\n`);
+    const result = await trainingPrep(ws, "broken-docs");
+    expect(result["error"]).toBe("assemble_docs_registry_invalid");
+    expect(String(result["note"])).toContain("形态非法");
+  });
+
+  it("没有登记清单的存量任务（v2 布局，按登记摘要探测）：槽位与摘要对得上就放行，倍率账落在合并件旁边", async () => {
+    const ws = tempRoot();
+    const runDir = join(ws, "runs", "legacy-run");
+    for (const doc of ["pl", "swb"]) {
+      mkdirSync(join(runDir, "prep", "variants", doc), { recursive: true });
+      writeFileSync(join(runDir, "prep", "variants", doc, "train.jsonl"), `{"row":"${doc}-0"}\n`);
+      writeFileSync(join(runDir, `stage-register.${doc}.summary.json`), "{}\n");
+    }
+    const result = await trainingPrep(ws, "legacy-run");
     expect(result["ok"]).toBe(true);
-    expect(result["doc_types"]).toEqual(["pl"]);
-    expect(result["oversample_passthrough"]).toBe(true); // 全 1 直通——合并件逐字节不变
-    const trainText = readFileSync(join(runDir, "prep", "variants", "train.jsonl"), "utf8");
-    expect(result["merged_sha256"]).toBe(createHash("sha256").update(trainText).digest("hex"));
-    // assemble argv 快照（mock_pipeline_params 回显面）：--stage training_prep＋--assemble；
-    // --doc-type 恒不出现（互斥压制）；base_model_family 缺省（qwen3_vl）不透传
-    const assemble = result["assemble"] as Record<string, unknown>;
-    expect(assemble["ok"]).toBe(true);
-    const argv = ((assemble["summary"] as Record<string, unknown>)["argv"]) as string[];
+    expect(result["assemble_effective"]).toBe(true);
+    expect(existsSync(join(runDir, "prep", "variants", OVERSAMPLE_NOTE_FILENAME))).toBe(true);
+  });
+
+  it("带了单据类型的那一次不做装配前检查（它不装配——槽位有没有交给内核裁决）", async () => {
+    const ws = tempRoot();
+    mkdirSync(join(ws, "runs"), { recursive: true });
+    const result = await trainingPrep(ws, "typed-run", { doc_type: "pl" }, `node ${MOCK_ARGV_ECHO}`);
+    expect(result["ok"]).toBe(true);
+    expect(result["assemble_effective"]).toBe(false);
+  });
+});
+
+describe("训练准备的装配——装配之后：倍率、倍率账与随机种子", () => {
+  it("一类单据、没给倍率：装配下传 --assemble（不带 --doc-type）；倍率全 1 不碰合并件；倍率账落盘", async () => {
+    const ws = workspaceWith("n1-run", { pl: 3 });
+    const result = await trainingPrep(ws, "n1-run");
+    expect(result["ok"]).toBe(true);
+    const argv = (result["summary"] as { argv: string[] }).argv;
     expect(argv).toContain("--assemble");
-    expect(argv[argv.indexOf("--stage") + 1]).toBe("training_prep");
     expect(argv).not.toContain("--doc-type");
-    expect(argv).not.toContain("--base-model-family");
-    // 训练直调被证（推进到训练配置在场检查：无 iteration-config → iteration_config_missing
-    // 结构化拒——载荷带 run_id/train_sh 双键，证明内部调用收到了联合参数）
-    expect(result["started"]).toBe(false);
-    const training = result["training"] as Record<string, unknown>;
-    expect(training["error"]).toBe("iteration_config_missing");
-    expect(training["run_id"]).toBe("n1-run");
-    expect(String(training["train_sh"])).toBe(join(runDir, "launch", "train.sh"));
-    // 整链恰一张训练启动确认卡（内部段审批与训练 danger 卡由本卡承接——不另出卡）
-    expect(ctx.calls()).toBe(1);
-    expect(ctx.card()).toContain("1 类");
-    expect(ctx.card()).not.toContain("target");
-    expect(ctx.card()).not.toContain("落点");
+    expect(argv).not.toContain("--base-model-family"); // 缺省家族不透传
+    expect(result["assemble_effective"]).toBe(true);
+    expect(result["oversample_applied"]).toBe(false);
+    expect(result["oversample"]).toEqual({ pl: 1 });
+    expect(result["seed"]).toBe(0);
+    expect(result["oversample_note"]).toBe(notePathOf(ws, "n1-run"));
+    const mergedText = readFileSync(join(ws, "runs", "n1-run", "data", "variants", "train.jsonl"), "utf8");
+    expect(mergedRowsOf(ws, "n1-run")).toEqual(["pl-0", "pl-1", "pl-2"]);
+    const note = JSON.parse(readFileSync(notePathOf(ws, "n1-run"), "utf8")) as Record<string, unknown>;
+    expect(note["schema_version"]).toBe("JointOversampleNote/v1"); // 倍率账格式不变（启动确认卡读它）
+    expect(note["seed"]).toBe(0);
+    expect(note["ratios"]).toEqual({ pl: 1 });
+    expect(note["classes"]).toEqual([{ doc_type: "pl", source_rows: 3, ratio: 1, final_rows: 3 }]);
+    expect(note["merged"]).toMatchObject({ row_count: 3, passthrough: true, sha256: createHash("sha256").update(mergedText).digest("hex") });
   });
 
-  it("双类倍率：行级账驱动确定性复制（pl×1＋swb×2 → 行数翻倍且行序确定）＋倍率账落盘＋非缺省家族透传", async () => {
-    const root = tempRoot();
-    const ctx = makeCtx();
-    const tool = buildTool(root, ctx.ctx);
-    const classes = [{ doc: "pl", rows: 3 }, { doc: "swb", rows: 2 }];
-    const runDir = seedSlots(root, "n2-run", classes);
-    seedAssembleArtifacts(runDir, classes);
-    const result = await tool.execute({ run_id: "n2-run", workspace_path: root, oversample: { pl: 1, swb: 2 }, seed: 42, base_model_family: "internvl" }, fakeExec);
+  it("多类单据、带一个不为 1 的倍率与种子：合并数据按类重复行（行内容逐字不动、行序确定），倍率账记下倍率与种子", async () => {
+    const ws = workspaceWith("n2-run", { pl: 3, swb: 2 });
+    const result = await trainingPrep(ws, "n2-run", { oversample: { pl: 1, swb: 2 }, seed: 42, base_model_family: "internvl" });
     expect(result["ok"]).toBe(true);
+    expect(result["oversample_applied"]).toBe(true);
+    expect(result["oversample"]).toEqual({ pl: 1, swb: 2 });
+    expect(result["seed"]).toBe(42);
     expect(result["merged_rows"]).toBe(7); // 3×1＋2×2
-    expect(result["oversample_passthrough"]).toBe(false);
-    const merged = readFileSync(join(runDir, "prep", "variants", "train.jsonl"), "utf8").trim().split("\n").map((l) => (JSON.parse(l) as { row: string }).row);
-    // 行序确定性：pl 原序 3 行 → swb 每行原序重复 2 次（字典序类序与行内序均确定）
-    expect(merged).toEqual(["pl-0", "pl-1", "pl-2", "swb-0", "swb-0", "swb-1", "swb-1"]);
-    // 倍率账落盘（无时间戳——同 seed/倍率重跑逐字节稳定）
-    const note = JSON.parse(readFileSync(join(runDir, "prep", "variants", JOINT_OVERSAMPLE_NOTE_FILENAME), "utf8")) as Record<string, unknown>;
+    expect(mergedRowsOf(ws, "n2-run")).toEqual(["pl-0", "pl-1", "pl-2", "swb-0", "swb-0", "swb-1", "swb-1"]);
+    const note = JSON.parse(readFileSync(notePathOf(ws, "n2-run"), "utf8")) as Record<string, unknown>;
     expect(note["seed"]).toBe(42);
     expect(note["ratios"]).toEqual({ pl: 1, swb: 2 });
-    expect((note["merged"] as Record<string, unknown>)["passthrough"]).toBe(false);
-    // 非缺省家族透传（assemble argv 快照）
-    const argv = (((result["assemble"] as Record<string, unknown>)["summary"] as Record<string, unknown>)["argv"]) as string[];
+    expect(note["classes"]).toEqual([
+      { doc_type: "pl", source_rows: 3, ratio: 1, final_rows: 3 },
+      { doc_type: "swb", source_rows: 2, ratio: 2, final_rows: 4 },
+    ]);
+    expect(note["merged"]).toMatchObject({ row_count: 7, passthrough: false });
+    // 非缺省基模型家族随段命令下传
+    const argv = (result["summary"] as { argv: string[] }).argv;
     expect(argv[argv.indexOf("--base-model-family") + 1]).toBe("internvl");
-    // 卡面行数实测（3×1＋2×2 上卡）
-    expect(ctx.card()).toContain("swb 2×2");
-    expect(ctx.card()).toContain("seed：42");
+    // 倍率与种子是 harness 侧的账，不教给内核
+    expect(argv.some((token) => token.includes("oversample") || token === "--seed")).toBe(false);
   });
 
-  it("assemble 失败（mock exit 2）：joint_assemble_failed＋stage_result 回流＋零倍率账零训练直调（放行已消耗如实注记）", async () => {
-    const root = tempRoot();
-    const ctx = makeCtx();
-    const failMock = join(root, "fail_pipeline.mjs");
+  it("倍率全 1 但显式给了：不碰内核合并件（逐字节不变），账面记直通", async () => {
+    const ws = workspaceWith("all-one", { pl: 2 });
+    const result = await trainingPrep(ws, "all-one", { oversample: { pl: 1 }, seed: 7 });
+    expect(result["oversample_applied"]).toBe(false);
+    const mergedText = readFileSync(join(ws, "runs", "all-one", "data", "variants", "train.jsonl"), "utf8");
+    const manifest = JSON.parse(readFileSync(join(ws, "runs", "all-one", "data", "variants", "merge_manifest.json"), "utf8")) as { merged: { sha256: string } };
+    expect(createHash("sha256").update(mergedText).digest("hex")).toBe(manifest.merged.sha256); // 与内核装配产出的一致
+    expect(JSON.parse(readFileSync(notePathOf(ws, "all-one"), "utf8"))).toMatchObject({ seed: 7, merged: { passthrough: true } });
+  });
+
+  it("传了倍率但本次没有装配（带了单据类型走单类模式）→ 倍率不生效，回执写明原因与怎么让它生效", async () => {
+    const ws = workspaceWith("typed", { pl: 2, swb: 2 });
+    const result = await trainingPrep(ws, "typed", { doc_type: "swb", oversample: { pl: 1, swb: 2 }, seed: 42 });
+    expect(result["ok"]).toBe(true);
+    expect(result["assemble_effective"]).toBe(false);
+    expect(result["oversample_applied"]).toBe(false);
+    expect(result["oversample"]).toBeUndefined();
+    expect(result["seed"]).toBeUndefined();
+    expect(String(result["oversample_skipped_reason"])).toContain("本次没有装配");
+    expect(String(result["oversample_skipped_reason"])).toContain("不带 doc_type 跑一次训练准备");
+    expect(existsSync(notePathOf(ws, "typed"))).toBe(false); // 没装配就没有倍率账
+  });
+
+  it("没装配也没传倍率：回执只有「未生效」一个事实，不写原因", async () => {
+    const ws = workspaceWith("typed-plain", { pl: 2 });
+    const result = await trainingPrep(ws, "typed-plain", { doc_type: "pl" });
+    expect(result["oversample_applied"]).toBe(false);
+    expect(result["oversample_skipped_reason"]).toBeUndefined();
+  });
+
+  it("装配失败（内核拒绝）→ 不应用倍率、不写倍率账，回执写明", async () => {
+    const ws = workspaceWith("fail-run", { pl: 2 });
+    const failMock = join(ws, "fail_pipeline.mjs");
     writeFileSync(failMock, "process.exit(2);\n");
-    const tool = buildTool(root, ctx.ctx, { pipelineCommand: `node ${failMock}` });
-    const runDir = seedSlots(root, "fail-run", [{ doc: "pl", rows: 2 }]);
-    seedAssembleArtifacts(runDir, [{ doc: "pl", rows: 2 }]);
-    const result = await tool.execute({ run_id: "fail-run", workspace_path: root }, fakeExec);
+    const result = await trainingPrep(ws, "fail-run", { oversample: { pl: 2 }, seed: 42 }, `node ${failMock}`);
     expect(result["ok"]).toBe(false);
-    expect(result["error"]).toBe("joint_assemble_failed");
-    expect((result["stage_result"] as Record<string, unknown>)["exit_code"]).toBe(2);
-    expect(existsSync(join(runDir, "prep", "variants", JOINT_OVERSAMPLE_NOTE_FILENAME))).toBe(false); // 零倍率账
-    expect(result["training"]).toBeUndefined(); // 零训练直调
-    expect(ctx.calls()).toBe(1); // 本卡一次（放行已消耗）——内部段未出卡
+    expect(result["exit_code"]).toBe(2);
+    expect(result["oversample_applied"]).toBe(false);
+    expect(String(result["oversample_skipped_reason"])).toContain("装配未完成");
+    expect(existsSync(notePathOf(ws, "fail-run"))).toBe(false);
   });
 
-  it("纯函数 applyJointOversample 三态锚：行数不一致拒／坏行拒／×2 复制行序确定＋全 1 直通逐字节不变", () => {
+  it("纯函数 applyOversample 三态锚：行数不一致拒／坏行拒／×2 复制行序确定＋全 1 直通逐字节不变", () => {
     const rows = [
       { row_index: 0, doc_type: "pl" },
       { row_index: 1, doc_type: "swb" },
     ];
-    expect(applyJointOversample('{"a":1}\n', rows, { pl: 1 })["ok"]).toBe(false); // 账 2 行 vs 文件 1 行
-    expect(applyJointOversample('{"a":1}\n{"b":2}\n', [{ row_index: 0 }, { row_index: 1, doc_type: "swb" }], { swb: 2 })["ok"]).toBe(false); // 坏行（缺 doc_type）
+    expect(applyOversample('{"a":1}\n', rows, { pl: 1 }).ok).toBe(false); // 账 2 行 vs 文件 1 行
+    expect(applyOversample('{"a":1}\n{"b":2}\n', [{ row_index: 0 }, { row_index: 1, doc_type: "swb" }], { swb: 2 }).ok).toBe(false); // 坏行（缺 doc_type）
     const text = '{"a":1}\n{"b":2}\n';
-    const pass = applyJointOversample(text, rows, { pl: 1, swb: 1 });
+    const pass = applyOversample(text, rows, { pl: 1, swb: 1 });
     expect(pass).toMatchObject({ ok: true, changed: false, text, final_rows: 2 }); // 全 1 直通
-    const doubled = applyJointOversample(text, rows, { pl: 1, swb: 2 });
-    expect(doubled["ok"]).toBe(true);
-    expect(doubled["text"]).toBe('{"a":1}\n{"b":2}\n{"b":2}\n');
-    expect(doubled["final_rows"]).toBe(3);
+    const doubled = applyOversample(text, rows, { pl: 1, swb: 2 });
+    expect(doubled.ok).toBe(true);
+    expect(doubled.text).toBe('{"a":1}\n{"b":2}\n{"b":2}\n');
+    expect(doubled.final_rows).toBe(3);
   });
 
-  it("槽位枚举单源：工具卡前与 listDocSlots 同一读侧（E8 H2 红线——禁第二套实现）", () => {
-    const root = tempRoot();
-    const runDir = seedSlots(root, "mono", [{ doc: "aa", rows: 1 }, { doc: "zz", rows: 1 }]);
-    mkdirSync(join(runDir, "prep", "variants", "notype"), { recursive: true }); // 无 train.jsonl 不构成类
+  it("槽位枚举单源：装配前检查与 listDocSlots 同一读侧（E8 H2 红线——禁第二套实现）", () => {
+    const ws = tempRoot();
+    const runDir = seedAssemblableRun(join(ws, "runs", "mono"), { aa: 1, zz: 1 }, "v3");
+    mkdirSync(join(runDir, "data", "variants", "notype"), { recursive: true }); // 无 train.jsonl 不构成类
     expect(listDocSlots(runDir).map((s) => s.doc_type)).toEqual(["aa", "zz"]);
-  });
-
-  it("E8b·H2 卡前校验——已登记 docs[] 与已备槽位不一致即快败（防「登记两类只装配一类」的静默）：登记多备少／备多登少／docs 形态非法三态；legacy 目录探测来源直通并在卡面与返回体标注", async () => {
-    const root = tempRoot();
-    const ctx = makeCtx();
-    const tool = buildTool(root, ctx.ctx);
-    // ① 登记两类（run.json docs[]＝do+swb）只备一类（槽位 do）→ joint_docs_slots_mismatch
-    const partial = seedSlots(root, "partial-prep", [{ doc: "do", rows: 2 }]);
-    // seedSlots 已写 docs[]=[do]——补登 swb（append-only 形态：手工重写 run.json）
-    writeFileSync(join(partial, "run.json"), `${JSON.stringify({
-      run_id: "partial-prep", layout_version: "RunLayout/v1",
-      docs: [
-        { doc_type: "do", registered_at: "2026-10-25T00:00:00+00:00" },
-        { doc_type: "swb", registered_at: "2026-10-25T01:00:00+00:00" },
-      ],
-    }, null, 1)}\n`);
-    const mismatch = await tool.execute({ run_id: "partial-prep", workspace_path: root }, fakeExec);
-    expect(mismatch["error"]).toBe("joint_docs_slots_mismatch");
-    expect(mismatch["missing_slots"]).toEqual(["swb"]);
-    expect(mismatch["registered"]).toEqual(["do", "swb"]);
-    expect(String(mismatch["note"])).toContain("不会静默只装配其余类");
-    expect(String(mismatch["note"])).toContain("先对缺的类逐类跑数据准备段");
-    // ② 槽位有、登记无（docs[] 只登 do，槽位 do+swb）→ 同码 unregistered_slots 方向
-    const unregistered = seedSlots(root, "unreg-slot", [{ doc: "do", rows: 1 }, { doc: "swb", rows: 1 }]);
-    writeFileSync(join(unregistered, "run.json"), `${JSON.stringify({
-      run_id: "unreg-slot", layout_version: "RunLayout/v1",
-      docs: [{ doc_type: "do", registered_at: "2026-10-25T00:00:00+00:00" }],
-    }, null, 1)}\n`);
-    const mismatch2 = await tool.execute({ run_id: "unreg-slot", workspace_path: root }, fakeExec);
-    expect(mismatch2["error"]).toBe("joint_docs_slots_mismatch");
-    expect(mismatch2["unregistered_slots"]).toEqual(["swb"]);
-    expect(String(mismatch2["note"])).toContain("来历与登记记录不一致");
-    // ③ run.json docs 键形态非法 → joint_docs_registry_invalid（清单不可信即拒）
-    const broken = seedSlots(root, "broken-docs", [{ doc: "do", rows: 1 }]);
-    writeFileSync(join(broken, "run.json"), `${JSON.stringify({ run_id: "broken-docs", docs: "not-a-list" }, null, 1)}\n`);
-    const invalid = await tool.execute({ run_id: "broken-docs", workspace_path: root }, fakeExec);
-    expect(invalid["error"]).toBe("joint_docs_registry_invalid");
-    expect(String(invalid["note"])).toContain("形态非法");
-    // 三态全部零审批零段调用（卡前快败）
-    expect(ctx.calls()).toBe(0);
-    // ④ legacy 目录探测（无 run.json、有 stage-register 摘要）→ 校验直通，卡面与返回体标 legacy
-    const legacyRun = join(root, "runs", "legacy-run");
-    for (const doc of ["pl", "swb"]) {
-      mkdirSync(join(legacyRun, "prep", "variants", doc), { recursive: true });
-      writeFileSync(join(legacyRun, "prep", "variants", doc, "train.jsonl"), '{"row":"x"}\n');
-      writeFileSync(join(legacyRun, `stage-register.${doc}.summary.json`), "{}\n");
-    }
-    seedAssembleArtifacts(legacyRun, [{ doc: "pl", rows: 1 }, { doc: "swb", rows: 1 }]);
-    const legacyResult = await tool.execute({ run_id: "legacy-run", workspace_path: root }, fakeExec);
-    expect(legacyResult["ok"]).toBe(true);
-    expect(legacyResult["docs_registry"]).toEqual({ source: "legacy_dir_probe", doc_types: ["pl", "swb"] });
-    expect(ctx.card()).toContain("目录探测");
-    expect(ctx.card()).toContain("已登记单据");
   });
 });
 

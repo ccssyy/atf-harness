@@ -6,7 +6,7 @@
  * 锚点=tests/fixtures/kernel-stage-arg-surface.json（内核仓 tools/
  * argparse_surface.json 的 walkthrough_pipeline.py 段级参数闭集快照，
  * 双副本一致实测后摘录）。内核参数面变更时随部署序列同步锚点；
- * harness 段驱动/jointTrain 出现锚点外传参即红（教了内核不存在的参数）。
+ * harness 段驱动出现锚点外传参即红（教了内核不存在的参数）。
  */
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -17,7 +17,6 @@ const HERE = fileURLToPath(new URL(".", import.meta.url));
 const ANCHOR_PATH = join(HERE, "..", "fixtures", "kernel-stage-arg-surface.json");
 const HARNESS_CALLER_FILES = [
   "packages/extensions/atf-tools/src/pipelineFace.ts",
-  "packages/extensions/atf-tools/src/jointTrainFace.ts",
 ] as const;
 
 const anchorDocOf = (): { source_surface_sha256: string; options: string[] } =>

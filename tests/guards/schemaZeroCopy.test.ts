@@ -10,8 +10,8 @@ import { join } from "node:path";
  * 15 方法声明面的独有特征串（描述开头词/参数枚举闭集/必填键组合），在
  * atf-tools 源码树全文检索，任何命中=第三份声明回潮。
  *
- * 本地治理件（scratch_exec/skill_read/launch_execute/create_experiment/
- * rebind_workspace，harness 自有面、非内核 15 方法）不在检索范围——其定义
+ * 本地治理件（create_experiment 等，harness 自有面、非内核 15 方法；launch_execute 于
+ * 2026-11-29 退役）不在检索范围——其定义
  * 单源在 src/core/tools/workspaceTools.ts。
  */
 

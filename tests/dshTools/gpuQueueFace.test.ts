@@ -217,3 +217,17 @@ interface CapturedTool {
   name: string;
   execute: (args: Record<string, unknown>, exec: { agent?: { session?: unknown } }) => Promise<unknown>;
 }
+
+// ── env 样例注释对齐（原 launchQueueGate.test.ts 的 T2——该文件随训练编排执行点 2026-11-29 退役
+//    删除；本条测的是排队轮询周期常量与 env 样例注释的一致性，与工具无关，迁到这里）──
+describe("批㊶-S4b T2——env 样例注释对齐", () => {
+  it("uat.env.example：ATF_GPU_POLL_MS 缺省注释与代码缺省 30_000 一致（不再矛盾）", async () => {
+    const { readFileSync: rf } = await import("node:fs");
+    const text = rf(join(import.meta.dirname, "../../deploy/profiles/web/overlays/uat.env.example"), "utf8");
+    expect(text).toContain("缺省 30000");
+    expect(text).not.toContain("缺省 300000");
+    expect(text).toContain("ATF_GPU_POLL_MS=30000");
+    const { GPU_QUEUE_POLL_MS_DEFAULT } = await import("../../packages/extensions/atf-tools/src/gpuQueueFace.js");
+    expect(GPU_QUEUE_POLL_MS_DEFAULT).toBe(30_000);
+  });
+});

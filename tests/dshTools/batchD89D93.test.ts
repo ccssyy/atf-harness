@@ -23,6 +23,7 @@ import {
   GROUPING_PRESET_SHAPE,
   groupingPresetApprovalLine,
 } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
+import { withAssemblableRun } from "../fixtures/trainingLaunchStub.js";
 
 interface DshToolLike {
   name: string;
@@ -293,13 +294,13 @@ describe("D108——token-provider／retry-coordinate-pending 透传（内核全
   });
   it("retry_coordinate_pending=true → argv 含 --retry-coordinate-pending；缺省/false 不出现", async () => {
     const on = (await toolOf().execute(
-      { stage: "training_prep", run_id: "d108-rc-on", workspace_path: tempRoot(), base_model_path: "/data/LLM_model/fake-model", retry_coordinate_pending: true },
+      { stage: "training_prep", run_id: "d108-rc-on", workspace_path: withAssemblableRun(tempRoot(), "d108-rc-on"), base_model_path: "/data/LLM_model/fake-model", retry_coordinate_pending: true },
       fakeExec,
     )) as Record<string, unknown>;
     expect(on["ok"]).toBe(true);
     expect(summaryArgv(on).filter((a) => a === "--retry-coordinate-pending")).toHaveLength(1);
     const def = (await toolOf().execute(
-      { stage: "training_prep", run_id: "d108-rc-def", workspace_path: tempRoot(), base_model_path: "/data/LLM_model/fake-model" },
+      { stage: "training_prep", run_id: "d108-rc-def", workspace_path: withAssemblableRun(tempRoot(), "d108-rc-def"), base_model_path: "/data/LLM_model/fake-model" },
       fakeExec,
     )) as Record<string, unknown>;
     expect(summaryArgv(def)).not.toContain("--retry-coordinate-pending");

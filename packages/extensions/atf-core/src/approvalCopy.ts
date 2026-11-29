@@ -77,12 +77,6 @@ const APPROVAL_COPY: Readonly<Record<string, ApprovalCopyBuilder>> = {
       : "（argv 非法）";
     return `受控执行：在本次运行的工作区 scratch 内执行命令「${commandText}」（工作目录限 scratch、环境白名单、输出上限与超时保护；产物只落 scratch）`;
   },
-  atf_launch_execute: (params) => {
-    const launchSh = paramString(params, "launch_sh");
-    const config = paramString(params, "config");
-    const configNote = config !== "（未提供）" ? `；按配置 ${config} 登记放行记录` : "；未附配置（不登记放行记录，按账本现状执行）";
-    return `训练启动放行：执行 ${launchSh}${configNote}——确认后训练进程即被启动（此为真实执行点）`;
-  },
   // R-3 接线批（2026-09-23）：标签体检两工具审批人读文案（工具面 7→9）。
   atf_label_qc_inspect: (params) => {
     const dataset = paramString(params, "dataset_id");

@@ -1,4 +1,5 @@
 {
+ "_retired": "2026-11-29（训练启动并成一个执行体，work/20261129-training-launch-single-entry）：「启动执行」（atf_launch_execute）从 localWorkspaceTools 与 workspaceToolsAll 去掉——工具定义与处理器（atf-core workspaceTools.ts）、模型面名单条目（atf-tools mcpToolFace.ts MODEL_TOOL_NAMES）一并删除，模型面上能启动训练的工具只剩「启动训练」（atf_run_training）。「联合训练」（atf_joint_train）同批退役，它不是桥接面也不是本地治理面，本就不在这份基线里。bridgeToolNamesAtCutover 是切换时刻的历史快照，不回改。",
  "_source": "G5 切换前采集（2026-11-22，collectBaseline.mjs）——mcpModelTools=src/core/tools/toolDefinition.ts TOOL_DEFINITIONS 全部；localWorkspaceTools=BRIDGE_TOOL_NAMES ∩ workspaceTools.ts（装配后本地治理面）；两者并集=模型可见 atf_* 工具基线（D6 机检锚）",
  "mcpModelTools": [
   "atf_admit_data",
@@ -12,11 +13,9 @@
   "atf_workspace_status"
  ],
  "localWorkspaceTools": [
-  "atf_launch_execute",
   "atf_create_experiment"
  ],
  "workspaceToolsAll": [
-  "atf_launch_execute",
   "atf_create_experiment"
  ],
  "bridgeToolNamesAtCutover": [

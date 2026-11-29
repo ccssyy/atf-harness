@@ -10,7 +10,7 @@
  *   TMPDIR 落全局短路径（F10，见 resolveScratchTmpdir）——不放 scratch 深处；
  * - argv[0] 白名单：python3/python 解释器，或 .py 脚本（<内核>/skills/** 或 scratch 内）——
  *   一切放行执行统一经解析出的 python3 解释器 spawn（无 shell、无第二二进制入口）；
- *   launch.sh/train.sh 不是合法 argv[0]（harness 专执行点，见 atf_launch_execute）；
+ *   launch.sh/train.sh 不是合法 argv[0]（训练脚本由「启动训练」在 tmux 会话里执行）；
  * - 上限：stdout 16 KiB（超限截断＋知情尾标，管道继续排空防背压死锁）、stderr tail 8 KiB、
  *   超时 SIGTERM（5s 宽限后 SIGKILL）；cwd 恒为 scratch；
  * - G5 检测（确定性，harness 侧）：扫 scratch（深度≤5、跳点目录）找 launch.sh，从脚本文本
@@ -19,35 +19,36 @@
  *
  *
  * ── B 类清理判定（2026-11-23 owner 裁决 C）─────────────────────────────────────
- * 本文件 580 行，经逐项查证分为两类：
+ * 本文件当时的 580 行，经逐项查证分为两类：
  *
  * **领域必需（不动）**：
  * - `buildScratchExecEnv`：env 传递语义是**黑名单**（传所有 ATF_*，排除 KEY/TOKEN/
  *   SECRET/PASSWORD/PASSWD），而 vendor 的 `DSH_BASH_PASSTHROUGH_ENV` 是**白名单**
  *   （只传名单里的变量）。ATF_* 有几十个，逐个列进白名单不现实；换 vendor 会让
- *   atf_launch_execute 执行 python 时拿不到 ATF_APPROVAL_LEDGER / ATF_KERNEL_SOURCE
+ *   受控执行面跑 python 时拿不到 ATF_APPROVAL_LEDGER / ATF_KERNEL_SOURCE
  *   等关键 env，直接失败。→ **语义不匹配，保留**。
- * - `runLaunchScript`：launch.sh/train.sh 是 harness 专执行点——整个
- *   atf_launch_execute 存在的意义就是「让 launch.sh 只能从这个审批闸执行」。
- *   vendor bash 没有这个约束。→ **领域执行点，保留**。
- * - `readLaunchState`：launch 编排状态（state.json）读取，ATF 领域。
+ * - `runLaunchScript`／`readLaunchState`：2026-11-23 判「领域执行点，保留」（只为当时的
+ *   训练编排执行点服务）。**2026-11-29 已删**——那个执行点随训练启动并成一个执行体退役，
+ *   训练脚本改由「启动训练」（atf_run_training）在 tmux 会话里执行；连带只被它们用的
+ *   findBash、LAUNCH_WAIT_MS_DEFAULT。
  *
  * **理论可换（登记候批，本批未动）**：
  * - `findPython3` / `runScratchCommand` 的 spawn 部分 → vendor `ctx.shell`
  *   （`resolve(request)` + `execute(spec)`）。但受上面的 env 阻塞牵连：
- *   换执行层不同步换 env 传递，launch_execute 会失败。
+ *   换执行层不同步换 env 传递，受控执行会失败。
  * - 见候批 B-opt：完整迁移需同时把 ATF_* 名单写进
  *   `DSH_BASH_PASSTHROUGH_ENV`（实例配置）+ 真机重验启动闸。
  *
  * 连带说明：`atf_scratch_exec` / `atf_scratch_write` 两工具已退役
- * （审计清单 10 个待换工具的成员，改 vendor bash）——但本文件的上述能力
- * 服务的是 `atf_launch_execute`，与该两工具无关，故不能随之删除。
+ * （审计清单 10 个待换工具的成员，改 vendor bash）；训练编排执行点亦于 2026-11-29
+ * 退役——至此本文件各能力在产品代码里没有调用方（只剩 atf-core 的转出口与
+ * tests/workspace 的用例），整体去向随 B 类四文件的处置定。
  * 边界声明：OS 级硬隔离不可得（零 npm 运行时依赖），本引擎提供的是「argv 白名单＋env 定向＋
  * cwd 归 scratch、TMPDIR 落全局短路径＋上限」的实用 containment；子进程内部再 spawn 不在本引擎可控面。
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { err, ok, type Result } from "../rpc.js";
@@ -68,8 +69,6 @@ export const SCRATCH_WRITE_MAX_BYTES = 1024 * 1024;
 const SCRATCH_SCAN_DEPTH_MAX = 5;
 /** 检测扫描中参与 IterationConfig 对拍的文件大小上限。 */
 const SCAN_JSON_MAX_BYTES = 256 * 1024;
-/** launch.sh 执行等待上限（未退出不杀，转后台跟踪）。 */
-export const LAUNCH_WAIT_MS_DEFAULT = 120_000;
 
 /** python3 解释器解析：显式注入 > 常见绝对路径探测 > 交由 PATH 解析的 "python3"。 */
 export const findPython3 = (override?: string): string => {
@@ -430,7 +429,7 @@ export const scanLaunchReady = async (scratchDir: string): Promise<LaunchReady |
  * run 树内 `<runDir>/launch/launch.sh`＋同目录 launch_manifest.json（TrainLaunchManifest/v1
  * ——generate_launch_orchestration 定点布局，不做全树扫描）。IterationConfig 对拍定点搜
  * run 树 launch/ 与 prep/ 内 .json（walkthrough 布局实锚：prep/iteration-config.json）。
- * launch_sh/config 均为 runDir 相对路径（atf_launch_execute 的 run 树形态入参同源）。
+ * launch_sh/config 均为 runDir 相对路径（run 树形态入参同源）。
  */
 export const scanRunTreeLaunchReady = async (runDir: string): Promise<LaunchReady | null> => {
   const launchDir = join(runDir, "launch");
@@ -485,91 +484,6 @@ export const scanRunTreeLaunchReady = async (runDir: string): Promise<LaunchRead
     source: "run_tree",
   };
 };
-
-// ------------------------------------------------------------ launch 执行件
-
-/** 解析 bash（launch.sh shebang = #!/usr/bin/env bash；write_text 落盘无执行位，经 bash spawn）。 */
-export const findBash = (): string => {
-  for (const candidate of ["/bin/bash", "/usr/bin/bash"]) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return "bash";
-};
-
-/** 读 launch 收据 state.json（<launch.sh 目录>/launch/state.json；缺失/非法 = null，不猜测）。 */
-export const readLaunchState = async (launchShAbs: string): Promise<Record<string, unknown> | null> => {
-  try {
-    const parsed: unknown = JSON.parse(await readFile(join(dirname(launchShAbs), "launch", "state.json"), "utf8"));
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : null;
-  } catch {
-    return null;
-  }
-};
-
-/**
- * 执行 launch.sh（受控执行点）：stdout/stderr 直接落 harness 日志文件（文件 fd 交给子进程，
- * 零上限问题）；等待至 waitMs——未退出**不杀**（训练为长任务，setsid 语义归内核），转后台跟踪。
- */
-export const runLaunchScript = (input: {
-  launchShAbs: string;
-  bashPath: string;
-  cwd: string;
-  env: Record<string, string>;
-  logFileAbs: string;
-  waitMs: number;
-}): Promise<Result<{ timed_out: boolean; exit_code: number | null; pid: number | null; log_path: string }, { reason: string; message: string }>> =>
-  new Promise((resolvePromise) => {
-    let logFd: number;
-    try {
-      mkdirSync(dirname(input.logFileAbs), { recursive: true }); // 收据目录由内核 launch.sh 建；harness 日志先行自建
-      logFd = openSync(input.logFileAbs, "a");
-    } catch (cause) {
-      resolvePromise(err({ reason: "scratch_io_error", message: `launch 日志文件创建失败: ${String(cause)}` }));
-      return;
-    }
-    let child;
-    try {
-      // 门 2 收口批：detached＋自立进程组——launch 链（launch.sh→train.sh→torchrun）不随
-      // 宿主（web 实例重启的 tmux C-c／进程组 SIGINT）陪葬（2026-10-22 fresh run 实锚：
-      // 未 detached 时实例重启沿进程组传导 SIGINT，训练在 NCCL 集合通信中挂起 27 分钟后
-      // KeyboardInterrupt 死亡——「未退出不杀」语义自此在信号面也成立）。
-      child = spawn(input.bashPath, [input.launchShAbs], {
-        cwd: input.cwd,
-        env: input.env,
-        stdio: ["ignore", logFd, logFd],
-        detached: true,
-      });
-    } catch (cause) {
-      closeSync(logFd);
-      resolvePromise(err({ reason: "spawn_failure", message: `launch.sh spawn 失败: ${String(cause)}` }));
-      return;
-    }
-    const pid = child.pid ?? null;
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      child.unref();
-      resolvePromise(ok({ timed_out: true, exit_code: null, pid, log_path: input.logFileAbs }));
-    }, input.waitMs);
-    timer.unref?.();
-    child.on("error", (cause: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      closeSync(logFd);
-      resolvePromise(err({ reason: "spawn_failure", message: `launch.sh 执行失败: ${cause.message}` }));
-    });
-    child.on("close", (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      closeSync(logFd);
-      resolvePromise(ok({ timed_out: false, exit_code: code, pid, log_path: input.logFileAbs }));
-    });
-  });
 
 /** scratch 相对路径写入（atf_scratch_write handler 共用；守卫复用晋升闸同款 safeScratchPath）。 */
 export const guardedScratchWrite = async (input: {

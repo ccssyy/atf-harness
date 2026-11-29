@@ -3,13 +3,14 @@
  *
  * 对齐审计缺口：12 skill 中三段无工具投影——训练执行→评估→可视化无法从 WebUI 对话驱动。
  * 实现要点：
- *  - atf_run_training：train.sh DRY_RUN 校验 → **danger_confirm（GPU/时长显性化）** → tmux 常驻
+ *  - atf_run_training：train.sh 路径校验 → **启动确认卡（有人值守一张；无人值守档不出卡）** →
+ *    DRY_RUN 校验 → 登记放行记录 → tmux 常驻
  *    （会话名经 tmuxLiveness 命名域单源）＋stdout tail 进料（HF dict 行→loss-series.json 追加——批⑯协议）→
  *    status 查询完成/ckpt。非阻塞两段式（start/status）——工具不阻塞 agent turn。
  *  - atf_evaluate：llamafactory api（8200，bnb 同训练形态）＋run_formal_eval.py 四件套——start/status 同款。
  *  - atf_analyze_badcases：两步链（批㉕B 段1 正道化）——build_raw_badcase_input.py 冻结账本 →
  *    run_analysis_chain.py --raw-mainline 一键链；脚本一律取 <kernelDir>/skills/（pin 单源）。
- * 审批：run_training= danger 必确认（GPU/时长）；evaluate= 确认（资源占用）；analyze= 轻量。
+ * 审批：run_training= 启动确认卡（有人值守；无人值守档由 agent 决定并记账）；evaluate= 确认（资源占用）；analyze= 轻量。
  * 环境纪律沿 M0：GPU/端口/venv 走 env-profile；异常即停即报不静默重试。
  *
  * E5·H2（D142/D143）评估链实例根显式传递：atf_evaluate 的内核子步（generate_eval_
@@ -57,6 +58,7 @@ import { buildRunCandidates } from "@atf/dsh-atf-core";
 import { appendLedgerAuditComment, ledgerEnvPrefixForShell, shellSingleQuoted } from "@atf/dsh-atf-core";
 import { dualStageNote } from "./confirmFace.js";
 import { deriveAtfRoot } from "@atf/dsh-atf-core";
+import { readOversampleNote } from "./pipelineFace.js";
 
 /** 发布库位缺省派生（统一根 models 子目录——env-only 零字面量；未派生＝null）。 */
 export const derivePublishRoot = (env: Readonly<Record<string, string | undefined>>): string | null => {
@@ -193,7 +195,7 @@ export type ToolRunResolution =
   | { ok: false; payload: Record<string, unknown> };
 
 /** D49：注册工作区根清单（canonical 解析种子——listRegistryRecords 派生，exists 记录）。
- *  cfg.canonicalRoots 测试注入优先（jointTrainFace registryWorkspaces 同款纪律）。 */
+ *  cfg.canonicalRoots 测试注入优先（缺省 listRegistryRecords 实例态）。 */
 export const canonicalRunRootsOf = (cfg?: { canonicalRoots?: readonly string[] }, env: NodeJS.ProcessEnv = process.env): readonly string[] =>
   cfg?.canonicalRoots ??
   listRegistryRecords(resolveDshHome(env))
@@ -378,11 +380,13 @@ export const confirmDoubleLaunch = async (
 
 // ── 启动确认卡（owner 2026-11-29：有人值守只留一张确认卡，原宿主审批卡退役）──
 
-/** 启动确认卡的三块内容（只读自任务目录：数据构造状态与增强缺口警示、训练参数表、
- *  启动脚本链接）。卡放在装配之后——用户看到的是这一轮的真实参数。 */
+/** 启动确认卡的几块内容（只读自任务目录：数据构造状态与增强缺口警示、训练数据〔有倍率账
+ *  才有〕、训练参数表、启动脚本链接）。卡放在装配之后——用户看到的是这一轮的真实参数。 */
 export interface LaunchConfirmSections {
   /** 数据构造状态与增强缺口警示（markdown 列表）。 */
   construction: string;
+  /** 训练数据：单据清单、各类行数×倍率、随机种子（markdown 列表；任务目录里没有倍率账＝空串）。 */
+  oversample: string;
   /** 训练参数表（markdown 表；训练配置缺席或不可读＝空串）。 */
   paramTable: string;
   /** 启动脚本与启动前报告的链接（markdown 链接；启动件不在场＝空串）。 */
@@ -466,7 +470,18 @@ export const launchConfirmSectionsOf = (runDir: string): LaunchConfirmSections =
       if (rows.length > 0) paramTable = "\n### 训练参数\n\n| 参数 | 值 |\n|---|---|\n" + rows.join("\n");
     } catch { /* 配置不可读按缺省呈现 */ }
   }
-  // ③ 启动脚本链接（train.sh——vendor 本地文件链接原生可点击）
+  // ③ 训练数据：有倍率账才呈现（账由训练准备的装配写——单据清单、各类行数×倍率、随机种子）
+  let oversample = "";
+  const oversampleNote = readOversampleNote(runDir);
+  if (oversampleNote !== null) {
+    oversample = [
+      "\n### 训练数据（装配）",
+      `- 单据清单：${oversampleNote.classes.map((entry) => entry.doc_type).join("、")}`,
+      `- 各类行数×倍率：${oversampleNote.classes.map((entry) => `${entry.doc_type} ${String(entry.source_rows)} 行×${String(entry.ratio)}`).join(" ＋ ")}（合并后 ${String(oversampleNote.merged_rows)} 行）`,
+      `- 随机种子：${String(oversampleNote.seed)}`,
+    ].join("\n");
+  }
+  // ④ 启动脚本链接（train.sh——vendor 本地文件链接原生可点击）
   let scriptLink = "";
   const trainSh = join(runDir, "launch", "train.sh");
   if (existsSync(trainSh)) {
@@ -476,7 +491,7 @@ export const launchConfirmSectionsOf = (runDir: string): LaunchConfirmSections =
       scriptLink += ` ｜ [完整启动前报告](${prelaunch})`;
     }
   }
-  return { construction: lines.join("\n"), paramTable, scriptLink };
+  return { construction: lines.join("\n"), oversample, paramTable, scriptLink };
 };
 
 /** 启动确认的结果：通过时带「谁决定的」（有人值守＝用户在卡上确认；无人值守档＝agent）。 */
@@ -490,8 +505,9 @@ const LAUNCH_CONFIRM_CHANNEL_FIX =
 
 /**
  * 启动训练的确认环节（替代原宿主审批卡——有人值守只出这一张卡，点一次）。
- * - 有人值守的两个档（不分预设）：出确认卡，正文＝三块内容＋原审批卡的三句话；只有选
- *   「确认启动」才算确认。通道缺席或出错一律不启动（fail-closed）。
+ * - 有人值守的两个档（不分预设）：出确认卡，正文＝数据构造状态、训练数据（有倍率账才有）、
+ *   训练参数表、脚本链接，再加原审批卡的三句话；只有选「确认启动」才算确认。通道缺席或
+ *   出错一律不启动（fail-closed）。
  * - 无人值守档：没有人可问——不出卡，由 agent 决定启动（放行记录写 agent）。
  */
 export const confirmTrainingLaunch = async (
@@ -514,7 +530,7 @@ export const confirmTrainingLaunch = async (
     question: `训练启动确认 — ${input.runId}`,
     header: "训练启动",
     detail: [
-      [sections.construction, sections.paramTable, sections.scriptLink].filter((part) => part !== "").join("\n"),
+      [sections.construction, sections.oversample, sections.paramTable, sections.scriptLink].filter((part) => part !== "").join("\n"),
       buildApprovalReason({
         action: "启动真实 GPU 训练",
         target: `（train.sh=${input.trainSh}）`,
@@ -581,8 +597,7 @@ const releaseFailureFixesOf = (reason: TrainingReleaseFailure["reason"]): string
   }
 };
 
-// 批㊶-K 项 4：进料面提取共享（src/core/workspace/lossIngest.ts）——atf_launch_execute
-// 登记放行后同挂（harness-launch-*.log 此前无人监控＝曲线进料断根因面）；本文件 re-export 兼容面。
+// 批㊶-K 项 4：进料面提取共享（src/core/workspace/lossIngest.ts）——本文件 re-export 兼容面。
 export { parseTrainerLine, startLossIngest } from "@atf/dsh-atf-core";
 
 /** 训练 master 端口占用者（批⑳dot3 修复 3）。 */
@@ -1004,6 +1019,8 @@ export interface TrainingToolsConfig {
   bindRun?: (runId: string) => Promise<void>;
   /** D49：canonical 解析种子（注册工作区根清单——测试注入面；缺省 listRegistryRecords 实例态）。 */
   canonicalRoots?: readonly string[];
+  /** 显卡排队窗口的注入点（测试注入面；缺省用真实现——不依赖真机显卡空闲）。 */
+  awaitGpuWindow?: typeof awaitGpuWindow;
 }
 
 /** status 结果形状（任务卡卡面输入）。 */
@@ -1266,8 +1283,7 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
       }
       // —— start：路径校验 → 预启动报告 → 模型复核 → 端口预检 → danger 必确认 → DRY_RUN 校验 → 启动 ——
       // 路径校验（审批前四项检查之首）：train_sh 必须绝对路径，且位于 run 树（runsRoot）或本
-      // run 目录内——判定口径与 atf_launch_execute 的 run_tree_escape 同纪律（workspaceTools
-      // resolveLaunchShPath）；相对路径一律拒（cwd 不可依赖）。审批前不执行模型指定的脚本。
+      // run 目录内（run_tree_escape）；相对路径一律拒（cwd 不可依赖）。确认前不执行模型指定的脚本。
       if (!isAbsolute(args.train_sh)) {
         return asToolValue({
           started: false, error: "run_tree_escape", train_sh: args.train_sh,
@@ -1437,7 +1453,7 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
         // 批㊶-W owner 反馈增补：排队即时反馈——首探即报「需 N 卡、空闲 M」，空闲数变化
         // 再报（挂 alerts 通报面，聊天可见可决策：等或显式降档），不默默轮询。
         let lastNotifiedIdle = -1;
-        const windowState = await awaitGpuWindow({
+        const windowState = await (cfg.awaitGpuWindow ?? awaitGpuWindow)({
           pollMs: gpuPollMs,
           requiredCards,
           signal: exec.signal as { aborted: boolean } | undefined,

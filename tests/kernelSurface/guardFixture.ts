@@ -119,12 +119,15 @@ export const FLAG_BY_PARAM: Readonly<Record<string, string>> = {
   // generate_iteration_config.py 声明面（b9 K1-1），b10 起 walkthrough 段命令接线
   // 并随段 argv 下传（re-pin b10 后快照已含该声明面——豁免同步退役）
   training_overrides: "--training-overrides",
-  // E8·H1：training_prep 段 run 级联合装配旗标（内核 b12 walkthrough 声明面
-  // store_true；与 doc-type 互斥，true 时不传 doc_type）
+  // E8·H1：training_prep 段装配旗标（内核 b12 walkthrough 声明面 store_true；显式给，
+  // 或没带 doc_type 时自动给——与 --doc-type 的互斥由内核裁决、harness 如实透传）
   assemble: "--assemble",
-  // E8·H2 配套：基模型家族全局参数（内核缺省 qwen3_vl；显式给才追加——联合装配链
-  // atf_joint_train 透传面）
+  // E8·H2 配套：基模型家族全局参数（内核缺省 qwen3_vl；显式给才追加）
   base_model_family: "--base-model-family",
+  // 装配参数（2026-11-29）：倍率由 harness 应用到内核装配的合并数据上、随机种子只记
+  // 倍率账——都不下传内核 argv，非透传哨兵 n/a
+  oversample: "n/a",
+  seed: "n/a",
 };
 
 /** 参数面前瞻豁免集（E5·H1 D139 已退役——空集）：b9 快照无 walkthrough 声明面的
@@ -245,6 +248,14 @@ export const collectArgvTokens = async (): Promise<string[]> => {
       training_overrides: { lora_rank: 32 },
     },
   ];
+  // 不带 doc_type 的 training_prep＝装配：装配之前 harness 先查槽位与已登记单据——给 d94-prep
+  // 备一个已登记且有数据的单据槽位，采集才走得到 spawn（否则到不了行为面）
+  const prepRunDir = join(tempRoot, "runs", "d94-prep");
+  mkdirSync(join(prepRunDir, "prep", "variants", "invoice"), { recursive: true });
+  writeFileSync(join(prepRunDir, "prep", "variants", "invoice", "train.jsonl"), '{"row":"invoice-0"}\n');
+  writeFileSync(join(prepRunDir, "run.json"), JSON.stringify({
+    run_id: "d94-prep", layout_version: "RunLayout/v1", docs: [{ doc_type: "invoice" }],
+  }));
   const tokens: string[] = [];
   // D191 字段确认闸适配:setup 段前置落盘确认记录(v3 布局 experiments/<exp>/<run>/webui)
   const setupRunDir = join(tempRoot, "experiments", "d94", "d94-setup");

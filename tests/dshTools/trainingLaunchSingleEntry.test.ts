@@ -1,34 +1,41 @@
 /**
- * 训练启动并成一个执行体（work/20261129-training-launch-single-entry）对抗用例——本步只动
- * 「启动训练」（atf_run_training）自己：确认 → 登记放行记录 → 启动。
+ * 训练启动并成一个执行体（work/20261129-training-launch-single-entry）对抗用例——「启动训练」
+ * （atf_run_training）自己：确认 → 登记放行记录 → 启动；以及它前面的那一步：训练准备的装配。
  *
  * 覆盖面（用例名以任务书条款号起头）：
  *   L-基1  启动训练先写放行记录（有人值守：用户在确认卡上确认 → 替身脚本读到记录、账本新增一行）；
  *   L-基2  找不到训练配置不启动（不执行脚本、不写记录、回执带两条改法）；
  *   L-修1  登记的位置与失败处置（登记失败不启动／指纹不一致不启动／重复启动不新增行／回执带结果）；
- *   L-修9  有人值守只留一张确认卡（两个档各一张；三块内容＋三句话；零审批请求；暂停与通道故障不启动）；
- *   L-修10 无人值守档（不出卡、agent 决定并记账；同一任务已有训练在跑时不启动、不清场）。
+ *   L-修9  有人值守只留一张确认卡（两个档各一张；几块内容＋三句话；零审批请求；暂停与通道故障不启动；
+ *          有倍率账时卡上有单据清单、各类行数×倍率、随机种子）；
+ *   L-修10 无人值守档（不出卡、agent 决定并记账；同一任务已有训练在跑时不启动、不清场）；
+ *   L-修2／L-修10 显卡排队——窗口命中后的再确认（无人值守档不出卡、有人值守再确认一次、等待被中止不启动）；
+ *   L-修11／L-基4／L-基7 训练准备的装配：倍率与随机种子、装配前检查、传了倍率没装配时不生效；
+ *          两条端到端（多类带倍率／一类）各走「训练准备带装配 → 启动训练」；
+ *   L-基3／L-拓1／L-拓3 检索断言（两个工具名、执行底座、登记命令的调用点各只有该有的那些）。
  *
  * 夹具：启动脚本用替身（DRY_RUN 遍打印 ADMISSION=pass 即退；真跑遍先查放行账本、把结果写进
  * 标记文件，再按探活口径输出进料行、短暂存活后退出）；登记命令用替身内核（tests/fixtures/
- * trainingLaunchStub.ts）；另有一条走真内核的端到端用例，内核仓根取 ATF_KERNEL_SOURCE。
- *
- * 没做的：显卡窗口命中后的再确认（无人值守档不出卡）——atf_run_training 内部直接调
- * awaitGpuWindow、没有注入面，既有用例里也没有可复用的显卡排队夹具；不 mock 就得依赖真机
- * 显卡空闲，本文件不测，行为由 autoTraining.test.ts 的源码锚守住。
+ * trainingLaunchStub.ts）；段命令用替身（tests/fixtures/mock_pipeline_assemble.mjs——记录收到的
+ * 参数并按内核装配的落点形态产件）；另有一条走真内核的端到端用例，内核仓根取 ATF_KERNEL_SOURCE。
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildRunTrainingTool } from "../../packages/extensions/atf-tools/src/trainingFace.js";
+import { buildPipelineTool, OVERSAMPLE_NOTE_FILENAME } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
 import { releaseSubjectShaOf, resolveLaunchSessionName, trainingSessionBase } from "@atf/dsh-atf-core";
-import { launchConfirmCtx, readReleaseLedger, writeStubKernel, type StubAskQuestion } from "../fixtures/trainingLaunchStub.js";
+import type { awaitGpuWindow } from "../../packages/extensions/atf-tools/src/gpuQueueFace.js";
+import { launchConfirmCtx, readReleaseLedger, withAssemblableRun, writeStubKernel, type StubAskQuestion } from "../fixtures/trainingLaunchStub.js";
 import { guardTrainingLock } from "../fixtures/trainingLock.js";
 import { tmuxTestOk } from "../fixtures/tmuxTestSocket.js";
 
-// 批㊶-K：GPU 排队编排直启旁路（测试不等待真实 GPU 窗口——与 trainingFace.test.ts 同款）
+// 批㊶-K：GPU 排队编排直启旁路（测试不等待真实 GPU 窗口——与 trainingFace.test.ts 同款）；
+// 显卡排队那组用例自己临时打开（窗口经配置注入，不依赖真机显卡）。
 process.env["ATF_GPU_POLL_MS"] = "0";
+
+const MOCK_ASSEMBLE = join(import.meta.dirname, "..", "fixtures", "mock_pipeline_assemble.mjs");
 
 const tempRoots: string[] = [];
 const tempRoot = (): string => {
@@ -69,7 +76,7 @@ const noteOf = (receipt: Receipt): string => String(receipt["note"] ?? "");
  *  approvals 记每一次审批请求（本步有人值守应当零次）；asks 记每一次提问的原样问题。 */
 const tierCtx = (
   axes: { preset: string | null; sandbox: string },
-  opts: { answer?: string; questions?: "ok" | "absent" | "throws" } = {},
+  opts: { answer?: string; questions?: "ok" | "absent" | "throws"; approval?: string } = {},
 ): { ctx: { get(service: string): unknown }; approvals: string[]; asks: ReadonlyArray<StubAskQuestion>[] } => {
   const approvals: string[] = [];
   const asks: ReadonlyArray<StubAskQuestion>[] = [];
@@ -82,7 +89,7 @@ const tierCtx = (
         return { stateOf: (_session: unknown, key: string) => (key === "agentPreset" ? axes.preset : key === "sandboxMode" ? axes.sandbox : undefined) };
       }
       if (service === "approval") {
-        return { request: async (req: { reason: string }) => { approvals.push(req.reason); return "allowed-once"; } };
+        return { request: async (req: { reason: string }) => { approvals.push(req.reason); return opts.approval ?? "allowed-once"; } };
       }
       if (service === "userQuestions" && opts.questions !== "absent") {
         return {
@@ -179,8 +186,15 @@ const seedTrainSh = async (f: LaunchFixture, opts: { manifestSha?: string } = {}
   return subject;
 };
 
-const start = async (ctx: { get(service: string): unknown }, f: LaunchFixture, kernelDir: string, exec: unknown = plainExec): Promise<Receipt> => {
-  const tool = buildRunTrainingTool(ctx, { runsRoot: f.root, logDir: join(f.root, "logs"), kernelDir, ctx, canonicalRoots: [] }) as unknown as Tool;
+const start = async (
+  ctx: { get(service: string): unknown },
+  f: LaunchFixture,
+  kernelDir: string,
+  exec: unknown = plainExec,
+  awaitWindow?: typeof awaitGpuWindow,
+): Promise<Receipt> => {
+  const cfg = { runsRoot: f.root, logDir: join(f.root, "logs"), kernelDir, ctx, canonicalRoots: [], ...(awaitWindow !== undefined ? { awaitGpuWindow: awaitWindow } : {}) };
+  const tool = buildRunTrainingTool(ctx, cfg) as unknown as Tool;
   return await tool.execute({ action: "start", train_sh: f.trainSh, run_id: RUN_ID }, exec);
 };
 const execLogOf = (f: LaunchFixture): string[] =>
@@ -356,6 +370,7 @@ describe("L-修9——有人值守只留一张确认卡", () => {
     expect(noteOf(result)).toContain("①");
     expect(noteOf(result)).toContain("②");
     expect(noteOf(result)).toContain("由用户在界面上"); // 换档是用户的界面动作，不是给模型的绕行路
+    expect(noteOf(result)).not.toContain("改用 atf-unattended 预设"); // 旧措辞易被读成绕过确认的路径
     expect(observed.approvals).toHaveLength(0);
     expect(existsSync(f.ledger)).toBe(false);
     expect(execLogOf(f)).toEqual([]);
@@ -389,6 +404,49 @@ describe("L-修9——有人值守只留一张确认卡", () => {
     expect(detail).toContain("增强缺口");
     expect(detail).toContain("请求 200 条、实产 120 条");
     expect(detail).toContain("字段池不足");
+  });
+
+  it("L-修9 任务目录里没有倍率账 → 卡上不出训练数据那一段", async () => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    const observed = tierCtx(MANNED_TIERS[1]);
+    await start(observed.ctx, f, f.kernel.kernelDir, sessionExec);
+    const detail = String(observed.asks[0]?.[0]?.detail);
+    expect(detail).not.toContain("训练数据（装配）");
+    expect(detail).not.toContain("随机种子");
+  });
+
+  it("L-修9 任务目录里有倍率账 → 卡上有单据清单、各类行数×倍率、随机种子", async () => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    const variantsRoot = join(f.runDir, "data", "variants");
+    mkdirSync(variantsRoot, { recursive: true });
+    writeFileSync(join(variantsRoot, OVERSAMPLE_NOTE_FILENAME), JSON.stringify({
+      schema_version: "JointOversampleNote/v1", seed: 42, ratios: { pl: 1, swb: 2 },
+      classes: [
+        { doc_type: "pl", source_rows: 3, ratio: 1, final_rows: 3 },
+        { doc_type: "swb", source_rows: 2, ratio: 2, final_rows: 4 },
+      ],
+      merged: { row_count: 7, sha256: "0".repeat(64), builder_sha256: "0".repeat(64), passthrough: false },
+    }));
+    const observed = tierCtx(MANNED_TIERS[1]);
+    await start(observed.ctx, f, f.kernel.kernelDir, sessionExec);
+    const detail = String(observed.asks[0]?.[0]?.detail);
+    expect(detail).toContain("训练数据（装配）");
+    expect(detail).toContain("单据清单：pl、swb");
+    expect(detail).toContain("各类行数×倍率：pl 3 行×1 ＋ swb 2 行×2（合并后 7 行）");
+    expect(detail).toContain("随机种子：42");
+  });
+
+  it("L-修9 训练自动驾驶档（atf-training 预设＋完全权限）：确认卡通道缺席同样不启动——放行只发生在无人值守档", async () => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    const observed = tierCtx({ preset: "atf-training", sandbox: "danger-full-access" }, { questions: "absent" });
+    const result = await start(observed.ctx, f, f.kernel.kernelDir, sessionExec);
+    expect(result["started"]).toBe(false);
+    expect(result["outcome"]).toBe("unavailable");
+    expect(existsSync(f.ledger)).toBe(false);
+    expect(execLogOf(f)).toEqual([]);
   });
 });
 
@@ -478,5 +536,271 @@ describe("L-修1／L-修10——真内核登记命令的端到端", () => {
     expect(result["started"]).toBe(true);
     expect(observed.asks).toHaveLength(0);
     expect(readReleaseLedger(f.ledger)).toMatchObject([{ gate: "training_release", decided_by: "agent", note: "无人值守档：agent 自决" }]);
+  });
+});
+
+// ── 显卡排队：窗口命中后的再确认（排队窗口经配置注入——不依赖真机显卡空闲）──
+
+describe("L-修2／L-修10——显卡排队：窗口命中后的再确认", () => {
+  beforeEach((ctx) => guardTrainingLock(ctx));
+  beforeEach(() => { process.env["ATF_GPU_POLL_MS"] = "30000"; });
+  afterEach(() => { process.env["ATF_GPU_POLL_MS"] = "0"; });
+
+  /** 窗口桩：首探忙、下一次整组空闲，随后命中（等了 30 秒）。 */
+  const hitWindow: typeof awaitGpuWindow = async (options) => {
+    options?.onQueueStatus?.({ required: 1, idle: 0, waitedText: "0 秒", table: [] });
+    options?.onQueueStatus?.({ required: 1, idle: 1, waitedText: "30 秒", table: [] });
+    return { kind: "hit", snapshot: { waitedText: "30 秒", gpuIndexes: [0], table: [] } };
+  };
+  /** 窗口桩：等待被中止（会话取消等）。 */
+  const abortedWindow: typeof awaitGpuWindow = async () => ({ kind: "aborted" });
+
+  it("L-修10 无人值守档：窗口命中后不请求审批、不出卡，照常启动；放行记录的决定方是 agent", async () => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    const observed = tierCtx(UNATTENDED_AXES);
+    const result = await start(observed.ctx, f, f.kernel.kernelDir, sessionExec, hitWindow);
+    expect(result["started"]).toBe(true);
+    expect(observed.approvals).toHaveLength(0); // 窗口命中后的再确认不出
+    expect(observed.asks).toHaveLength(0); // 启动确认卡也不出
+    expect(readFileSync(f.marker, "utf8").trim()).toBe("recorded");
+    expect(result["release"]).toMatchObject({ result: "recorded", decided_by: "agent" });
+    expect(noteOf(result)).toContain("无人值守档：由 agent 决定启动");
+  });
+
+  it.each(MANNED_TIERS)("L-修2 $name：窗口命中后再确认一次——同意才启动", async (tier) => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    const observed = tierCtx({ preset: tier.preset, sandbox: tier.sandbox });
+    const result = await start(observed.ctx, f, f.kernel.kernelDir, sessionExec, hitWindow);
+    expect(result["started"]).toBe(true);
+    expect(observed.asks).toHaveLength(1); // 启动确认卡一张
+    expect(observed.approvals).toHaveLength(1); // 窗口命中后的再确认卡一次
+    expect(observed.approvals[0]).toContain("GPU 窗口命中，启动训练");
+    expect(observed.approvals[0]).toContain("已等待 30 秒");
+    expect((result["release"] as Record<string, unknown>).decided_by).toBe("user");
+  });
+
+  it("L-修2 有人值守档：窗口命中后的再确认被拒 → 不启动、不写放行记录", async () => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    const observed = tierCtx(MANNED_TIERS[0], { approval: "denied" });
+    const result = await start(observed.ctx, f, f.kernel.kernelDir, sessionExec, hitWindow);
+    expect(result["error"]).toBe("approval_denied");
+    expect(result["outcome"]).toBe("denied");
+    expect(existsSync(f.ledger)).toBe(false); // 排队在登记放行之前——再确认不过，账本里不留记录
+    expect(execLogOf(f)).toEqual(["1"]); // 只有确认之后的校验遍——没进 tmux
+    expect(tmuxAbsent()).toBe(true);
+  });
+
+  it("L-修2 等待被中止 → 不启动、不写放行记录", async () => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    const observed = tierCtx(MANNED_TIERS[0]);
+    const result = await start(observed.ctx, f, f.kernel.kernelDir, sessionExec, abortedWindow);
+    expect(result["error"]).toBe("approval_denied");
+    expect(result["outcome"]).toBe("cancelled");
+    expect(observed.approvals).toHaveLength(0); // 没等到窗口——不出再确认卡
+    expect(existsSync(f.ledger)).toBe(false);
+    expect(execLogOf(f)).toEqual(["1"]);
+    expect(tmuxAbsent()).toBe(true);
+  });
+
+  it("排队期间首探与空闲数变化各通报一次（聊天可见：等，或显式降档）", async () => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    await start(launchConfirmCtx(), f, f.kernel.kernelDir, plainExec, hitWindow);
+    const alerts = JSON.parse(readFileSync(join(f.runDir, "webui", "alerts.json"), "utf8")) as Array<{ kind: string; level: string; reason: string }>;
+    const queue = alerts.filter((alert) => alert.kind === "gpu_queue");
+    expect(queue.map((alert) => alert.level)).toEqual(["warn", "info"]);
+    expect(queue[0]?.reason).toContain("需 1 卡、现空闲 0");
+    expect(queue[0]?.reason).toContain("等待释放");
+    expect(queue[1]?.reason).toContain("现空闲 1");
+  });
+});
+
+describe("显卡排队的开关", () => {
+  beforeEach((ctx) => guardTrainingLock(ctx));
+
+  it("ATF_GPU_POLL_MS=0（直启旁路）：不进排队、不调窗口（测试与无需排队的部署用）", async () => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    let windowCalls = 0;
+    const never: typeof awaitGpuWindow = async () => {
+      windowCalls += 1;
+      return { kind: "hit", snapshot: { waitedText: "0 秒", gpuIndexes: [0], table: [] } };
+    };
+    const result = await start(launchConfirmCtx(), f, f.kernel.kernelDir, plainExec, never);
+    expect(result["started"]).toBe(true);
+    expect(windowCalls).toBe(0);
+  });
+});
+
+// ── 端到端：训练准备带装配 → 启动训练（一类与多类走同一条路）──
+
+/** 一个可装配的任务目录：工作区根 ws，其下 runs/<run_id> 里每类一个已登记的单据槽位，另有假模型目录。 */
+const seedAssembleTarget = (classes: Readonly<Record<string, number>>): { ws: string; runDir: string; modelDir: string } => {
+  const ws = tempRoot();
+  const modelDir = join(ws, "models", "fake-model");
+  mkdirSync(modelDir, { recursive: true });
+  writeFileSync(join(modelDir, "config.json"), "{}\n");
+  withAssemblableRun(ws, RUN_ID, classes, "v3");
+  return { ws, runDir: join(ws, "runs", RUN_ID), modelDir };
+};
+
+/** 跑一次训练准备（不带单据类型＝装配；替身段命令产出合并数据、合并账与训练配置）。 */
+const assemble = async (target: { ws: string; modelDir: string }, extra: Record<string, unknown>): Promise<Receipt> => {
+  const tool = buildPipelineTool({ get: () => undefined }, `node ${MOCK_ASSEMBLE}`, 30_000) as unknown as Tool;
+  return await tool.execute({ stage: "training_prep", run_id: RUN_ID, workspace_path: target.ws, base_model_path: target.modelDir, ...extra }, plainExec);
+};
+
+/** 装配之后给任务目录写启动件（指纹取自装配产出的训练配置——与登记时的对拍同口径），再用「启动训练」启动。 */
+const launchAfterAssemble = async (target: { ws: string; runDir: string }): Promise<{ f: LaunchFixture; result: Receipt; confirmDetail: string }> => {
+  const launchDir = join(target.runDir, "launch");
+  mkdirSync(launchDir, { recursive: true }); // 真实流程里由内核装配产出；段命令替身不产启动件
+  const f: LaunchFixture = {
+    root: join(target.ws, "runs"), runDir: target.runDir, launchDir,
+    trainSh: join(launchDir, "train.sh"),
+    marker: join(launchDir, "release-marker.txt"),
+    execLog: join(launchDir, "exec-log.txt"),
+    ledger: join(target.ws, "approval-ledger", "training-release.jsonl"),
+    configPath: join(target.runDir, "config", "iteration-config", "iteration-config.json"),
+    manifestPath: join(launchDir, "launch_manifest.json"),
+    kernel: writeStubKernel(target.ws),
+  };
+  await seedTrainSh(f);
+  const observed = tierCtx(MANNED_TIERS[0]);
+  const result = await start(observed.ctx, f, f.kernel.kernelDir, sessionExec);
+  return { f, result, confirmDetail: String(observed.asks[0]?.[0]?.detail) };
+};
+
+describe("L-修11／L-基4／L-基7——端到端：训练准备带装配 → 启动训练（一类与多类走同一条路）", () => {
+  beforeEach((ctx) => guardTrainingLock(ctx));
+
+  /** 启动训练成功回执的顶层键——一类与多类相同（结构不随单据数量分叉）。 */
+  const LAUNCH_RECEIPT_KEYS = ["log", "note", "probe", "reconcile", "release", "run_id", "started", "tmux", "user_summary"];
+
+  it("L-基4 多类单据（两个槽位，带一个不为 1 的倍率）：装配把倍率落到合并数据 → 确认卡上见到 → 启动训练先写放行记录再启动", async () => {
+    const target = seedAssembleTarget({ pl: 3, swb: 2 });
+    const prep = await assemble(target, { oversample: { pl: 1, swb: 2 }, seed: 42 });
+    expect(prep["ok"]).toBe(true);
+    expect(prep["assemble_effective"]).toBe(true);
+    // 合并数据：pl 三行原序，swb 两行各重复两次
+    const merged = readFileSync(join(target.runDir, "data", "variants", "train.jsonl"), "utf8").trim().split("\n")
+      .map((line) => (JSON.parse(line) as { row: string }).row);
+    expect(merged).toEqual(["pl-0", "pl-1", "pl-2", "swb-0", "swb-0", "swb-1", "swb-1"]);
+    const note = JSON.parse(readFileSync(join(target.runDir, "data", "variants", OVERSAMPLE_NOTE_FILENAME), "utf8")) as Record<string, unknown>;
+    expect(note["seed"]).toBe(42);
+    expect(note["ratios"]).toEqual({ pl: 1, swb: 2 });
+    expect(note["classes"]).toEqual([
+      { doc_type: "pl", source_rows: 3, ratio: 1, final_rows: 3 },
+      { doc_type: "swb", source_rows: 2, ratio: 2, final_rows: 4 },
+    ]);
+    const { f, result, confirmDetail } = await launchAfterAssemble(target);
+    expect(Object.keys(result).sort()).toEqual(LAUNCH_RECEIPT_KEYS);
+    expect(result["started"]).toBe(true);
+    expect(readFileSync(f.marker, "utf8").trim()).toBe("recorded"); // 启动时账本里已有本配置的记录
+    expect(readReleaseLedger(f.ledger)).toHaveLength(1);
+    expect(result["release"]).toMatchObject({ result: "recorded", decided_by: "user" });
+    // 用户在确认卡上看到这一轮的真实数据：单据清单、各类行数×倍率、随机种子
+    expect(confirmDetail).toContain("单据清单：pl、swb");
+    expect(confirmDetail).toContain("pl 3 行×1 ＋ swb 2 行×2（合并后 7 行）");
+    expect(confirmDetail).toContain("随机种子：42");
+    expect(confirmDetail).toContain("| learning_rate | 1e-4 |"); // 训练参数表读的是装配产出的训练配置
+  });
+
+  it("L-基7 一类单据（一个槽位）：同一条路——装配（倍率缺省全 1，不碰合并件）→ 启动训练；回执结构与多类相同", async () => {
+    const target = seedAssembleTarget({ pl: 3 });
+    const prep = await assemble(target, {});
+    expect(prep["ok"]).toBe(true);
+    expect(prep["assemble_effective"]).toBe(true);
+    expect(prep["oversample_applied"]).toBe(false);
+    expect(prep["oversample"]).toEqual({ pl: 1 });
+    expect(prep["seed"]).toBe(0);
+    expect(readFileSync(join(target.runDir, "data", "variants", "train.jsonl"), "utf8").trim().split("\n")).toHaveLength(3);
+    const { f, result, confirmDetail } = await launchAfterAssemble(target);
+    expect(Object.keys(result).sort()).toEqual(LAUNCH_RECEIPT_KEYS);
+    expect(result["started"]).toBe(true);
+    expect(readFileSync(f.marker, "utf8").trim()).toBe("recorded");
+    expect(readReleaseLedger(f.ledger)).toHaveLength(1);
+    expect(result["release"]).toMatchObject({ result: "recorded", decided_by: "user" });
+    expect(confirmDetail).toContain("单据清单：pl");
+    expect(confirmDetail).toContain("pl 3 行×1（合并后 3 行）");
+  });
+});
+
+// ── 检索断言（L-基3／L-拓1／L-拓3）：产品代码里与训练启动有关的几样东西，各只有该有的那些 ──
+
+const REPO_ROOT = join(import.meta.dirname, "..", "..");
+const SKIP_DIRS: ReadonlySet<string> = new Set(["node_modules", "dist"]);
+
+/** 产品代码里去掉注释后的文本（只看代码与字符串字面量）。 */
+const codeOf = (path: string): string => readFileSync(path, "utf8")
+  .replace(/\/\*[\s\S]*?\*\//g, "")
+  .replace(/(^|[^:])\/\/.*$/gm, "$1");
+
+const sourceFilesUnder = (root: string): string[] => {
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (SKIP_DIRS.has(entry.name)) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(entry.name)) out.push(full);
+    }
+  };
+  walk(root);
+  return out;
+};
+
+/** 产品代码的范围：packages/extensions 下各包的 src，与 src/core、src/agent、src/mcp。旧界面壳
+ *  src/ui 不在其中（它还会合成已退役工具的调用，随旧壳处置）。 */
+const PRODUCT_ROOTS = [
+  ...readdirSync(join(REPO_ROOT, "packages", "extensions"), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => `packages/extensions/${entry.name}/src`),
+  "src/core",
+  "src/agent",
+  "src/mcp",
+].filter((rel) => existsSync(join(REPO_ROOT, rel)));
+
+const productSources = (): Array<{ file: string; code: string }> => PRODUCT_ROOTS
+  .flatMap((rel) => sourceFilesUnder(join(REPO_ROOT, rel)))
+  .map((file) => ({ file, code: codeOf(file) }));
+
+describe("L-基3／L-拓1／L-拓3——检索断言：产品代码里与训练启动有关的几样东西，各只有该有的那些", () => {
+  /** 两个已退役的工具名还留在产品代码里的文件——只剩本步不动的网页两件（「发起训练」「联合训练」两个
+   *  按钮的消息模板与状态面；下一步随按钮一起删除）。 */
+  const RETIRED_TOOL_NAME_REFUGES = [
+    "packages/extensions/atf-ui/src/jointTrainState.ts",
+    "packages/extensions/atf-ui/src/snapshot.js",
+  ];
+
+  it("L-基3 产品代码里不再出现两个已退役的工具名（除注明不动的网页两件）", () => {
+    const hits = productSources()
+      .filter(({ code }) => code.includes("atf_launch_execute") || code.includes("atf_joint_train"))
+      .map(({ file }) => relative(REPO_ROOT, file)).sort();
+    expect(hits, "产品代码里仍出现已退役的工具名（除注明的网页两件外）").toEqual(RETIRED_TOOL_NAME_REFUGES);
+  });
+
+  it("L-基3 产品代码里的工具定义名有「启动训练」、没有两个已退役的工具", () => {
+    const names = new Set(productSources()
+      .flatMap(({ code }) => [...code.matchAll(/\bname:\s*"(atf_[a-z0-9_]+)"/g)].map((match) => match[1] ?? "")));
+    expect(names.has("atf_run_training")).toBe(true);
+    expect(names.has("atf_launch_execute")).toBe(false);
+    expect(names.has("atf_joint_train")).toBe(false);
+  });
+
+  it("L-拓1 「启动执行」的执行底座 runLaunchScript 在产品代码里零引用", () => {
+    const hits = productSources().filter(({ code }) => code.includes("runLaunchScript")).map(({ file }) => relative(REPO_ROOT, file));
+    expect(hits, "产品代码里仍引用 runLaunchScript").toEqual([]);
+  });
+
+  it("L-拓3 产品代码里调内核登记命令的地方只有一处", () => {
+    // 作为独立字符串字面量（命令行参数）出现才算调用——说明文字里的提及不算
+    const hits = productSources()
+      .filter(({ code }) => /["']--record-training-release["']/.test(code))
+      .map(({ file }) => relative(REPO_ROOT, file));
+    expect(hits, "调内核登记命令（--record-training-release）的地方").toEqual(["packages/extensions/atf-core/src/trainingRelease.ts"]);
   });
 });

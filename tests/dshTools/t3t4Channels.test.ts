@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildPipelineTool, resolveVisibleDevices, snapshotVisibleDevicesOf } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
 import { TRAINING_PIN_CONSTANTS } from "@atf/dsh-atf-core";
+import { withAssemblableRun } from "../fixtures/trainingLaunchStub.js";
 
 const MOCK = join(import.meta.dirname, "..", "fixtures", "mock_pipeline_params.mjs");
 /** D191 字段确认闸适配:setup 段前置落盘 FieldChoice/v1(用户已确认——合法通过态)。 */
@@ -80,6 +81,7 @@ describe("T3 卡位通道（显式 > 确认快照 > 不下传）", () => {
   it("段通道：快照有卡位而参数没给 → argv 带 --visible-devices；返回体 source=config_snapshot（段审批卡已退役——终值与来源见返回体）", async () => {
     const ws = tempRoot();
     const runDir = join(ws, "runs", "t3-snap");
+    withAssemblableRun(ws, "t3-snap");
     writeSnapshot(runDir, { visible_devices: "4,5,6,7" });
     const result = (await toolOf().execute(
       { stage: "training_prep", run_id: "t3-snap", workspace_path: ws, base_model_path: join(ws, "model") },
@@ -93,6 +95,8 @@ describe("T3 卡位通道（显式 > 确认快照 > 不下传）", () => {
   it("段通道：显式压过快照；两者皆无 → 不下传（回退部署层）且返回体如实标注", async () => {
     const ws = tempRoot();
     const runDir = join(ws, "runs", "t3-exp");
+    withAssemblableRun(ws, "t3-exp");
+    withAssemblableRun(ws, "t3-bare");
     writeSnapshot(runDir, { visible_devices: "4,5,6,7" });
     const record: string[] = [];
     const explicit = (await toolOf(record).execute(

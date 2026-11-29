@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildPipelineTool, PIPELINE_STAGES, baseModelPathGuidance, baseModelSourceOf } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
 import { STAGE_REGISTRY_ORDER } from "../../src/core/generated/stageOrder.js";
+import { withAssemblableRun } from "../fixtures/trainingLaunchStub.js";
 
 interface DshToolLike {
   name: string;
@@ -83,7 +84,7 @@ describe("A-E14b——argv 断言与其它段忽略", () => {
     mkdirSync(modelDir, { recursive: true });
     const approvals: string[] = [];
     const result = (await toolOf(approvalCtx(approvals)).execute(
-      { stage: "training_prep", run_id: "e14b-c", workspace_path: tempRoot(), base_model_path: modelDir },
+      { stage: "training_prep", run_id: "e14b-c", workspace_path: withAssemblableRun(tempRoot(), "e14b-c"), base_model_path: modelDir },
       fakeExec,
     )) as Record<string, unknown>;
     expect(result["ok"]).toBe(true);

@@ -37,8 +37,6 @@ export {
 export {
   WORKSPACE_TOOL_DEFINITIONS,
   WORKSPACE_TOOL_HANDLERS,
-  parseLaunchRequiredCards,
-  type LaunchGpuQueueFace,
   type LocalToolHandler,
   type LocalToolHost,
   type LocalToolResult,

@@ -594,8 +594,8 @@ export const trainingPrepAutoOf = (result: Record<string, unknown>): { ok: boole
 
 /** 三期批 1a：确认落账后自动重触发 training_prep 段（T7 时序硬规则下移——确认的新值
  *  即时进 iteration-config 与启动件,确认后不存在「旧参数产物」状态;失败不遮蔽确认成功,
- *  回执 training_prep_auto 如实投影并带显式重调指引）。innerCtx 放行形态=jointTrainFace
- *  先例（确认刚完成的段重触发不再弹审批——atf_pipeline_stage 直通）。 */
+ *  回执 training_prep_auto 如实投影并带显式重调指引）。innerCtx 里对 atf_pipeline_stage 的
+ *  审批请求直通（确认刚完成的段重触发不再弹审批）。 */
 export const autoRetriggerTrainingPrep = async (
   deps: ConfirmDeps,
   ctx: { get(service: string): unknown },

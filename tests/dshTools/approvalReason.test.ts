@@ -14,11 +14,10 @@ import { buildApprovalReason } from "../../packages/extensions/atf-tools/src/app
 const SRC_DIR = join(import.meta.dirname, "../../packages/extensions/atf-tools/src");
 const CALL_SITE_FILES = [
   "recordsFace.ts",
-  "mcpToolFace.ts",
   "confirmFace.ts",
   "trainingFace.ts",
   "fileFace.ts",
-  // jointTrainFace:装配卡已改训练启动确认卡(userQuestions 形态),退出审批面
+  // mcpToolFace:训练编排执行点 2026-11-29 退役后零 requestApproval 调用,退出审批面
   // pipelineFace/quantizeFace:ADR-0022 段审批/档位审批退役(直通留痕),requestApproval 调用点已删
   "preflightFace.ts",
 ] as const;

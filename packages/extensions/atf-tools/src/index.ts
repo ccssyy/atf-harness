@@ -37,7 +37,6 @@ import { buildConfirmTools } from "./confirmFace.js";
 import { buildPrelaunchReportTool } from "./prelaunchFace.js";
 import { buildAttachmentsTool } from "./attachmentsFace.js";
 import { buildRunTrainingTool, buildEvalTools, buildPublishModelTool, type TrainingToolsConfig } from "./trainingFace.js";
-import { buildJointTrainTool } from "./jointTrainFace.js";
 import { buildRecordsQueryTool } from "./recordsFace.js";
 import { MODEL_TOOL_NAMES } from "./mcpToolFace.js";
 
@@ -259,10 +258,6 @@ export async function apply(ctx: any, config: AtfToolsConfig): Promise<void> {
   console.log("[atf-tools] atf_attachments_assembly 已挂载");
   const trainCfg: TrainingToolsConfig = { runsRoot: config.runsRoot, logDir: config.logDir, kernelDir: config.kernelDir, ctx, models: { root: modelInventory.root, names: modelInventory.models }, bindRun: (runId) => manager.bindRun(runId) };
   ctx.tools.register(buildRunTrainingTool(ctx, trainCfg));
-  // E8（第二批重写）：单 run 槽位联合训练入口（唯一训练入口的多类面——槽位装配经
-  // atf_pipeline_stage 执行函数直调〔assemble=true〕，训练直调 atf_run_training 执行函数，
-  // 不出现 A/B 入口）。pipelineCommand 与段工具同源注入（零第二套段调用面）。
-  ctx.tools.register(buildJointTrainTool(ctx, { runsRoot: config.runsRoot, logDir: config.logDir, kernelDir: config.kernelDir, pipelineCommand, pipelineTimeoutMs: config.pipelineTimeoutMs, models: { root: modelInventory.root, names: modelInventory.models }, bindRun: (runId) => manager.bindRun(runId) }));
   for (const tool of buildEvalTools(ctx, { runsRoot: config.runsRoot, logDir: config.logDir, kernelDir: config.kernelDir, bindRun: (runId) => manager.bindRun(runId) })) ctx.tools.register(tool);
   ctx.tools.register(buildPublishModelTool(ctx, { runsRoot: config.runsRoot }));
   ctx.tools.register(buildRecordsQueryTool(ctx, { runsRoot: config.runsRoot, currentRunWorkspace: () => process.env["ATF_BASH_RUN_WORKSPACE"] ?? null }));

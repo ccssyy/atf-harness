@@ -172,7 +172,7 @@ const template = readFileSync(join(repoRoot, "deploy", "profiles", "web", "cordi
       expect(block).toContain(`- ${tool}`);
     }
     // 治理点排除（既有裁定「GPU 训练启动确认任何档位阻塞」因此无需废止）
-    for (const governed of ["atf_run_training", "atf_publish_confirm", "atf_publish_model", "atf_launch_execute", "atf_joint_train", "atf_scratch_exec", "atf_quantize_annotations"]) { // gate/admit 已改判链内免审(D170v2 步3)
+    for (const governed of ["atf_run_training", "atf_publish_confirm", "atf_publish_model", "atf_scratch_exec", "atf_quantize_annotations"]) { // gate/admit 已改判链内免审(D170v2 步3)；2026-11-29 两个退役的训练启动入口自名单去掉
       expect(block).not.toContain(`- ${governed}`);
       expect(block).not.toContain(governed);
     }
@@ -268,8 +268,8 @@ describe("ADR-0022 段3：训练链直通留痕 = chainTools 显式命中（无�
     expect(exemptOutcomeOf({ toolName: "chain_advance" }, {})).toBeNull();
     expect(exemptOutcomeOf({ toolName: "chain_advance" })).toBeNull();
   });
-  it("atf_* 契约工具恒 null（B 层确认卡保护，即使被误列进 chainTools）：训练启动/发布/release/编排/联合训练/门/准入/临时执行", () => {
-    for (const governed of ["atf_run_training", "atf_publish_confirm", "atf_publish_model", "atf_evaluate", "atf_launch_execute", "atf_joint_train", "atf_gate", "atf_admit_data", "atf_scratch_exec"]) {
+  it("atf_* 契约工具恒 null（B 层确认卡保护，即使被误列进 chainTools）：训练启动/发布/release/门/准入/临时执行", () => {
+    for (const governed of ["atf_run_training", "atf_publish_confirm", "atf_publish_model", "atf_evaluate", "atf_gate", "atf_admit_data", "atf_scratch_exec"]) {
       expect(outcomeOf(governed)).toBeNull();
     }
     expect(outcomeOf("atf_pipeline_stage", { preset: "atf-training", chainTools: ["atf_pipeline_stage"] })).toBeNull();

@@ -24,6 +24,7 @@ import { buildPipelineTool, PIPELINE_STAGES, SEGMENT_FACT_BY_KERNEL_STAGE } from
 import { STAGE_REGISTRY_ORDER } from "../../src/core/generated/stageOrder.js";
 import { readSegmentFacts } from "@atf/dsh-atf-core";
 import { readBindings } from "@atf/dsh-atf-core";
+import { withAssemblableRun } from "../fixtures/trainingLaunchStub.js";
 
 const tempRoots: string[] = [];
 const tempRoot = (): string => {
@@ -295,6 +296,8 @@ describe("A2/A3——exit 三态事实轨与绑定语义", () => {
     expect(readSegmentFacts(join(ws, "runs", "run-cb")).map((f) => f.segment)).toEqual(["candidate_build"]);
     // A-E14b：training_prep 段 base_model_path 必填（夹具按新契约补显式绝对路径——
     // 缺参即卡前快败 base_model_path_missing，专锚见 batchE14b.test.ts）
+    // 不带 doc_type 的 training_prep＝装配：装配前先查槽位与已登记单据，夹具备好盘面
+    withAssemblableRun(ws, "run-tp");
     const tp = await tool.execute({ stage: "training_prep", run_id: "run-tp", workspace_path: ws, base_model_path: join(ws, "model") }, execWithSession("s1"));
     expect(tp).toMatchObject({ ok: true, fact_segment: "training_prep", segment_fact_recorded: true });
     expect(readSegmentFacts(join(ws, "runs", "run-tp")).map((f) => f.segment)).toEqual(["training_prep"]);

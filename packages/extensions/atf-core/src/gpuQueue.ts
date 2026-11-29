@@ -3,7 +3,6 @@ export const TOOL_ACTION_LABELS: Readonly<Record<string, string>> = {
   atf_admit_data: "登记训练数据集",
   atf_label_qc_inspect: "抽检标注质量",
   atf_gate: "调用流程闸门核验",
-  atf_launch_execute: "启动训练编排",
   atf_create_experiment: "创建训练实验",
 };
 
@@ -78,12 +77,6 @@ export const queueStatusText = (waitedText: string): string =>
 
 /** 命中琥珀确认卡文案（danger_confirm 标题；真跑守门不变）。 */
 export const queueHitText = (gpuIndex: number): string => `GPU ${String(gpuIndex)} 已空闲，确认开跑？`;
-
-/** 命中琥珀确认卡预计占用文案（E8c·D159：业务话术替工程占位——动作名单源
- *  TOOL_ACTION_LABELS（atf_launch_execute＝启动训练编排），含占卡数与「GPU 空闲后
- *  自动开始」语义；排队链＝确认后入列，GPU 空闲即自动推进到本卡）。 */
-export const queueHitEstimateText = (gpuCount: number): string =>
-  `${TOOL_ACTION_LABELS["atf_launch_execute"] ?? "启动训练编排"}——占 ${String(gpuCount)} 卡，GPU 空闲后自动开始`;
 
 /** 排队编排器（会话级；管理定时器与事件发射——测试注入 pollMs 与 query）。 */
 export class GpuQueueOrchestrator {

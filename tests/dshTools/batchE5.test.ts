@@ -19,6 +19,7 @@ import { stubEvalRound } from "./evalRoundStub.js";
  * （genService 落 child_home 实锚 env 传递；prelaunch 非零快出——零审批消耗）。
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { withAssemblableRun } from "../fixtures/trainingLaunchStub.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -88,7 +89,7 @@ const writeIterationConfig = (runDir: string, outputDir: string): void => {
 describe("E5-H1 training_overrides 段命令直传（零 scratch 面）", () => {
   it("带 overrides 跑 training_prep：返回体全文零 atf_scratch_exec／training_overrides_json／next_step；argv 直传＋delivery 对账键在", async () => {
     const record: string[] = [];
-    const ws = tempRoot("e5-ws-");
+    const ws = withAssemblableRun(tempRoot("e5-ws-"), "e5-direct");
     const result = (await toolOf(record).execute(
       { stage: "training_prep", run_id: "e5-direct", workspace_path: ws, base_model_path: join(ws, "model"), training_overrides: { learning_rate: "2e-4", lora_rank: 32 } },
       fakeExec,
@@ -119,6 +120,7 @@ describe("E5-H1 training_overrides 段命令直传（零 scratch 面）", () => 
     const ws = tempRoot("e5-ws-");
     const runDir = join(ws, "runs", "e5-snap");
     mkdirSync(join(runDir, "webui"), { recursive: true });
+    withAssemblableRun(ws, "e5-snap");
     writeFileSync(join(runDir, "webui", "config-snapshot.json"), `${JSON.stringify({ schema_version: "WebUiConfigSnapshot/v1", confirmed: { learning_rate: "1e-4", lora_rank: "32" } }, null, 1)}\n`, "utf8");
     const result = await toolOf().execute(
       { stage: "training_prep", run_id: "e5-snap", workspace_path: ws, base_model_path: join(ws, "model") },
@@ -134,7 +136,7 @@ describe("E5-H1 training_overrides 段命令直传（零 scratch 面）", () => 
 
 describe("E5-H3 output_dir 终值呈现", () => {
   it("首跑无配置：返回体 output_dir=<runDir>/training（source=kernel_layout——内核 run 布局预期）", async () => {
-    const ws = tempRoot("e5-ws-");
+    const ws = withAssemblableRun(tempRoot("e5-ws-"), "e5-layout");
     const result = (await toolOf().execute(
       { stage: "training_prep", run_id: "e5-layout", workspace_path: ws, base_model_path: join(ws, "model") },
       fakeExec,
@@ -148,6 +150,7 @@ describe("E5-H3 output_dir 终值呈现", () => {
     const ws = tempRoot("e5-ws-");
     const runDir = join(ws, "runs", "e5-term");
     writeIterationConfig(runDir, join(runDir, "training"));
+    withAssemblableRun(ws, "e5-term");
     const result = (await toolOf().execute(
       { stage: "training_prep", run_id: "e5-term", workspace_path: ws, base_model_path: join(ws, "model") },
       fakeExec,

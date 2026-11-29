@@ -77,7 +77,6 @@ export const exemptOutcomeOf = (
     // atf_label_qc_resolve 等）直通到 B 层业务确认卡——宿主泛化审批面板（拒绝/
     // 允许一次）与逐项确认卡重复且形态错误（零决策内容文案），卡面决定权归
     // 逐项确认卡（D192「任何档位都走前置确认卡」的载体=B 层卡，非宿主面板）。
-    // governance（atf_launch_execute）不在此列——治理点宿主面板照旧。
     if (APPROVAL_SEMANTICS_BY_TOOL[toolName] === "user_decision") {
       return { outcome: "allowed-once", basis: "bridge-confirm" };
     }

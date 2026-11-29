@@ -172,25 +172,14 @@
   {
    "entry": "atf_run_training",
    "category": "模型给定路径",
-   "guard": "train_sh 绝对路径＋run 树（runsRoot）或本 run 目录内（run_tree_escape，P0 加）；prelaunch 报告在场检查；base_model.path 本地复核（model_path_missing）；端口预检（port_occupied_non_residue fail-closed）；审批通过后 DRY_RUN=1 校验（dry_run_check_failed，P0 挪位）；tmux 命名域＋双启请示＋启动探活",
+   "guard": "按执行顺序：train_sh 路径校验（绝对路径，且在 run 树 runsRoot 或本 run 目录内——按符号链接解析后的真实路径判，run_tree_escape）→ 启动前报告在场检查（prelaunch_report_missing）→ 训练配置在场检查（iteration_config_missing）→ 基座模型本地复核（model_path_missing）→ 端口预检（port_occupied_non_residue fail-closed）→ 确认卡（见 confirmation）→ 确认之后带 DRY_RUN=1 的预演校验（dry_run_check_failed）→ 方案确认值对账（train_sh_reconcile_failed）→ 显卡排队（整组 nproc 卡空闲才命中；等待被中止不启动）→ 同一任务重复启动请示（double_launch_not_confirmed）→ 登记放行记录（atf-core trainingRelease.ts：训练配置须在任务目录内、指纹与启动清单对拍、调内核登记命令；写不成就不启动）→ tmux 会话启动＋探活。2026-11-29 核对（work/20261129-training-launch-single-entry 第二步）",
    "trigger": "模型工具调用（action=start；action=status 只读不起进程）",
-   "confirmation": "有人值守档：danger 审批卡逐次人工确认（真实 GPU 代价操作；owner 2026-11-24 保审批前不执行脚本裁定；owner 裁定 1 乙）。无人值守档：按档位定义由 agent 决定并落账 decided_by=agent（atf-tools/src/permissionTier.ts 头注）——该档放行与记账的实现不在 2026-11-26 的核对范围，未核；测试通道的全自动预设试跑会直接检验",
+   "confirmation": "有人值守的两个档（guarded／full-access）：各出一张启动确认卡（提问通道；选项「确认启动」／「暂停，我要改参数」），正文＝数据构造状态与增强缺口警示、训练数据（任务目录里有倍率账时：单据清单、各类行数×倍率、随机种子）、训练参数表、脚本链接，加原审批卡三句话；原宿主审批卡不再出，确认卡通道缺席或出错一律不启动。显卡窗口命中后的再确认卡照出（审批通道）。无人值守档：不出卡、不请求审批，由 agent 决定并记账（放行记录 decided_by=agent）；同一任务已有训练在跑时不终止在跑的训练、不启动。2026-11-29 起由 atf_run_training 自己登记放行记录再启动",
    "files": [
-    "packages/extensions/atf-tools/src/trainingFace.ts"
+    "packages/extensions/atf-tools/src/trainingFace.ts",
+    "packages/extensions/atf-core/src/trainingRelease.ts"
    ],
-   "note": "train_sh 由模型参数给定——审批前只做检查不执行脚本（P0 前曾审批前执行两遍，SEC-1）；归入本入口依据＝start 链实现在 trainingFace.ts execute 内"
-  },
-  {
-   "entry": "atf_joint_train",
-   "category": "模型给定路径（直接调 atf_run_training 的执行体）",
-   "guard": "与 atf_run_training 同一执行体＝同一条守卫链（路径校验/prelaunch/模型复核/端口预检/审批后 DRY_RUN 校验）；前置另有槽位对账与联合启动确认卡",
-   "trigger": "模型工具调用（run_id/workspace_path/oversample 等）",
-   "confirmation": "训练启动确认卡（userQuestions「确认启动」；通道缺席＝拒绝执行 joint_launch_confirm_unavailable）",
-   "files": [
-    "packages/extensions/atf-tools/src/jointTrainFace.ts",
-    "packages/extensions/atf-tools/src/trainingFace.ts"
-   ],
-   "note": "jointTrainFace:497 经 buildRunTrainingTool 直调同一 execute——不另起执行面；归入依据＝启动件路径由 assemble 落点派生（launch/train.sh）"
+   "note": "train_sh 由模型参数给定——确认之前只做检查不执行脚本（P0 前曾审批前执行两遍，SEC-1）；启动件由训练准备（atf_pipeline_stage 不带单据类型＝装配）产出，不论几类单据；归入本入口依据＝start 链实现在 trainingFace.ts execute 内。2026-11-29：「启动执行」（atf_launch_execute）与「联合训练」（atf_joint_train）两个入口退役、自本清单删除——前者经 launch.sh 直起（执行底座 runLaunchScript 已删），后者直调本入口的执行函数；模型面上能启动训练的工具只剩本入口"
   },
   {
    "entry": "atf_quantize_annotations",
@@ -204,24 +193,11 @@
    "note": "核清后定＝路径固定：命令串装配面单源（index.ts:250 python3 <kernelDir>/tools/quantize_annotations.py），模型传不了命令或脚本路径，只有数据路径参数（且受白名单与落点守卫）——与 atf_pipeline_stage 同类，不是「模型给定路径」"
   },
   {
-   "entry": "atf_launch_execute",
-   "category": "模型给定路径（启动脚本是模型可传参数）",
-   "guard": "resolveLaunchShPath 三形态守卫（绝对＝本 run 目录内 run_tree_escape；相对＝run 树优先/scratch 回落）；放行记录登记（--record-training-release，内核审批账本闸）；GPU 排队挂门；启动确认卡（P0 后通道缺席/异常＝不放行，无人值守档由 agent 自决并记账）；已知边界（2026-11-26 核对时发现，未处置）：路径判定不解析符号链接——run 目录内的链接若指向目录外，按字面路径放行（atf_run_training 的 train_sh 已按真实路径判定，见其 guard）",
-   "trigger": "模型工具调用（launch_sh 三形态/run_id/workspace_path）",
-   "confirmation": "训练启动确认卡——用户「确认启动」；暂停＝launch_paused_by_user 不启动",
-   "files": [
-    "packages/extensions/atf-core/src/workspaceTools.ts",
-    "packages/extensions/atf-core/src/scratchExec.ts",
-    "packages/extensions/atf-tools/src/mcpToolFace.ts"
-   ],
-   "note": "执行底座＝scratchExec.ts 的 runScratchCommand/runLaunchScript（spawn）；放行账本登记与启动参数在 workspaceTools.ts launchExecuteHandler；确认卡在 mcpToolFace.ts launchConfirmCardOf——机器半只登记 scratchExec.ts（真正起子进程的文件）"
-  },
-  {
    "entry": "atf_pipeline_stage",
    "category": "路径固定",
    "guard": "段参数 schema 校验＋内核段闸（卡域/闭集带/段序）；pipelineCommand 装配单源（index.ts:177＝boot 预检 L1 派生 python3 <kernelDir>/tools/walkthrough_pipeline.py → env → config mock 缺省）",
    "trigger": "模型工具调用（stage/run_id/workspace_path/段参数）",
-   "confirmation": "无独立人工卡——APPROVAL_SEMANTICS_BY_TOOL=chain_advance（链内直通留痕，ADR-0022）；联合训练路径的内部段审批由联合启动确认卡承接（jointTrainFace innerCtx）",
+   "confirmation": "无独立人工卡——APPROVAL_SEMANTICS_BY_TOOL=chain_advance（链内直通留痕，ADR-0022）；不带单据类型的 training_prep＝装配，装配之前 harness 先查单据槽位、已登记单据与倍率键集（不过即拒，不跑内核）",
    "files": [
     "packages/extensions/atf-tools/src/pipelineFace.ts"
    ],

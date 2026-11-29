@@ -16,8 +16,8 @@
  * 塞进去会把确认屏变成阅读屏。读盘只读（field-config.json＋experiment_setup_report.md），
  * 不重算不渲染第二套 prompt——渲染权在内核。
  *
- * 不承担审批（材料不是闸）：本工具免审批——放行闸在 atf_launch_execute／atf_run_training
- * 的既有审批链；本工具只产材料。也不设第二套来源校验（E4-乙改动 3）：iteration-config 的
+ * 不承担审批（材料不是闸）：本工具免审批——放行闸在 atf_run_training（确认卡→登记放行
+ * 记录→启动）；本工具只产材料。也不设第二套来源校验（E4-乙改动 3）：iteration-config 的
  * param_sources 来源串校验单源在内核 build_prelaunch_report（validate_param_sources——
  * 内核 b9 起接受 user_confirmed(ref=stage:training_overrides)：内核 training_prep 段按
  * --training-overrides 落账的确认来源）；harness 不复制该闸门、不因来源形态拒绝——
@@ -59,7 +59,7 @@ export const buildPrelaunchReportTool = (
     name: "atf_prelaunch_report",
     description:
       "生成/回读训练启动前报告（只读材料面，免审批）：定位 run 树（workspace_path＋run_id——与 atf_pipeline_stage 同值；run 不存在即拒，不代建）→ 探测 IterationConfig（config/iteration-config/iteration-config.json，v2 存量 prep/ 形态兜底）→ 调内核 build_prelaunch_report.py 在 <run>/launch/prelaunch-report.md 生成报告（需 launch 产物在场：train.sh/launch_manifest——缺即拒并指路先跑 training_prep）→ 返回报告路径＋字节＋摘要（头部行）。" +
-      "材料不是闸：放行仍走 atf_launch_execute／atf_run_training 既有审批链；param_sources 来源串校验单源在内核脚本（b9 起接受 user_confirmed(ref=stage:training_overrides)）——本工具不设第二套来源校验，脚本裁决如实回传。报告已生成时幂等重跑（内核脚本覆盖重写）。",
+      "材料不是闸：放行仍走 atf_run_training（在它的确认卡上确认后登记放行记录并启动）；param_sources 来源串校验单源在内核脚本（b9 起接受 user_confirmed(ref=stage:training_overrides)）——本工具不设第二套来源校验，脚本裁决如实回传。报告已生成时幂等重跑（内核脚本覆盖重写）。",
     parameters: {
       run_id: { type: "string", required: true, description: "run 标识（落点 <workspace_path>/runs/<run_id>——与 atf_pipeline_stage 同值；run 不存在即拒）" },
       workspace_path: { type: "string", required: true, description: "workspace 根（绝对路径——与 atf_pipeline_stage 的 workspace_path 同值；落点解析 canonical RunLayout 优先）" },
@@ -170,7 +170,7 @@ export const buildPrelaunchReportTool = (
         prompt_field_lines: promptPreview.promptLines,
         ...(promptPreview.verbatimFields.length > 0 ? { fields_using_verbatim_text: promptPreview.verbatimFields } : {}),
         ...(promptPreview.unavailable !== undefined ? { training_prompt_preview_unavailable: promptPreview.unavailable } : {}),
-        note: "训练启动前材料（不承担审批——放行走 atf_launch_execute/atf_run_training 既有审批链）；training_prompt_preview 是只读呈现，原样转述给用户即可",
+        note: "训练启动前材料（不承担审批——放行走 atf_run_training）；training_prompt_preview 是只读呈现，原样转述给用户即可",
       });
     },
   });

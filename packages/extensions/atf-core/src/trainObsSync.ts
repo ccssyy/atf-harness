@@ -222,9 +222,8 @@ export const trainObsTick = async (
       writeProg(runDir, buildProgressFromTrainerLog(tail, numEpochs, nowIso));
       if (tail.percentage >= 100) {
         state.stopped = true; // percentage ≥100＝终态——写一次后停环（防复活）
-        // D50 补：观测环终态即写 completion.json（status ok）——launch 执行链
-        // （atf_launch_execute——launch.sh 无 harness 尾声，training/exit.code 缺席）
-        // 与 atf_run_training 双路径通吃的完成锚写者；exit.code 尾声件在场则回填真值，
+        // D50 补：观测环终态即写 completion.json（status ok）——atf_run_training 启动的训练的
+        // 完成锚写者；exit.code 尾声件在场则回填真值，
         // 缺席＝null 如实（首写者胜/重训覆写在写方单源）。
         writeTrainingCompletion(runDir, {
           status: "ok",

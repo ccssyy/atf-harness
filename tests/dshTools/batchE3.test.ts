@@ -34,6 +34,7 @@ import {
 } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
 import { buildConfirmTools } from "../../packages/extensions/atf-tools/src/confirmFace.js";
 import { resolvePreflightRunDir as resolvePreflightRunDirForE3 } from "../../packages/extensions/atf-tools/src/preflightFace.js";
+import { withAssemblableRun } from "../fixtures/trainingLaunchStub.js";
 
 /** resolvePreflightRunDir 直测桩（E3 补：wp 显式 canonical 优先口径）。 */
 const plainExecForE3 = (): object => ({ agent: { session: { id: "sess-e3-pf" } }, callId: "e3-pf", signal: undefined });
@@ -639,7 +640,7 @@ describe("E3-3 confirmFace 落点三级单源（缺口 D——快照与内核读
 // 修法：显式给的照传；再水合只在「没给」时兜底。
 describe("training_prep 基模型通道（assemble 模式不丢显式值）", () => {
   it("assemble ＋ 显式绝对路径 → argv 带 --base-model 与该路径", async () => {
-    const ws = tempRoot("e3-ws-");
+    const ws = withAssemblableRun(tempRoot("e3-ws-"), "bp-abs");
     const result = await toolOf().execute(
       {
         stage: "training_prep",
@@ -656,7 +657,7 @@ describe("training_prep 基模型通道（assemble 模式不丢显式值）", ()
   });
 
   it("assemble 未给路径 → 不追 --base-model（必填豁免，内核再水合单源）", async () => {
-    const ws = tempRoot("e3-ws-");
+    const ws = withAssemblableRun(tempRoot("e3-ws-"), "bp-none");
     const result = await toolOf().execute(
       { stage: "training_prep", run_id: "bp-none", workspace_path: ws, assemble: true },
       fakeExec,

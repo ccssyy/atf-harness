@@ -115,7 +115,7 @@ describe("批㊶-I 部署模板（产品级单源——审批映射／goal 收�
       "atf_pipeline_stage", "atf_config_confirm", "atf_training_preflight", "atf_records_query",
       "atf_label_qc_resolve", "atf_admit_data", "atf_gate",
     ]);
-    for (const governed of ["atf_run_training", "atf_publish_confirm", "atf_publish_model", "atf_launch_execute", "atf_joint_train", "atf_scratch_exec", "atf_quantize_annotations"]) {
+    for (const governed of ["atf_run_training", "atf_publish_confirm", "atf_publish_model", "atf_scratch_exec", "atf_quantize_annotations"]) { // 2026-11-29：两个退役的训练启动入口自名单去掉
       expect(policy?.chainTools ?? []).not.toContain(governed);
     }
   });

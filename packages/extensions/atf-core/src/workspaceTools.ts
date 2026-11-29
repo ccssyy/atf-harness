@@ -9,7 +9,6 @@
  * - INV-D：模型发 tool_call（LlmDecision 闭集零改动），工作区动作在 harness 侧本地 handler
  *   执行——脚本指令类型不进模型面；脚本专用步骤轨（scenario.ts）零改动，两轨并存；
  * - 审批策略：atf_scratch_write / atf_scratch_exec 已退役（B类-A，2026-11-23，改 vendor bash）；
- *   atf_launch_execute 需审批（执行类默认审批；账本轨 CAS 一次性消费 / 问答轨弹窗，不变）；
  *   atf_skill_read 免审批（纯读）；
  * - 产物只经既有晋升闸 A 进 artifacts（本批无模型面 promote，登记 backlog）；
  * - 注册隔离：本文件工具**不进** TOOL_DEFINITIONS（bridge 方法面零 diff）——经
@@ -19,21 +18,8 @@
  */
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
-import { existsSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import {
-  ensureExecDirs,
-  findBash,
-  guardedScratchWrite,
-  LAUNCH_WAIT_MS_DEFAULT,
-  buildScratchExecEnv,
-  findPython3,
-  readLaunchState,
-  runScratchCommand,
-  runLaunchScript,
-  SCRATCH_WRITE_MAX_BYTES,
-  type LaunchReady,
-} from "../../../../src/core/workspace/scratchExec.js";
+import { realpathSync } from "node:fs";
+import { join } from "node:path";
 /** 目标是否在根内（realpath 归一；原 fileRoots 的纯函数，B5 后内联）。 */
 const withinRootOf = (
   path: string,
@@ -49,11 +35,7 @@ const withinRootOf = (
   if (base === "/") return target.startsWith("/");
   return target === base || target.startsWith(base + "/");
 };
-import { startLossIngest } from "@atf/dsh-atf-core";
-import { recordFirstLaunchAt } from "@atf/dsh-atf-core";
-import {
-} from "@atf/dsh-atf-core";
-import { releaseSubjectShaOf, safeScratchPath } from "@atf/dsh-atf-core";
+import { safeScratchPath } from "@atf/dsh-atf-core";
 import {
   KERNEL_ERROR_FACE_CODES,
   kernelErrorEnvelopeCode,
@@ -69,27 +51,6 @@ import { type SchemaNode } from "./canonical.js";
 import { type ToolDefinition } from "./toolDefinition.js";
 
 const HEX64 = "^[0-9a-f]{64}$";
-
-/** 编排主路径 GPU 排队面（批㊶-S4b T1——结构契约归 core，实现由装配方注入）。
- *  排队语义单源在扩展层 gpuQueueFace 既有面（core 直引不可达：dist 构建图 rootDir=src
- *  不含 packages/）——本契约只约定返回闭集：轮询旋钮（ATF_GPU_POLL_MS 同源 0＝直启旁路）、
- *  整组空闲判定、gpu_queue 通报、命中琥珀卡全在适配实现内（gpuQueueFace 同型挂法）。
- *  装配缺席（host.gpuQueueFace === undefined）＝不排队直启——编排语义回退现状。 */
-export interface LaunchGpuQueueFace {
-  gateLaunch(input: {
-    /** 启动所需卡数；null＝launch.sh/launch_manifest 均未声明 nproc（卡数不可判——
-     *  fail-closed 不排队但发通报，不阻塞主线：owner 裁定固化）。 */
-    requiredCards: number | null;
-    /** run 目录（通报落点——alerts/notifications 既有 gpu_queue 通知面）。 */
-    runDir: string;
-    /** launch.sh 相对路径（通报与琥珀卡文案承载）。 */
-    launchShRel: string;
-  }): Promise<
-    | { verdict: "proceed"; queued: boolean; waited_text?: string; amber?: "approved"; queue_note?: string }
-    | { verdict: "aborted" }
-    | { verdict: "denied"; outcome: string }
-  >;
-}
 
 /** 本地工具宿主（TUI/resume 装配；测试注入临时目录）。 */
 export interface LocalToolHost {
@@ -111,8 +72,6 @@ export interface LocalToolHost {
   sessionId?: string;
   /** launch.sh 执行等待上限覆盖（测试；缺省 120s，未退出不杀） */
   launchWaitMs?: number;
-  /** 编排主路径 GPU 排队面（批㊶-S4b T1；web 桥装配注入——TUI/resume 缺席＝直启回退） */
-  gpuQueueFace?: LaunchGpuQueueFace;
   /** DSH 家（目录结构 v1 工具链：注册表/会话桶定位根）。web 桥装配注入（DSH_HOME env
    *  同源）；缺席时 handler 回退 env→~/.dsh 解析链（与 vendor home-paths 缺省一致）。 */
   dshHome?: string;
@@ -129,19 +88,6 @@ export type LocalToolResult =
 export type LocalToolHandler = (params: unknown, host: LocalToolHost) => Promise<LocalToolResult>;
 
 const rejected = (reason: string, detail?: unknown): LocalToolResult => ({ kind: "rejected", reason, detail });
-
-/** 批㊶-S4b T1：编排启动所需卡数派生（对照 trainingFace 派生逻辑——launch.sh
- *  NPROC_PER_NODE ＞ launch_manifest nproc_per_node/nproc ＞ null＝卡数不可判）。 */
-export const parseLaunchRequiredCards = (launchShText: string, manifest: Record<string, unknown> | undefined): number | null => {
-  const shMatch = /^NPROC_PER_NODE=['"]?([0-9]+)['"]?\s*$/m.exec(launchShText);
-  if (shMatch !== null) {
-    const parsed = Number.parseInt(shMatch[1] ?? "0", 10);
-    if (Number.isInteger(parsed) && parsed >= 1) return parsed;
-  }
-  const raw = manifest?.["nproc_per_node"] ?? manifest?.["nproc"];
-  const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number.parseInt(raw, 10) : Number.NaN;
-  return Number.isInteger(n) && n >= 1 ? n : null;
-};
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -197,65 +143,6 @@ const SKILL_READ_CANONICAL: SchemaNode = {
     references: { type: "array", optional: true, items: { type: "string" } },
     file: { type: "string", optional: true },
     truncated: { type: "boolean", optional: true },
-  },
-};
-
-/** atf_launch_execute 参数。
- *
- *  两种调用形态等价（run 直调优先）：真机教训是启动件本来就由内核落在 <run>/launch/，
- *  而参数面把 launch_sh 的语义锁死在 scratch（launch_ready）——模型手上没有 scratch 路径，
- *  于是判定「没有合法调用方式」并把执行推回 operator。系统知识不得由持有人提示词承载：
- *  形态须在 schema 与错误回流里自陈。
- *    ① run 直调：run_id（+ workspace_path）→ launch_sh 缺席时默认 <run>/launch/launch.sh；
- *    ② scratch 路径：已随 atf_scratch_exec 退役（B类-A，2026-11-23）——
- *       现只有 run 直调形态；scratch 相对路径仍可传但需自陈（见 resolveLaunchShPath）。
- *  launch_sh 自身三形态（绝对＝run 树内守卫／相对＝run 树优先／scratch 回落）见
- *  resolveLaunchShPath；config 省略时按 run 树 canonical→legacy 探测（见 handler）。
- */
-const LAUNCH_EXECUTE_PARAMS: SchemaNode = {
-  type: "object",
-  required: [],
-  properties: {
-    run_id: {
-      type: "string",
-      optional: true,
-      description: "run 标识（run 直调形态）：定位 <workspace_path>/experiments/<exp>/runs/<run_id>；launch_sh 省略时取其 launch/launch.sh",
-    },
-    workspace_path: {
-      type: "string",
-      optional: true,
-      description: "工作区根（run 直调形态，可选）：run 落在 <workspace_path>/experiments/<exp>/runs/<run_id>（RunLayout/v2 单源）；缺省按会话 cwd→工作区身份→实例配置解析",
-    },
-    launch_sh: {
-      type: "string",
-      optional: true,
-      description: "launch.sh 路径，两种形态：绝对路径（须在本 run 目录内）／run 树内相对路径（如 launch/launch.sh）。run 直调形态下可省略（默认 <run>/launch/launch.sh）",
-    },
-    config: {
-      type: "string",
-      optional: true,
-      description: "IterationConfig 路径（run 树内相对或绝对均可）。省略时按 run 树 prep/iteration-config/iteration-config.json → prep/iteration-config.json 探测；提供后执行放行记录登记（--record-training-release，须用户确认），随后执行 launch.sh",
-    },
-    note: { type: "string", optional: true, description: "放行记录备注（缺省标注来源为启动确认卡）" },
-  },
-};
-
-const LAUNCH_EXECUTE_CANONICAL: SchemaNode = {
-  type: "object",
-  strict: false,
-  required: ["ok", "release_recorded", "release_result", "state", "log_path", "timed_out"],
-  properties: {
-    ok: { const: true },
-    release_recorded: { type: "boolean" },
-    release_result: { type: "string" },
-    state: { type: "string" },
-    launcher_count: { type: "integer", optional: true },
-    effect_started: { type: "boolean", optional: true },
-    pid: { type: "integer", optional: true },
-    log_path: { type: "string" },
-    timed_out: { type: "boolean" },
-    exit_code: { type: "integer", optional: true },
-    launch_sh: { type: "string", optional: true },
   },
 };
 
@@ -416,14 +303,6 @@ const askUserHandler: LocalToolHandler = async (rawParams, host) => {
 /** 工作区工具面（7 个；与 TOOL_DEFINITIONS 分册——不进桥接方法面，注册走 createWithWorkspaceTools）。ask_user_for_input 为 F5 改动四 4.1 增补（2026-09-26，工具面 4→5）；atf_create_experiment／atf_rebind_workspace 为目录结构 v1 工具链增补（2026-10-16，工具面 5→7——TUI/resume 与 WebUI 桥面同源装配；MCP/ACP 不装配零风险）。 */
 export const WORKSPACE_TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
-    name: "atf_launch_execute",
-    description:
-      "训练启动放行与执行（须审批，harness 专执行点）：G5 preview 闭合且 launch.sh 已生成后，由用户确认触发——harness 先按 IterationConfig 登记训练放行记录（--record-training-release，内核审批账本），再执行 launch.sh（其内置 TRAINING_RELEASE 闸核对该记录）。不要自行调用本工具之外的任何方式启动训练；未经用户确认不得发起。",
-    parameters: LAUNCH_EXECUTE_PARAMS,
-    requires_approval: true,
-    canonical_output: LAUNCH_EXECUTE_CANONICAL,
-  },
-  {
     // F5 改动四 4.1（2026-09-26）：confirm 型请示——抽取契约发布确认走真人卡面落账，
     // 确认凭据（user_confirmation＋approval_ref）由 harness 合成随工具结果下发。
     name: "ask_user_for_input",
@@ -479,282 +358,6 @@ const appendKernelErrorFaceLog = async (scratchDir: string, entry: {
 
 
 
-/** D115：launch_sh 三形态解析——绝对路径＝runDir 树内守卫（越界拒）；相对路径＝runDir 树内
- *  优先（launch/ 布局正道落点，禁滞留旧条目——新件在 run 树时不被旧 scratch 条目遮蔽），
- *  scratch 回落存量语义（run 树无该相对路径时）。 */
-const resolveLaunchShPath = (
-  host: LocalToolHost,
-  launchSh: string,
-): { ok: true; abs: string } | { ok: false; reason: string; message: string } => {
-  const runDir = host.runDir;
-  if (isAbsolute(launchSh)) {
-    if (runDir === undefined) {
-      return { ok: false, reason: "run_tree_form_disabled", message: "绝对路径启动件须 runDir 装配在场（当前装配面缺席——用 scratch 相对路径形态）" };
-    }
-    const abs = resolve(launchSh);
-    const rel = relative(runDir, abs);
-    if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
-      return { ok: false, reason: "run_tree_escape", message: `绝对路径启动件须位于本 run 目录内（${runDir}），越界拒绝: ${launchSh}` };
-    }
-    return { ok: true, abs };
-  }
-  if (runDir !== undefined) {
-    const runTreeAbs = resolve(runDir, launchSh);
-    const rel = relative(runDir, runTreeAbs);
-    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel) && existsSync(runTreeAbs)) {
-      return { ok: true, abs: runTreeAbs };
-    }
-  }
-  const guard = safeScratchPath(host.scratchDir, launchSh);
-  if (!guard.ok) return { ok: false, reason: "path_escape", message: guard.error.message };
-  return { ok: true, abs: guard.value.resolved };
-};
-
-/** D115：config（IterationConfig）同款三形态解析（run 树内优先——prep/ 布局；scratch 回落）。 */
-const resolveConfigPath = (
-  host: LocalToolHost,
-  configPath: string,
-): { ok: true; abs: string } | { ok: false; reason: string; message: string } => {
-  const runDir = host.runDir;
-  if (isAbsolute(configPath)) {
-    if (runDir === undefined) {
-      return { ok: false, reason: "run_tree_form_disabled", message: "绝对路径配置须 runDir 装配在场（当前装配面缺席——用 scratch 相对路径形态）" };
-    }
-    const abs = resolve(configPath);
-    const rel = relative(runDir, abs);
-    if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
-      return { ok: false, reason: "run_tree_escape", message: `绝对路径配置须位于本 run 目录内（${runDir}），越界拒绝: ${configPath}` };
-    }
-    return { ok: true, abs };
-  }
-  if (runDir !== undefined) {
-    const runTreeAbs = resolve(runDir, configPath);
-    const rel = relative(runDir, runTreeAbs);
-    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel) && existsSync(runTreeAbs)) {
-      return { ok: true, abs: runTreeAbs };
-    }
-  }
-  const guard = safeScratchPath(host.scratchDir, configPath);
-  if (!guard.ok) return { ok: false, reason: "path_escape", message: guard.error.message };
-  return { ok: true, abs: guard.value.resolved };
-};
-
-const launchExecuteHandler: LocalToolHandler = async (rawParams, host) => {
-  if (!isPlainObject(rawParams)) return rejected("invalid_input", { message: "参数须为 JSON 对象" });
-  const note = stringParam(rawParams, "note") ?? "训练启动确认卡放行";
-
-  // ① launch.sh 定位（形态收敛）：显式 launch_sh 三形态直通；缺席则按 run 直调取
-  // <run>/launch/launch.sh。缺参不静默——错误里把两种合法形态都点名，模型不必猜。
-  let launchShRel = stringParam(rawParams, "launch_sh");
-  let launchTargetForm = "explicit";
-  if (launchShRel === undefined) {
-    if (host.runDir === undefined) {
-      return rejected("launch_target_unresolved", {
-        message:
-          "未给出 launch_sh，且当前装配无 run 目录可回退——请改用任一种合法形态：" +
-          "① run 直调：run_id（+ workspace_path）由工具按 RunLayout 定位 <run>/launch/launch.sh；" +
-          "② 显式路径：launch_sh 传 launch/launch.sh（run 树内相对）或 atf_scratch_exec 返回的 launch_ready.launch_sh",
-      });
-    }
-    // D186/D178 姊妹修复:内核 generate_train_launch 产 train.sh——缺省优先 train.sh,
-    // 旧 run 的 launch.sh 回退兼容(历史产物不迁移)。
-    const defaultTrainSh = join(host.runDir, "launch", "train.sh");
-    const defaultLegacySh = join(host.runDir, "launch", "launch.sh");
-    if (existsSync(defaultTrainSh)) {
-      launchShRel = "launch/train.sh";
-      launchTargetForm = "run_default";
-    } else if (existsSync(defaultLegacySh)) {
-      launchShRel = "launch/launch.sh";
-      launchTargetForm = "run_default";
-    } else {
-      return rejected("launch_target_unresolved", {
-        message:
-          `未给出 launch_sh，run 树内也没有默认启动件（${defaultTrainSh} 不存在）——` +
-          "启动件须先由训练准备段产出；请先跑训练准备/启动编排生成 <run>/launch/train.sh，或显式传 launch_sh",
-        run_dir: host.runDir,
-        expected: defaultTrainSh,
-      });
-    }
-  }
-
-  // ② config 定位：省略时按 run 树 canonical→legacy 探测（canonical 优先与内核 RunLayout
-  // 同序——平铺副本可能是陈旧件）。探测到即用；都无则保持 skipped_no_config 并在结果如实标注。
-  let configRel = stringParam(rawParams, "config");
-  if (configRel === undefined && host.runDir !== undefined) {
-    for (const candidate of [
-      join(host.runDir, "prep", "iteration-config", "iteration-config.json"),
-      join(host.runDir, "prep", "iteration-config.json"),
-    ]) {
-      if (existsSync(candidate)) {
-        configRel = candidate;
-        break;
-      }
-    }
-  }
-  const pythonPath = findPython3(host.pythonPath);
-  const env = buildScratchExecEnv({
-    scratchDir: host.scratchDir,
-    kernelDir: host.kernelDir,
-    baseEnv: { ...host.baseEnv, HOME: host.home },
-    pythonPath,
-  });
-
-  // ① 定位 launch.sh（D115 三形态：绝对＝runDir 树内守卫；相对＝run 树优先→scratch 回落）
-  // + 从脚本文本解析 TRAIN_DIR → launch_manifest.json
-  const launchGuard = resolveLaunchShPath(host, launchShRel);
-  if (!launchGuard.ok) return rejected(launchGuard.reason, { message: launchGuard.message });
-  let launchShText: string;
-  try {
-    launchShText = await readFile(launchGuard.abs, "utf8");
-  } catch (cause) {
-    return rejected("launch_sh_missing", { message: `launch.sh 不可读: ${String(cause)}` });
-  }
-  const trainDirMatch = /^TRAIN_DIR=['\"]?(.+?)['\"]?\s*$/m.exec(launchShText);
-  let manifestSha: string | undefined;
-  let manifestRecord: Record<string, unknown> | undefined;
-  if (trainDirMatch !== null) {
-    const trainDir = (trainDirMatch[1] as string).trim().replace(/^['\"]|['\"]$/g, "");
-    try {
-      const manifest = JSON.parse(await readFile(join(trainDir, "launch_manifest.json"), "utf8")) as Record<string, unknown>;
-      if (typeof manifest["iteration_config_sha256"] === "string") manifestSha = manifest["iteration_config_sha256"];
-      manifestRecord = manifest;
-    } catch {
-      // manifest 不可读＝放行对拍不可做，下方按 config sha 直录（launch.sh 闸会如实裁决）
-    }
-  }
-
-  // ② 放行记录（harness 代执行——以用户确认卡为前提；agent 永不代签）
-  let releaseRecorded = false;
-  let releaseResult = "skipped_no_config";
-  let releaseLedger: string | undefined;
-  if (configRel !== undefined) {
-    const configGuard = resolveConfigPath(host, configRel);
-    if (!configGuard.ok) return rejected(configGuard.reason, { message: configGuard.message });
-    let configBytes: Buffer;
-    try {
-      configBytes = await readFile(configGuard.abs);
-    } catch (cause) {
-      return rejected("launch_config_missing", { message: `IterationConfig 不可读: ${String(cause)}` });
-    }
-    // A10:对拍口径=放行凭据稳定语义键(内核 _release_subject_sha 同构——剥
-    // generated.at 时钟面+action/run_id 成分;字节 sha 对重生成 config 必漂移)
-    const configSha = await releaseSubjectShaOf(configBytes);
-    if (manifestSha !== undefined && manifestSha !== configSha) {
-      return rejected("launch_config_mismatch", {
-        message: "IterationConfig 与 launch_manifest 的 iteration_config_sha256 不一致（放行对拍 fail-closed）",
-        manifest_sha256: manifestSha,
-        config_sha256: configSha,
-      });
-    }
-    const recordScript = join(host.kernelDir, "skills", "atf-prepare-training", "scripts", "generate_train_launch.py");
-    const dirs = await ensureExecDirs(host.scratchDir);
-    if (!dirs.ok) return rejected(dirs.error.reason, { message: dirs.error.message });
-    // 放行账本单源：以 launch_manifest 的 approval_ledger 为准（train.sh 头部 export 与
-    // launch.sh 放行闸的同一值）。让内核按自身进程 HOME 重新解析会与另外两处错位——真机
-    // 曾出现两份账本：launch.sh 闸读一份、train.sh 闸读另一份，真训必须换两个 HOME 各写
-    // 一遍账才起得来。manifest 未声明（旧产物）时才交回内核解析（其回退只到实例根，不猜 HOME）。
-    const manifestLedger =
-      manifestRecord !== undefined && typeof manifestRecord["approval_ledger"] === "string" && String(manifestRecord["approval_ledger"]).trim() !== ""
-        ? String(manifestRecord["approval_ledger"]).trim()
-        : undefined;
-    releaseLedger = manifestLedger;
-    const recorded = await runScratchCommand({
-      argv: [
-        pythonPath,
-        recordScript,
-        "--record-training-release",
-        "--config",
-        configGuard.abs,
-        "--note",
-        note,
-        ...(manifestLedger !== undefined ? ["--approval-ledger", manifestLedger] : []),
-      ],
-      cwd: host.scratchDir,
-      env,
-      timeoutMs: 60_000,
-    });
-    if (!recorded.ok) return rejected("release_record_failed", { message: recorded.error.message });
-    if (recorded.value.exit_code !== 0) {
-      return rejected("release_record_failed", {
-        message: `放行记录登记失败（exit ${String(recorded.value.exit_code)}）`,
-        stderr_tail: recorded.value.stderr_tail,
-      });
-    }
-    releaseRecorded = true;
-    releaseResult = /already_recorded/.test(recorded.value.stdout) ? "already_recorded" : "recorded";
-  }
-
-  // 批㊶-S4b T1：GPU 排队补挂编排主路径（挂点＝放行记录登记后、launch.sh 执行前——与
-  // atf_run_training「本机重跑」次要路径的排队语义对称；atf_launch_execute 此前零排队，
-  // 主线经系统 launch 的链路 GPU 忙时直接启动撞车）。排队面经 host.gpuQueueFace 注入
-  // （web 桥装配——扩展层 gpuQueueFace 既有原语同型挂法）；装配缺席＝不排队直启（现状
-  // 语义回退，结果如实标注 gpu_queue:"face_absent"）。卡数不可判＝fail-closed 不排队但
-  // 发通报（不阻塞主线——owner 裁定固化，通报在适配实现内落 gpu_queue 通知面）。
-  let gpuQueueResult: Record<string, unknown> = { gpu_queue: "face_absent" };
-  if (host.gpuQueueFace !== undefined) {
-    const gate = await host.gpuQueueFace.gateLaunch({
-      requiredCards: parseLaunchRequiredCards(launchShText, manifestRecord),
-      runDir: host.runDir ?? dirname(host.scratchDir),
-      launchShRel,
-    });
-    if (gate.verdict === "aborted") return rejected("gpu_queue_aborted", { message: "GPU 排队等待被中止——launch.sh 未启动" });
-    if (gate.verdict === "denied") {
-      return rejected("gpu_window_hit_not_confirmed", { message: "GPU 窗口命中后未获人工确认——launch.sh 未启动", outcome: gate.outcome });
-    }
-    gpuQueueResult = {
-      gpu_queue: gate.queued ? "queued_hit" : "not_queued",
-      ...(gate.waited_text !== undefined ? { gpu_queue_waited: gate.waited_text } : {}),
-      ...(gate.amber !== undefined ? { gpu_queue_amber: gate.amber } : {}),
-      ...(gate.queue_note !== undefined ? { gpu_queue_note: gate.queue_note } : {}),
-    };
-  }
-
-  // ③ 执行 launch.sh（cwd=launch.sh 所在目录；stdout/stderr 落 harness 日志；未退出不杀）
-  const launchShAbs = launchGuard.abs;
-  const logPath = join(dirname(launchShAbs), "launch", `harness-launch-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
-  const launched = await runLaunchScript({
-    launchShAbs,
-    bashPath: findBash(),
-    cwd: dirname(launchShAbs),
-    env,
-    logFileAbs: logPath,
-    waitMs: host.launchWaitMs ?? LAUNCH_WAIT_MS_DEFAULT,
-  });
-  if (!launched.ok) return rejected(launched.error.reason, { message: launched.error.message });
-  const state = await readLaunchState(launchShAbs);
-  // 批㊶-K 项 4：登记放行后同挂曲线进料（harness-launch-*.log 此前全仓零消费＝曲线进料断根因面；
-  // 共享 lossIngest 单源——run 目录由 scratch 约定上溯：runs/<run_id>/scratch → runs/<run_id>/training）
-  // D115：run 目录单源——host.runDir（run 树形态同值）优先；scratch 上溯为既有装配回退
-  const runDir = host.runDir ?? dirname(host.scratchDir);
-  const lossSeriesPath = join(runDir, "training", "loss-series.json");
-  // F1（首跑体验批）：首次放行时间戳（launch-kpi.json first_launch_at——首写固定，
-  // time-to-launch 统计口径；写失败静默 fail-open，不阻塞放行主流程）
-  recordFirstLaunchAt(runDir, new Date().toISOString());
-  startLossIngest(logPath, lossSeriesPath);
-  return {
-    kind: "executed",
-    result: {
-      ok: true,
-      release_recorded: releaseRecorded,
-      release_result: releaseResult,
-      release_config: configRel ?? null,
-      release_ledger: releaseLedger ?? null,
-      state: typeof state?.["state"] === "string" ? state["state"] : "unknown",
-      ...(typeof state?.["launcher_count"] === "number" ? { launcher_count: state["launcher_count"] as number } : {}),
-      ...(typeof state?.["effect_started"] === "boolean" ? { effect_started: state["effect_started"] as boolean } : {}),
-      ...(launched.value.pid !== null ? { pid: launched.value.pid } : {}),
-      log_path: launched.value.log_path,
-      loss_ingest_attached: true,
-      loss_series_path: lossSeriesPath,
-      timed_out: launched.value.timed_out,
-      ...(launched.value.exit_code !== null ? { exit_code: launched.value.exit_code } : {}),
-      launch_sh: launchShRel,
-      launch_target_form: launchTargetForm,
-      ...gpuQueueResult,
-    },
-  };
-};
-
 // ---------------------------------------------------------------- 目录结构 v1 工具链 handler
 // （确定性文件操作单源在 workspaceRegistry.ts——本层只做参数折算与结构化回流：
 //   一切业务错误折算 rejected(invalid_params)＋指路文案，不猜测不代建。）
@@ -794,7 +397,6 @@ const createExperimentHandler: LocalToolHandler = async (rawParams, host) => {
 
 /** 工具名 → 本地 handler（executor 本地分派表）。 */
 export const WORKSPACE_TOOL_HANDLERS: Readonly<Record<string, LocalToolHandler>> = {
-  atf_launch_execute: launchExecuteHandler,
   ask_user_for_input: askUserHandler,
   atf_create_experiment: createExperimentHandler,
 };

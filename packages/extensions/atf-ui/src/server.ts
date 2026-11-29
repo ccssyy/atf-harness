@@ -526,8 +526,8 @@ const trainingAnchorPresent = (runDir: string): boolean =>
     join("training", "loss-series.json"),
     join("training", "adapter_model.safetensors"),
     join("training", "all_results.json"),
-    // R-1 文件锚（改进 7）：编排路径标识——launch_execute 是当前唯一真机路径,其
-    // launch_manifest.json 在场即本 run 走编排训练;waiting 态不放行零进程,由活性侧
+    // R-1 文件锚（改进 7）：装配产物标识——启动训练（atf_run_training，当前唯一真机路径）
+    // 之前装配生成的 launch_manifest.json 在场即本 run 已完成装配;waiting 态不放行零进程,由活性侧
     // （orchestrationLogFresh 缺席）拦为非 active,不误判。
     join("launch", "launch_manifest.json"),
   ]);
@@ -1418,7 +1418,7 @@ export const enumerateRunEntries = (runsRoot: string, registryWorkspaces?: Reado
   return entries;
 };
 
-/** H5（atf_joint_train）：run_id → 枚举条目单源解析——enumerateRunEntries 同源消费
+/** H5：run_id → 枚举条目单源解析——enumerateRunEntries 同源消费
  *  （registry/canonical 先占、flat/bucket 后到的全部语义零复制；工具面禁自建第二套
  *  路径表）。找不到＝null（调用方结构化报缺，不猜不平铺拼接）。 */
 export const resolveRunEntry = (runsRoot: string, runId: string, registryWorkspaces?: ReadonlyArray<RegistryWorkspaceSeed>): RunDirEntry | null =>

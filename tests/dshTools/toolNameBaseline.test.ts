@@ -13,6 +13,8 @@ import { MODEL_TOOL_NAMES } from "../../packages/extensions/atf-tools/src/mcpToo
  * 源码单源采集：mcpModelTools=TOOL_DEFINITIONS 全部 9 件（与内核 15 方法的模型面
  * 9 件经 rpcMethodFor 点→下划线映射逐字一一对应）；localWorkspaceTools=装配面
  * 本地治理 5 件（不经内核）。切换后 MCP 注册名必须逐字复现 mcpModelTools。
+ * 2026-11-29：训练编排执行点（atf_launch_execute）退役，localWorkspaceTools 去掉它（原因见基线
+ * 文件的 _retired）；atf_joint_train 同批退役、本就不在这份基线里。
  *
  * 内核 15 方法名（KERNEL_METHODS）作为期望常量写在测试里——这是断言数据
  * （对照 G1 内核 session/tools.py registry 逐字清单），不是产品 schema 复制。

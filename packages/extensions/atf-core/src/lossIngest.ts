@@ -1,8 +1,9 @@
 /**
  * 批㊶-K 项 4——训练日志进料共享面（自 trainingFace.ts 提取，语义逐字不动）。
  *
- * 双消费径：atf_run_training（DSH 面，tmux tee train-stdout.log）与 atf_launch_execute
- * （丙线 runner 面，harness-launch-*.log——此前无人监控＝「重启曲线进料断」根因面之一）。
+ * 消费径：atf_run_training（DSH 面，tmux tee train-stdout.log）。此前另有一条消费径（launch
+ * 执行链的 harness-launch-*.log——当时无人监控＝「重启曲线进料断」根因面之一），随该执行链
+ * 2026-11-29 退役。
  * tail 进料循环：解析新日志行→追加 loss-series.json（批⑯协议）。返回停止函数。
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";

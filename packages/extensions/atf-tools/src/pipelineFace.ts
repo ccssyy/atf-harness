@@ -48,6 +48,10 @@
  * walkthrough_run_dir_not_empty 收缩为「非空但缺合法 run.json」兜底，错误回流
  * 指引（kernelErrorFace）改指补齐 run.json，不引导换 run（换 run 会落成 ADR-0017
  * 明禁的 N+1）。
+ * 装配参数（L-修11，2026-11-29）：训练只有一种——每类各准备一次（带 doc_type）→ 不带 doc_type
+ * 跑一次完成装配（合并数据、生成训练配置与启动件）→「启动训练」。装配之前做检查（槽位在、
+ * 已登记单据与已备槽位一致、每类数据非空、倍率键集一致），装配成功之后应用按类型倍率并写
+ * 倍率账（harness-oversample.json——启动确认卡读它）；随机种子只记账、不下传内核。
  *
  * 接口契约（引自内核件 K-A2.2a §二，双件同步；A-E14b 增补 K-E14a 命令面；E10b 增补
  * E10a 命令面；E10d 增补 E10f 命令面；D89 增补 --grouping-preset 命令面；D93 增补
@@ -56,11 +60,12 @@
  *   命令面（段模式）：--workspace 必填／--stage 取段闭集之一／--run-id 建议显式／
  *   --source-root 仅 register 必填其余可省／--base-model 仅 training_prep（本地模型目录
  *   绝对路径；K-E14a 拆分后渲染位吃 --base-model-family，内核段模式另有盘上只读再水合，
- *   harness 案 a＝必填显式值卡前快败；E8 起 assemble 模式豁免——run 级联合装配由内核
+ *   harness 案 a＝必填显式值卡前快败；E8 起 assemble 模式豁免——run 级装配由内核
  *   再水合单源，恢复不了内核 blocked 指路）／--assemble 仅 training_prep（E8 store_true：
- *   true＝run 级联合装配——枚举单据槽位合并＋生成迭代配置与启动件，与 --doc-type 单类
- *   语义互斥，true 时不传 doc_type）／--base-model-family 全局（内核缺省 qwen3_vl
- *   不下传；显式给且非空才追加——渲染口径用，E8 联合装配链透传面）／--auto-style-cluster 仅 family_split（三态
+ *   枚举单据槽位合并＋生成训练数据、迭代配置与启动件；显式给，或没带 --doc-type 时自动
+ *   给——带了 --doc-type 即只给这一类做准备、不装配；与 --doc-type 的互斥由内核裁决，
+ *   本工具如实透传不代为丢弃）／--base-model-family 全局（内核缺省 qwen3_vl
+ *   不下传；显式给且非空才追加——渲染口径用）／--auto-style-cluster 仅 family_split（三态
  *   auto|on|off，缺省 auto；其它段不下传不报错）／--grouping-preset 仅 experiment_setup
  *   （A|B，缺省 B；未给不下传——按内核缺省处理，D89）／--negative-ratio-target 仅
  *   experiment_setup（<下限,上限> 形态如 0.03,0.05；显式给才下传——内核以该值进实验门
@@ -166,6 +171,8 @@ import { fieldsDigestOf, groupingDecisionPathOf, readGroupingDecision, writeGrou
 import { fieldChoiceAnyLedgerOf, fieldChoiceDetailOf, readFieldChoice, readFieldLabels, writeFieldChoice } from "./fieldChoice.js";
 import { escalationKeyOf, escalationFiredOf, clearEscalation, receiptNeedsUser, decorateOutcome, projectUserNotice, receiptIsFailure, type UserSummary } from "./receiptSummary.js";
 import { join } from "node:path";
+// 装配前检查的单据槽位与已登记清单读侧（全仓唯一路径表——与界面、发布确认同一读侧）
+import { countJsonlRows, listDocSlots, runDocRegistry } from "../../atf-ui/src/docSlots.js";
 
 import { tmpdir } from "node:os";
 
@@ -2220,32 +2227,313 @@ export const labelQcResumeHintOf = (stage: string, code: number | null): Record<
 };
 
 /**
- * 联合装配判定（D3）：run 下单据槽位 > 1 时，training_prep 不做联合装配就等于产不出可训练启动件。
+ * 装配判定（D3）：不带 doc_type 的训练准备＝装配（合并数据、生成训练配置与启动件）。
  *
  * 为什么要有它：内核 manual 档的 training_prep 只产数据面（`walkthrough_pipeline.py:2692`
  * 注释明写「不写 run 级 config/iteration-config 与 launch」），启动件归 assemble 分支；
- * 而 `assemble` 是显式参数、缺省不传，于是多单据场景必然走空。此处按"槽位数"确定性判定，
- * 不猜用户意图：单类（≤1 槽位）保持旧行为。
+ * 而 `assemble` 是显式参数、缺省不传。训练只有一种：每类各准备一次（带 doc_type）→
+ * 最后不带 doc_type 跑一次完成装配。
+ *
+ * 带了 doc_type 就不自动装配——带类型＝给这一类做准备。此前按「任务里已有几类数据」
+ * 自动装配，带类型的那一次会同时下传 --doc-type 与 --assemble，内核见到两者同在即报
+ * 互斥；那一本该是「给这一类准备」的调用也变成了装配。
  *
  * @param requested - 工具参数 assemble（显式值；undefined＝未给）。
- * @param slotDocCount - run 下探测到的单据槽位目录数（探测失败按 0）。
- * @returns assemble＝是否联合装配；source＝判定来源（显式／多槽位自动／单类）。
+ * @param docTypeProvided - 工具参数 doc_type 是否给了非空值。
+ * @returns assemble＝是否装配；source＝判定来源（显式开／显式关／没给单据类型／给了单据类型）。
  */
 export const assembleDecisionOf = (
   requested: boolean | undefined,
-  slotDocCount: number,
   docTypeProvided = false,
 ): {
   assemble: boolean;
-  source: "explicit_on" | "explicit_off" | "no_doc_type" | "multi_doc_slots" | "single_doc";
+  source: "explicit_on" | "explicit_off" | "no_doc_type" | "doc_type_given";
 } => {
   if (requested === true) return { assemble: true, source: "explicit_on" };
   if (requested === false) return { assemble: false, source: "explicit_off" };
-  // 没给 doc_type ＝没有单类入口（内核 assemble=true 时不传 doc_type，数据面分支不可达）——
-  // 此时不装配就永远产不出启动件，训练也拉不起来，所以按联合装配处理。
   if (!docTypeProvided) return { assemble: true, source: "no_doc_type" };
-  if (slotDocCount > 1) return { assemble: true, source: "multi_doc_slots" };
-  return { assemble: false, source: "single_doc" };
+  return { assemble: false, source: "doc_type_given" };
+};
+
+/** 内核装配的合并账文件名（落 prep/variants 根——经目录映射即内核的 data/variants；
+ *  rows[].row_index ↔ train.jsonl 非空行一一对应，倍率复制按它驱动）。 */
+export const MERGE_MANIFEST_FILENAME = "merge_manifest.json";
+/** harness 侧倍率账（与内核合并账并列，不改写内核产物；无时间戳——同种子/倍率重跑逐字节
+ *  稳定）。启动确认卡读它呈现单据清单、各类行数×倍率与随机种子。 */
+export const OVERSAMPLE_NOTE_FILENAME = "harness-oversample.json";
+
+export interface OversampleOutcome {
+  ok: boolean;
+  /** 复制后全文（倍率全 1＝原文直通，逐字节一致）。 */
+  text: string;
+  /** false＝全 1 直通（train.jsonl 零改动）。 */
+  changed: boolean;
+  final_rows: number;
+  error?: "oversample_failed";
+  note?: string;
+}
+
+/** 行级账驱动的倍率复制：每行按其 doc_type 的倍率原序重复 ratio 次；行内容逐字不动、行序
+ *  确定（同输入同倍率 → 行数与 sha 稳定）。账与文件行数不一致＝fail-closed 拒绝。 */
+export const applyOversample = (
+  trainText: string,
+  rows: ReadonlyArray<{ row_index?: unknown; doc_type?: unknown }>,
+  ratios: Readonly<Record<string, number>>,
+): OversampleOutcome => {
+  const lines = trainText.split("\n").filter((line) => line.trim() !== "");
+  if (lines.length !== rows.length) {
+    return {
+      ok: false, text: trainText, changed: false, final_rows: lines.length,
+      error: "oversample_failed",
+      note: `行级账与合并件行数不一致（账 ${String(rows.length)} 行 / 文件 ${String(lines.length)} 行）——fail-closed 不改写，倍率账不落`,
+    };
+  }
+  const allOne = Object.keys(ratios).length > 0 && Object.values(ratios).every((r) => r === 1);
+  if (allOne) {
+    return { ok: true, text: trainText, changed: false, final_rows: lines.length };
+  }
+  const out: string[] = [];
+  for (const row of rows) {
+    const index = typeof row.row_index === "number" ? row.row_index : -1;
+    const line = index >= 0 ? lines[index] : undefined;
+    const docType = typeof row.doc_type === "string" ? row.doc_type : "";
+    if (line === undefined || docType === "") {
+      return {
+        ok: false, text: trainText, changed: false, final_rows: lines.length,
+        error: "oversample_failed",
+        note: "行级账存在缺 row_index/doc_type 的坏行——fail-closed 不改写",
+      };
+    }
+    const ratio = ratios[docType] ?? 1;
+    for (let i = 0; i < ratio; i += 1) out.push(line);
+  }
+  return { ok: true, text: `${out.join("\n")}\n`, changed: true, final_rows: out.length };
+};
+
+/** 倍率账读侧（启动确认卡用）：任务目录里有账＝账里的单据清单、各类行数×倍率与随机种子；
+ *  没有账或账不可读＝null（卡上不出训练数据那一段）。 */
+/** 装配落点候选链里首个在场的子目录（合并数据、合并账与倍率账都并列在这里）；两处皆无＝null。 */
+const assembledVariantsRootOf = (runDir: string, markerFile: string): string | null =>
+  runSubdirCandidates(runDir, "prep/variants").find((candidate) => existsSync(join(candidate, markerFile))) ?? null;
+
+export const readOversampleNote = (runDir: string): {
+  seed: number;
+  classes: Array<{ doc_type: string; source_rows: number; ratio: number; final_rows: number }>;
+  merged_rows: number;
+} | null => {
+  // 读侧走候选链（v3 名在前、v2 名在后）——不按 run.json 猜：倍率账跟着合并数据所在目录走
+  const notePath = assembledVariantsRootOf(runDir, OVERSAMPLE_NOTE_FILENAME);
+  if (notePath === null) return null;
+  try {
+    const note = JSON.parse(readFileSync(join(notePath, OVERSAMPLE_NOTE_FILENAME), "utf8")) as {
+      seed?: unknown;
+      classes?: Array<{ doc_type?: unknown; source_rows?: unknown; ratio?: unknown; final_rows?: unknown }>;
+      merged?: { row_count?: unknown };
+    };
+    if (!Array.isArray(note.classes) || note.classes.length === 0) return null;
+    return {
+      seed: typeof note.seed === "number" ? note.seed : 0,
+      classes: note.classes.map((entry) => ({
+        doc_type: String(entry?.doc_type ?? ""),
+        source_rows: typeof entry?.source_rows === "number" ? entry.source_rows : 0,
+        ratio: typeof entry?.ratio === "number" ? entry.ratio : 1,
+        final_rows: typeof entry?.final_rows === "number" ? entry.final_rows : 0,
+      })),
+      merged_rows: typeof note.merged?.row_count === "number" ? note.merged.row_count : 0,
+    };
+  } catch {
+    return null;
+  }
+};
+
+/** 装配参数（oversample／seed）的形态校验：坏值在跑内核之前拒。ratios＝null 表示没给倍率。 */
+type AssembleParams =
+  | { ok: true; ratios: Record<string, number> | null; seed: number }
+  | { ok: false; error: string; note: string; detail: Record<string, unknown> };
+
+const parseAssembleParams = (args: { oversample?: unknown; seed?: unknown }): AssembleParams => {
+  let ratios: Record<string, number> | null = null;
+  if (args.oversample !== undefined && args.oversample !== null) {
+    if (asRecordOf(args.oversample) === null) {
+      return { ok: false, error: "oversample_invalid", note: "oversample 须为按单据类型的倍率对象（如 {\"pl\":1,\"swb\":2}）；省略＝全部 1 倍", detail: { oversample: null } };
+    }
+    ratios = {};
+    for (const [key, value] of Object.entries(args.oversample as Record<string, unknown>)) {
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+        return { ok: false, error: "oversample_invalid", note: `倍率非法：「${key}」＝${JSON.stringify(value ?? null)}——倍率须为 ≥1 的整数`, detail: { doc_type: key, value: value ?? null } };
+      }
+      ratios[key] = value;
+    }
+  }
+  const seed = args.seed ?? 0;
+  if (typeof seed !== "number" || !Number.isInteger(seed) || seed < 0) {
+    return { ok: false, error: "seed_invalid", note: "seed 须为 ≥0 的整数（记入倍率账；缺省 0）", detail: { seed: seed ?? null } };
+  }
+  return { ok: true, ratios, seed };
+};
+
+/** 装配前检查通过后的装配方案：各类槽位的行数与生效倍率（没给倍率＝全 1）。 */
+interface AssemblePlan {
+  ratios: Record<string, number> | null;
+  effectiveRatios: Record<string, number>;
+  slotRows: ReadonlyArray<{ doc_type: string; rows: number | null }>;
+}
+
+type AssemblePrecheck =
+  | { ok: true; plan: AssemblePlan }
+  | { ok: false; error: string; note: string; detail: Record<string, unknown> };
+
+/** 装配前检查（只在本次要装配时做——装配之前拦住，不留下半截产物）：
+ *  - 槽位在；
+ *  - 已登记单据（run.json 的单据清单）与已备数据槽位是两个事实面，不一致就拒——缺槽位的
+ *    已登记类会被合并件无声丢下（防「登记两类只装配一类」）；
+ *  - 某类槽位的 train.jsonl 为空就拒；
+ *  - 给了倍率时键集须与槽位类型一致（缺键、多键都拒）。 */
+const assemblePrecheckOf = (runDir: string, ratios: Record<string, number> | null): AssemblePrecheck => {
+  const slots = listDocSlots(runDir);
+  const slotTypes = slots.map((slot) => slot.doc_type);
+  const fail = (error: string, note: string, detail: Record<string, unknown> = {}): AssemblePrecheck =>
+    ({ ok: false, error, note, detail: { doc_types: slotTypes, ...detail } });
+  if (slots.length === 0) {
+    return fail("assemble_slots_missing", "任务里还没有单据槽位——先对每类单据各带 doc_type 跑一次训练准备（每类一个类型键），槽位备齐后再不带 doc_type 跑一次完成装配");
+  }
+  const registry = runDocRegistry(runDir);
+  if (registry.status === "docs_invalid") {
+    return fail("assemble_docs_registry_invalid", "本任务的已登记单据清单（run.json 的 docs）形态非法——登记记录不可信即拒绝装配；核对该任务的登记状态（run.json）修复后再重推");
+  }
+  const registeredTypes = registry.docs.map((doc) => doc.doc_type);
+  const missingSlots = registeredTypes.filter((docType) => !slotTypes.includes(docType));
+  const unregisteredSlots = slotTypes.filter((docType) => !registeredTypes.includes(docType));
+  if (missingSlots.length > 0 || unregisteredSlots.length > 0) {
+    const parts: string[] = [];
+    if (missingSlots.length > 0) {
+      parts.push(
+        `已登记「${missingSlots.join("、")}」但没有训练数据槽位——装配的是全部已登记单据，缺槽位即整体拒绝（不会静默只装配其余类）：` +
+        `先对缺的类逐类跑数据准备段（experiment_setup → candidate_build → publish）补齐后再重推`,
+      );
+    }
+    if (unregisteredSlots.length > 0) {
+      parts.push(
+        `槽位里有「${unregisteredSlots.join("、")}」但不在已登记清单（run.json 的 docs）——数据来历与登记记录不一致：核对该类是否经正式登记后处理`,
+      );
+    }
+    return fail("assemble_docs_slots_mismatch", `已登记单据与已备数据槽位不一致——${parts.join("；")}`, {
+      registered: registeredTypes, prepared_slots: slotTypes,
+      ...(missingSlots.length > 0 ? { missing_slots: missingSlots } : {}),
+      ...(unregisteredSlots.length > 0 ? { unregistered_slots: unregisteredSlots } : {}),
+    });
+  }
+  const slotRows = slots.map((slot) => ({ doc_type: slot.doc_type, rows: countJsonlRows(slot.train_jsonl) }));
+  const emptySlots = slotRows.filter((slot) => slot.rows === 0).map((slot) => slot.doc_type);
+  if (emptySlots.length > 0) {
+    return fail("assemble_slot_empty", `类型「${emptySlots.join("、")}」的训练数据是空的（0 行）——先补齐该类的数据准备段产物再跑装配`, { empty: emptySlots });
+  }
+  if (ratios !== null) {
+    const got = Object.keys(ratios);
+    const missingKeys = slotTypes.filter((key) => !got.includes(key));
+    const extraKeys = got.filter((key) => !slotTypes.includes(key));
+    if (missingKeys.length > 0 || extraKeys.length > 0) {
+      return fail("oversample_keyset_mismatch", `倍率键集与单据槽位类型不一致（槽位：${slotTypes.join("、")}）——倍率按类给全或整体省略（缺省全 1）`, { missing_keys: missingKeys, extra_keys: extraKeys });
+    }
+  }
+  return {
+    ok: true,
+    plan: {
+      ratios,
+      effectiveRatios: ratios ?? Object.fromEntries(slotTypes.map((docType) => [docType, 1])),
+      slotRows,
+    },
+  };
+};
+
+/** 装配成功后应用倍率并写倍率账：在内核装配产出的合并数据上逐类复制行（行内容逐字不动）；
+ *  倍率全 1 不碰内核合并件。倍率账每次装配都写（没给倍率＝全 1）。 */
+const applyOversampleAfterAssemble = (
+  runDir: string,
+  plan: AssemblePlan,
+  seed: number,
+): { ok: true; receipt: Record<string, unknown> } | { ok: false; note: string } => {
+  // 读侧走候选链找内核装配的落点（v3 名在前、v2 名在后）——合并数据、合并账与倍率账并列在同一目录
+  const variantsRoot = assembledVariantsRootOf(runDir, "train.jsonl");
+  if (variantsRoot === null) {
+    return { ok: false, note: "装配返回成功但合并数据不在场（装配落点 data/variants 或 prep/variants 下没有 train.jsonl）——倍率未应用、倍率账未落；核对装配段产物后重推" };
+  }
+  const trainPath = join(variantsRoot, "train.jsonl");
+  const classes = plan.slotRows.map((slot) => {
+    const ratio = plan.effectiveRatios[slot.doc_type] ?? 1;
+    return { doc_type: slot.doc_type, source_rows: slot.rows ?? 0, ratio, final_rows: (slot.rows ?? 0) * ratio };
+  });
+  const manifestPath = join(variantsRoot, MERGE_MANIFEST_FILENAME);
+  if (plan.ratios !== null && !existsSync(manifestPath)) {
+    return { ok: false, note: `装配返回成功但合并账不在场（${manifestPath}）——倍率未应用、倍率账未落；核对装配段产物后重推` };
+  }
+  let oversample: OversampleOutcome;
+  let builderMergedSha: string | null = null;
+  let finalSha: string | null = null;
+  if (plan.ratios === null) {
+    // 没给倍率（全 1）——不触碰内核合并件（逐字节保真）
+    oversample = { ok: true, text: "", changed: false, final_rows: countJsonlRows(trainPath) ?? 0 };
+    builderMergedSha = createHash("sha256").update(readFileSync(trainPath, "utf8")).digest("hex");
+    finalSha = builderMergedSha;
+  } else {
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      rows?: Array<{ row_index?: unknown; doc_type?: unknown }>;
+      merged?: { sha256?: unknown };
+    };
+    const trainText = readFileSync(trainPath, "utf8");
+    builderMergedSha = typeof manifest.merged?.sha256 === "string" ? manifest.merged.sha256 : null;
+    oversample = applyOversample(trainText, Array.isArray(manifest.rows) ? manifest.rows : [], plan.ratios);
+    if (!oversample.ok) return { ok: false, note: `${oversample.note ?? ""}（装配产物已在位，重推只需修倍率）` };
+    if (oversample.changed) writeFileSync(trainPath, oversample.text, "utf8");
+    finalSha = createHash("sha256").update(oversample.changed ? oversample.text : trainText).digest("hex");
+  }
+  const notePath = join(variantsRoot, OVERSAMPLE_NOTE_FILENAME);
+  writeFileSync(notePath, `${JSON.stringify({
+    schema_version: "JointOversampleNote/v1",
+    seed,
+    ratios: plan.effectiveRatios,
+    classes,
+    merged: {
+      row_count: oversample.final_rows,
+      sha256: finalSha,
+      builder_sha256: builderMergedSha,
+      passthrough: !oversample.changed,
+    },
+  }, null, 1)}\n`, "utf8");
+  return {
+    ok: true,
+    receipt: {
+      oversample_applied: oversample.changed,
+      oversample: plan.effectiveRatios,
+      seed,
+      oversample_note: notePath,
+      classes,
+      merged_rows: oversample.final_rows,
+    },
+  };
+};
+
+/** 训练准备段回执里倍率与随机种子那几键（其它段不带）。传了倍率或种子而本次没装配时，
+ *  回执写明原因与怎么让它生效。 */
+const oversampleReceiptOf = (input: {
+  assembling: boolean;
+  assembled: boolean;
+  runDir: string;
+  plan: AssemblePlan;
+  seed: number;
+}): Record<string, unknown> => {
+  if (!input.assembling) {
+    const skipped = input.plan.ratios !== null || input.seed !== 0;
+    return {
+      oversample_applied: false,
+      ...(skipped ? { oversample_skipped_reason: "本次没有装配（带了单据类型＝只给这一类做准备），倍率与随机种子未生效——每类各准备完之后，再不带 doc_type 跑一次训练准备并带上同样的 oversample 与 seed，装配时才生效" } : {}),
+    };
+  }
+  if (!input.assembled) {
+    return { oversample_applied: false, oversample_skipped_reason: "装配未完成，倍率与随机种子未生效——按回执的拒绝原因处理后重推同一调用" };
+  }
+  const applied = applyOversampleAfterAssemble(input.runDir, input.plan, input.seed);
+  return applied.ok ? applied.receipt : { oversample_applied: false, oversample_failed: applied.note };
 };
 
 /** 单据槽位探测（D3）：**布局知识不在此处复制**——走 `runSubdirCandidates` 的候选链
@@ -2413,7 +2701,8 @@ export const buildPipelineTool = (
       `禁止在 auto 被拒后自行猜一个值重跑。` +
       `单据类型／数据后缀／字段配置三件可缺省（缺省不上送，各段均有效；数据后缀是内部键，一般不用传）：` +
       `不传 doc_type 时内核按数据/登记面推断单据类型，无法确定即 blocked（会带业务文案指路）——` +
-      `需显式指定或补登记面后重跑；field_config 须为字段配置文件显式路径。` +
+      `需显式指定或补登记面后重跑；field_config 须为字段配置文件显式路径。training_prep 段例外：` +
+      `带了 doc_type＝只给这一类做准备，不带＝装配（每类各带类型准备完之后，再不带类型跑一次，见 assemble）。` +
       `train_all／assignment_source／reuse_experiment_setup 三件为全局参数（各段均有效，给才下传，缺省不开）：` +
       `train_all 与 assignment_source 互斥——二选一，同时给会被内核拒绝（harness 不复制该校验）。` +
       `越序段会被内核拒绝（blocked，exit 2）——按段序逐段触发。段成功退出（exit 0）即在落点 run 目录落段事实与会话绑定` +
@@ -2439,8 +2728,8 @@ export const buildPipelineTool = (
           "工单落点见 contract 段首跑回执（candidate_workorder）。",
       },
       base_model_path: { type: "string", description: "本地模型目录绝对路径（含 config.json）；模型家族名（如 qwen3_vl）不可当路径用（training_prep 段必填，其它段忽略；assemble=true 时豁免——内核盘上再水合单源，恢复不了内核 blocked 指路）" },
-      assemble: { type: "boolean", description: "run 级联合装配（仅 training_prep 段有效，其它段忽略）：true 时下传 --assemble——内核枚举 run 的单据槽位（prep/variants/<doc>/）合并生成迭代配置与启动件；与 doc_type 单类语义互斥，true 时不传 doc_type。不给且 run 下单据槽位多于一个时本工具自动按联合装配执行（回执 assemble_auto=multi_doc_slots 标注）；回执的 launch_artifacts 恒说明启动件是否已生成" },
-      base_model_family: { type: "string", description: "基模型家族标识（内核全局参数，渲染口径用，缺省 qwen3_vl 不下传；显式给且非空才追加——E8 联合装配链由 atf_joint_train 透传）" },
+      assemble: { type: "boolean", description: "装配（仅 training_prep 段有效，其它段忽略）：下传 --assemble——内核枚举 run 的单据槽位（prep/variants/<doc>/）合并生成训练数据、迭代配置与启动件。训练流程：每类各准备一次（带 doc_type）→ 最后不带 doc_type 再跑一次完成装配并生成启动件。不给本参时：没带 doc_type＝装配（回执 assemble_auto=no_doc_type）；带了 doc_type＝只给这一类做准备、不装配（assemble_auto=doc_type_given）。与 doc_type 的互斥由内核裁决（同传会被内核拒绝，本工具不代为丢弃任一参数）——要装配就不要传 doc_type；回执的 launch_artifacts 恒说明启动件是否已生成" },
+      base_model_family: { type: "string", description: "基模型家族标识（内核全局参数，渲染口径用，缺省 qwen3_vl 不下传；显式给且非空才追加）" },
       auto_style_cluster: {
         type: "string",
         enum: [...AUTO_STYLE_CLUSTER_VALUES],
@@ -2688,7 +2977,7 @@ export const buildPipelineTool = (
           "与 image_min_pixels 成对提供（单端即卡前快败），且须 65536 < 本值。改值影响坐标换算与 token 预算。" +
           "未显式给定时读确认快照兜底；皆无则不下传（内核按第一档 802816）",
       },
-      doc_type: { type: "string", description: "单据类型（可缺省——缺省不上送，内核按数据/登记面推断，无法确定即 blocked；给了则显式指定）" },
+      doc_type: { type: "string", description: "单据类型（可缺省——缺省不上送，内核按数据/登记面推断，无法确定即 blocked；给了则显式指定）。training_prep 段例外：带了＝只给这一类做准备（不装配）；不带＝装配（合并数据、生成训练配置与启动件）——每类各带类型准备完之后，再不带类型跑一次" },
       unit_bindings: { type: "object", additionalProperties: true, description: "显式 unit 捆绑声明（JSON:unit_id 到页列表的映射；数据图片无特殊说明时默认一页一独立切分单元，多页捆绑或整数据集共用一个切分单元时才需要本参数；不给=全部按页独立）" },
       field_config: {
         type: "string",
@@ -2739,6 +3028,19 @@ export const buildPipelineTool = (
           "本桥不做任何代写）；accum 缺而 bs×nproc 在场时按 global_batch=256 派生（除不尽停点）；bs 缺按内核缺省（cutoff<10000→2）、deepspeed 缺按 ds_z3_offload——逐键来源 user_confirmed/config_snapshot/" +
           "derived/convention 在审批卡与返回体呈现（convention 态只呈现，缺省单源在内核）。注入通路（E5·H1 D139）：终值随本段命令 argv 直接下传内核生成器（--training-overrides）——被采纳键内核落账" +
           " param_sources user_confirmed(ref=stage:training_overrides)；本段命令完成后无需任何后续注入步骤",
+      },
+      // 装配参数：倍率在 harness 侧应用到内核装配的合并数据上、随机种子只记倍率账——都不下传内核
+      oversample: {
+        type: "object",
+        additionalProperties: true,
+        description:
+          "按单据类型的倍率（可选，缺省全 1；如 {\"pl\":1,\"swb\":2}）：装配合并之后，在该类的训练数据上按倍率重复行" +
+          "（行内容逐字不动），并写倍率账。倍率须为 ≥1 的整数；键集须与任务里的单据槽位类型一致（缺键、多键都拒）。" +
+          "只在 training_prep 段且本次实际装配时生效——带了 doc_type 的那一次是给这一类做准备、不装配，倍率不生效（回执会说明）；其它段忽略",
+      },
+      seed: {
+        type: "integer",
+        description: "随机种子（可选；记入倍率账，缺省 0）。只在 training_prep 段且本次实际装配时生效，其它情况忽略",
       },
     },
     output: {
@@ -2815,8 +3117,8 @@ export const buildPipelineTool = (
           },
           field_choice: { type: "object", additionalProperties: true, description: "字段清单确认结果（register 段即时确认——confirmed_fields/all_fields/total_fields；用户手打原话在 user_words 键；卡未确认时 skipped:true）" },
           prompt_choice: { type: "object", additionalProperties: true, description: "训练 prompt 确认结果（register 段——picked/typed/resolved_via）" },
-          assemble_auto: { type: "string", description: "联合装配判定来源（training_prep 段）" },
-          assemble_effective: { type: "boolean", description: "本次是否实际走联合装配（training_prep 段）" },
+          assemble_auto: { type: "string", description: "装配判定来源（training_prep 段：explicit_on／explicit_off／no_doc_type／doc_type_given）" },
+          assemble_effective: { type: "boolean", description: "本次是否装配（training_prep 段）" },
           launch_artifacts: {
             type: "object",
             additionalProperties: true,
@@ -2838,6 +3140,14 @@ export const buildPipelineTool = (
           training_overrides_delivery: { type: "string", description: "训练参数下传通道（segment_argv/none）" },
           training_overrides_note: { type: "string", description: "训练参数下传说明" },
           training_overrides_ignored: { type: "boolean", description: "true＝training_overrides 在非消费段被忽略（不报错）" },
+          oversample_applied: { type: "boolean", description: "倍率是否已应用到合并数据（training_prep 段恒在场——本次装配且倍率不全为 1 才是 true；没装配／装配未完成／倍率全 1 都是 false）" },
+          oversample: { oneOf: [{ type: "object", additionalProperties: true }, { type: "null" }], description: "生效的按类型倍率（本次装配时在场——没传即全 1；没装配时省略）" },
+          seed: { oneOf: [{ type: "number" }, { type: "null" }], description: "生效的随机种子（本次装配时在场；没装配时省略）" },
+          oversample_note: { type: "string", description: "倍率账路径（本次装配时在场）" },
+          oversample_skipped_reason: { type: "string", description: "传了倍率或随机种子而本次没生效的原因与怎么让它生效" },
+          oversample_failed: { type: "string", description: "装配完成但倍率没应用成的原因（合并数据或合并账不在场、行级账与合并件对不上）" },
+          classes: { type: "array", description: "各类构造事实（本次装配时在场）", items: { type: "object", additionalProperties: true, properties: { doc_type: { type: "string", description: "单据类型" }, source_rows: { type: "number", description: "该类训练数据行数" }, ratio: { type: "number", description: "该类倍率" }, final_rows: { type: "number", description: "行数×倍率" } } } },
+          merged_rows: { type: "number", description: "合并后训练数据总行数（本次装配时在场）" },
           negative_ratio_target: { type: "string", description: "负样本目标带终值（experiment_setup 段——显式值或内核缺省带）" },
           negative_ratio_target_source: { type: "string", description: "负样本带来源（explicit/kernel_default）" },
           max_total_tokens: { oneOf: [{ type: "number" }, { type: "null" }], description: "预算终值（experiment_setup 段五键恒在场——未定 null）" },
@@ -2878,7 +3188,7 @@ export const buildPipelineTool = (
       render: renderAsJsonText,
     },
     async execute(
-      args: { stage: string; run_id: string; experiment?: string; workspace_path?: string; source_root?: string; contract_candidate?: string; base_model_path?: string; assemble?: boolean; base_model_family?: string; auto_style_cluster?: string; style_clusters_source?: string; split_id?: string; allow_small_cluster_test?: boolean; merge_small_clusters?: boolean; grouping_preset?: string; negative_ratio_target?: string; max_total_tokens?: number; cutoff_len?: number; max_model_len?: number; image_min_pixels?: number; image_max_pixels?: number; pixel_pair_reason?: string; doc_type?: string; unit_bindings?: Record<string, unknown>; field_config?: string; train_all?: boolean; assignment_source?: string; reuse_experiment_setup?: boolean; token_provider?: string; retry_coordinate_pending?: boolean; visible_devices?: string; training_overrides?: Record<string, unknown>; grouping_proposal?: Record<string, unknown>; grouping_provenance?: string; grouping_quote?: string; grouping_confirm?: boolean; requested_group_count?: number; prompt_material_hint?: string; mode5_random?: number; mode5_advice_stats?: Record<string, unknown>; targeted_advice?: Record<string, unknown>; targeted_plan?: Record<string, unknown>; visual_readings?: Record<string, unknown>; visual_check?: Record<string, unknown>; visual_plan_only?: boolean; visual_wave_size?: number },
+      args: { stage: string; run_id: string; experiment?: string; workspace_path?: string; source_root?: string; contract_candidate?: string; base_model_path?: string; assemble?: boolean; base_model_family?: string; auto_style_cluster?: string; style_clusters_source?: string; split_id?: string; allow_small_cluster_test?: boolean; merge_small_clusters?: boolean; grouping_preset?: string; negative_ratio_target?: string; max_total_tokens?: number; cutoff_len?: number; max_model_len?: number; image_min_pixels?: number; image_max_pixels?: number; pixel_pair_reason?: string; doc_type?: string; unit_bindings?: Record<string, unknown>; field_config?: string; train_all?: boolean; assignment_source?: string; reuse_experiment_setup?: boolean; token_provider?: string; retry_coordinate_pending?: boolean; visible_devices?: string; training_overrides?: Record<string, unknown>; grouping_proposal?: Record<string, unknown>; grouping_provenance?: string; grouping_quote?: string; grouping_confirm?: boolean; requested_group_count?: number; prompt_material_hint?: string; mode5_random?: number; mode5_advice_stats?: Record<string, unknown>; targeted_advice?: Record<string, unknown>; targeted_plan?: Record<string, unknown>; visual_readings?: Record<string, unknown>; visual_check?: Record<string, unknown>; visual_plan_only?: boolean; visual_wave_size?: number; oversample?: unknown; seed?: unknown },
       exec: { agent?: unknown; callId?: string; signal?: unknown },
     ) {
       // fail-closed 参数面（先于审批——坏参数不消耗放行）：workspace_path 必填绝对路径；
@@ -2921,6 +3231,11 @@ export const buildPipelineTool = (
       if (baseModelPath !== "" && !isAbsolute(baseModelPath)) {
         return asToolValue({ ok: false, stage: args.stage, run_id: args.run_id, error: "base_model_path_not_absolute", note: `base_model_path 须为本地模型目录绝对路径（得 ${baseModelPath}）——模型家族名（如 qwen3_vl）不可当路径用；目录内须有 config.json（合法性由内核闸复核）` });
       }
+      // 装配参数（倍率／随机种子）形态校验——training_prep 段给就查，坏值在跑内核之前拒；其它段忽略
+      const assembleParams = args.stage === "training_prep" ? parseAssembleParams(args) : { ok: true as const, ratios: null, seed: 0 };
+      if (!assembleParams.ok) {
+        return asToolValue({ ok: false, stage: args.stage, run_id: args.run_id, error: assembleParams.error, note: assembleParams.note, ...assembleParams.detail });
+      }
       // D89：分组方案取值（审批前定——卡面要呈现分组方案行；「按未给处理」＝trim 后空串
       // 一律视同未指定，内核缺省 B 生效。harness 不复制枚举外的校验，choices 越界由框架
       // enum 校验与内核 argparse 双闸）。
@@ -2947,14 +3262,25 @@ export const buildPipelineTool = (
         return asToolValue({ ok: false, stage: args.stage, run_id: args.run_id, error: resolvedRun.error, note: resolvedRun.note });
       }
       const runDir = resolvedRun.runDir;
-      // D3：联合装配判定（显式 assemble 优先；未给时按单据槽位数确定性判定——多类必需、
-      // 单类保持旧行为）。argv 与回执同用这一份结论，避免"装配了但回执说没装配"。
+      // D3：装配判定（显式 assemble 优先；未给时看有没有带单据类型——不带＝装配，带了＝只给
+      // 这一类做准备）。argv 与回执同用这一份结论，避免"装配了但回执说没装配"。
       const docTypeGiven =
         typeof args.doc_type === "string" && args.doc_type.trim() !== "";
       const assembleDecision =
         args.stage === "training_prep"
-          ? assembleDecisionOf(args.assemble, slotDocCountOf(runDir), docTypeGiven)
-          : { assemble: false, source: "single_doc" as const };
+          ? assembleDecisionOf(args.assemble, docTypeGiven)
+          // 非 training_prep 段恒不装配（来源值不进回执——下方 training_prep 分支才带两键）
+          : { assemble: false, source: "doc_type_given" as const };
+      // 本次要装配：装配之前先过装配前检查（槽位、已登记与已备一致、数据非空、倍率键集）——
+      // 拦住就不跑内核，不留下半截产物。不装配时方案只留「有没有给倍率」，回执说明用。
+      let assemblePlan: AssemblePlan = { ratios: assembleParams.ratios, effectiveRatios: {}, slotRows: [] };
+      if (assembleDecision.assemble) {
+        const precheck = assemblePrecheckOf(runDir, assembleParams.ratios);
+        if (!precheck.ok) {
+          return asToolValue({ ok: false, stage: args.stage, run_id: args.run_id, run_dir: runDir, error: precheck.error, note: precheck.note, ...precheck.detail });
+        }
+        assemblePlan = precheck.plan;
+      }
       // E3：预算三参（仅 experiment_setup 段）——终值解析（显式 > 确认快照兜底 >
       // unspecified 不下传）＋像素对成对校验（min<max，判据单源 pixelPairViolationOf）；
       // 坏值一律卡前快败不进审批（不消耗放行）；其它段零进入（不加键不下传）。
@@ -3633,10 +3959,10 @@ let visualSummary: Record<string, unknown> | undefined;
       if (args.stage === "family_split" && args.merge_small_clusters === true) argv.push("--merge-small-clusters");
       // D82：单据类型三件透传（给才追加、trim 后非空才上线，缺省不上送——内核自行推断，
       // doc_type 推断不出即 blocked；各段均有效）。与上方段特定追加逻辑并存，零触碰其语义。
-      // E8·H1：assemble 模式与 doc_type 单类语义互斥（内核 argparse 同裁）——true 时
-      // doc_type 一律不传（run 级联合装配按槽位枚举，不按单类执行）。
+      // 与 --assemble 的互斥由内核裁决、如实透传：显式给了 doc_type 就下传，本工具不替模型
+      // 吞参数（装配时不要传 doc_type——见 assemble 参数说明）。
       const docType = typeof args.doc_type === "string" ? args.doc_type.trim() : "";
-      if (docType !== "" && !assembleMode) argv.push("--doc-type", docType);
+      if (docType !== "") argv.push("--doc-type", docType);
       // A2 lane 退役+A5 显式捆绑:lane_suffix argv 通道退役（内核 argparse 已删该旗标,
       // 真传必报 unrecognized——跨仓断裂修复）;--unit-bindings 显式声明通道接管
       const unitBindings = args.unit_bindings;
@@ -3687,12 +4013,11 @@ let visualSummary: Record<string, unknown> | undefined;
           if (quote !== "") argv.push("--grouping-quote", quote);
         }
       }
-      // E8·H1：装配模式旗标（仅 training_prep 段且显式 true 才追加——缺省不出现在
-      // argv，其它段不追加不报错；内核 b12 声明面 store_true）。
-      if (assembleMode || assembleDecision.assemble) argv.push("--assemble");
-      // E8·H2 配套：基模型家族透传（内核全局参数、多段读取——D93 先例不按段 gate；
-      // 显式给且 trim 非空才追加，缺省 qwen3_vl 由内核自带不下传——联合装配链经
-      // atf_joint_train 透传非缺省家族）。
+      // 装配旗标（仅 training_prep 段且本次要装配才追加——显式 true，或没带单据类型；
+      // 缺省不出现在 argv，其它段不追加不报错；内核声明面 store_true）。
+      if (args.stage === "training_prep" && assembleDecision.assemble) argv.push("--assemble");
+      // 基模型家族透传（内核全局参数、多段读取——D93 先例不按段 gate；
+      // 显式给且 trim 非空才追加，缺省 qwen3_vl 由内核自带不下传）。
       const baseModelFamily = typeof args.base_model_family === "string" ? args.base_model_family.trim() : "";
       if (baseModelFamily !== "") argv.push("--base-model-family", baseModelFamily);
       // D89：分组方案透传（仅 experiment_setup 段；显式给且 trim 非空才追加——未给不追加，
@@ -4072,7 +4397,7 @@ let visualSummary: Record<string, unknown> | undefined;
               const artifacts = launchArtifactsOf(runDir);
               return {
                 assemble_auto: assembleDecision.source,
-                assemble_effective: assembleMode || assembleDecision.assemble,
+                assemble_effective: assembleDecision.assemble,
                 launch_artifacts: artifacts,
                 ...(artifacts.present || !(result.code === 0)
                   ? {}
@@ -4080,9 +4405,10 @@ let visualSummary: Record<string, unknown> | undefined;
                       launch_next:
                         artifacts.reason === "variants_slots_absent"
                           ? "上游产物缺席——variants 槽位 0 个（构造段产物未落位）：先完成 candidate_build 段产出 data/variants/<doc>/train.jsonl 槽位，再重跑本段（槽位 0 时 assemble 无输入，跑了也不产启动件）"
-                          : "启动件尚未生成——用 assemble=true 重跑本段（内核枚举 run 的单据槽位合并生成 iteration-config 与 launch/train.sh），" +
-                            "或用 atf_joint_train 做联合装配并启动；不要直接调 atf_run_training（缺启动件会空跑）",
+                          : "启动件尚未生成——再跑一次训练准备（不带单据类型）完成装配并生成启动件，然后用「启动训练」启动；不要直接调 atf_run_training（缺启动件会空跑）",
                     }),
+                // 倍率与随机种子（本次装配且成功才生效；没生效时写明原因）
+                ...oversampleReceiptOf({ assembling: assembleDecision.assemble, assembled: result.code === 0, runDir, plan: assemblePlan, seed: assembleParams.seed }),
               };
             })()
           : {}),

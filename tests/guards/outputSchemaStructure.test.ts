@@ -46,7 +46,6 @@ const DECLARED_TOOLS: ReadonlyArray<{ tool: string; file: string }> = [
   { tool: "atf_metrics_compare", file: "fileFace.ts" },
   { tool: "atf_gpu_status", file: "fileFace.ts" },
   { tool: "atf_attachments_assembly", file: "attachmentsFace.ts" },
-  { tool: "atf_joint_train", file: "jointTrainFace.ts" },
   { tool: "atf_prelaunch_report", file: "prelaunchFace.ts" },
   { tool: "atf_records_query", file: "recordsFace.ts" },
   { tool: "atf_quantize_annotations", file: "quantizeFace.ts" },

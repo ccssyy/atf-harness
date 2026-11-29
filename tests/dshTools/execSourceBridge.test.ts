@@ -86,13 +86,11 @@ describe("D317b 补——contract_candidate 工具通道断言", () => {
 });
 
 describe("D318——user_decision 审批卡双卡冗余修复", () => {
-  it("裁决落账类直通到 B 层确认卡（宿主泛化面板不再拦）；governance 照旧", async () => {
+  it("裁决落账类直通到 B 层确认卡（宿主泛化面板不再拦）；其余治理点不直通", async () => {
     const { exemptOutcomeOf } = await import("../../packages/extensions/atf-tools/src/approvalExempt.js");
     // user_decision 类：直通（basis=bridge-confirm——放行到 B 层逐项确认卡）
     expect(exemptOutcomeOf({ toolName: "atf_label_qc_resolve" }))
       .toEqual({ outcome: "allowed-once", basis: "bridge-confirm" });
-    // governance 类（launch）：不直通——宿主面板照旧（治理点双保险不动）
-    expect(exemptOutcomeOf({ toolName: "atf_launch_execute" })).toBeNull();
     // 其余 atf_* 契约工具：照旧 null（next()——chainTools 清单命中才直通）
     expect(exemptOutcomeOf({ toolName: "atf_workspace_status" })).toBeNull();
   });
@@ -100,6 +98,7 @@ describe("D318——user_decision 审批卡双卡冗余修复", () => {
     const { readFileSync } = await import("node:fs");
     const face = readFileSync(new URL("../../packages/extensions/atf-tools/src/mcpToolFace.ts", import.meta.url), "utf-8");
     expect(face).toContain("user_decision 的卡面");
-    expect(face).toContain('} else if (definition.name === "atf_launch_execute") {');
+    // 2026-11-29：训练编排执行点退役——卡面分派里不再有它的确认卡分支（训练启动的确认卡在 trainingFace.ts）
+    expect(face).not.toContain('definition.name === "atf_launch_execute"');
   });
 });

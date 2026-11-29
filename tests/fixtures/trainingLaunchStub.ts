@@ -11,7 +11,7 @@
  * 的 approval-ledger/。替身不回落 HOME——测试进程的 HOME 漂移时也不会往真实账本写。
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 const STUB_KERNEL_SCRIPT = `#!/usr/bin/env python3
 """替身内核：登记放行记录（参数与回执同真内核 generate_train_launch.py --record-training-release）。"""
@@ -78,6 +78,45 @@ export const writeStubKernel = (root: string): { kernelDir: string; ledger: stri
   const script = join(scriptsDir, "generate_train_launch.py");
   writeFileSync(script, STUB_KERNEL_SCRIPT, "utf8");
   return { kernelDir, ledger: join(kernelDir, "approval-ledger", "training-release.jsonl"), script };
+};
+
+/** 给任务目录备好可装配的盘面：训练准备不带单据类型即装配，装配之前 harness 先查单据槽位与
+ *  已登记单据是否一致——每类一个槽位 ＋run.json 的布局版本与已登记单据清单。
+ *  layout：v2（缺省，与多数既有用例的夹具同形——槽位在 prep/variants、快照等在旧名目录）或
+ *  v3（真内核的任务目录形态——槽位在 data/variants、清单在 run.json 明示 RunLayout/v3）。
+ *  rows＝每类行数（缺省 pl 一类一行，行内容＝{"row":"<doc>-<序号>"}）；返回任务目录。 */
+export const seedAssemblableRun = (
+  runDir: string,
+  rows: Readonly<Record<string, number>> = { pl: 1 },
+  layout: "v2" | "v3" = "v2",
+): string => {
+  const docTypes = Object.keys(rows).sort();
+  const variants = layout === "v3" ? "data/variants" : "prep/variants";
+  for (const doc of docTypes) {
+    mkdirSync(join(runDir, variants, doc), { recursive: true });
+    writeFileSync(
+      join(runDir, variants, doc, "train.jsonl"),
+      Array.from({ length: rows[doc] ?? 0 }, (_, i) => JSON.stringify({ row: `${doc}-${i}` })).join("\n") + "\n",
+    );
+  }
+  writeFileSync(join(runDir, "run.json"), `${JSON.stringify({
+    run_id: basename(runDir),
+    layout_version: layout === "v3" ? "RunLayout/v3" : "RunLayout/v1",
+    docs: docTypes.map((doc) => ({ doc_type: doc, registered_at: "2026-11-29T00:00:00+00:00" })),
+  }, null, 1)}\n`);
+  return runDir;
+};
+
+/** 在工作区根 ws 下给 run_id 备好可装配的任务目录（<ws>/runs/<run_id>）；返回 ws——直接当
+ *  workspace_path 传给训练准备。 */
+export const withAssemblableRun = (
+  ws: string,
+  runId: string,
+  rows?: Readonly<Record<string, number>>,
+  layout: "v2" | "v3" = "v2",
+): string => {
+  seedAssemblableRun(join(ws, "runs", runId), rows, layout);
+  return ws;
 };
 
 /** 放行账本里的记录行（文件不在＝空数组）。 */

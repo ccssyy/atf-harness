@@ -9,7 +9,7 @@
  *    装配缺席/脚本在场缺席零回归（pin 未含脚本过渡态）。
  * mock 对端＝tests/fixtures/mock_preflight.mjs（固定 schema 单源——先对 schema 后集成）。
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -25,7 +25,6 @@ import {
 } from "@atf/dsh-atf-core";
 import { buildPreflightTool, runPreflightFlow, preflightScriptAvailable, type PreflightDeps } from "../../packages/extensions/atf-tools/src/preflightFace.js";
 import { buildConfirmTools } from "../../packages/extensions/atf-tools/src/confirmFace.js";
-import { WORKSPACE_TOOL_HANDLERS, type LocalToolHost } from "@atf/dsh-atf-core";
 
 const repoRoot = join(import.meta.dirname, "..", "..");
 const mockPreflightCommand = `node ${join(repoRoot, "tests", "fixtures", "mock_preflight.mjs")}`;
@@ -193,36 +192,6 @@ describe("F1 §二.4-3 KPI 落盘——preflight／first_launch_at 首写固定"
     expect(existsSync(launchKpiPathOf(runDir))).toBe(true);
   });
 
-  it("放行成功路径实锚：launchExecuteHandler executed → run 目录 first_launch_at 落盘且重复放行不覆盖", async () => {
-    const root = tempRoot("f1-launch-");
-    const runDir = join(root, "run");
-    const scratchDir = join(runDir, "scratch");
-    mkdirSync(join(scratchDir, "out"), { recursive: true });
-    writeFileSync(join(scratchDir, "out", "launch.sh"), [
-      "#!/usr/bin/env bash",
-      'SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"',
-      'mkdir -p "$SCRIPT_DIR/launch"',
-      "sleep 0.1",
-      'cat > "$SCRIPT_DIR/launch/state.json" <<EOF',
-      '{"state": "started", "run_token": "stub", "pid": 4321, "log": "stub.log", "launcher_count": 1, "effect_started": true}',
-      "EOF",
-      "",
-    ].join("\n"));
-    const host: LocalToolHost = { scratchDir, kernelDir: root, home: root, baseEnv: {} };
-    const handler = WORKSPACE_TOOL_HANDLERS["atf_launch_execute"];
-    if (handler === undefined) throw new Error("atf_launch_execute handler 未注册");
-    const first = await handler({ launch_sh: "out/launch.sh" }, host);
-    expect(first.kind).toBe("executed");
-    const kpiPath = join(runDir, "webui", "launch-kpi.json");
-    expect(existsSync(kpiPath)).toBe(true);
-    const firstAt = (JSON.parse(readFileSync(kpiPath, "utf8")) as { first_launch_at?: string }).first_launch_at;
-    expect(typeof firstAt).toBe("string");
-    // 二次放行（同 run）：first_launch_at 不漂移
-    const second = await handler({ launch_sh: "out/launch.sh" }, host);
-    expect(second.kind).toBe("executed");
-    const secondAt = (JSON.parse(readFileSync(kpiPath, "utf8")) as { first_launch_at?: string }).first_launch_at;
-    expect(secondAt).toBe(firstAt);
-  });
 });
 
 // ── 3. apply 路径（工具面——授权恒走审批卡）──

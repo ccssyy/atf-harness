@@ -445,7 +445,7 @@ export const renderPreflightFace = (report: PreflightReport): string => {
 export interface LaunchKpi {
   /** 首次预检成功时间（首写固定——重跑不覆盖，time-to-launch 基线不漂移）。 */
   preflight?: string;
-  /** 首次放行时间（atf_launch_execute 启动成功；首写固定）。 */
+  /** 首次放行时间（首写固定）。写方随训练编排执行点 2026-11-29 退役——当前没有调用方。 */
   first_launch_at?: string;
 }
 
