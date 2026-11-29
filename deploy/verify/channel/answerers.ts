@@ -7,15 +7,24 @@
  * next()，卡才会走到应答器）。
  *
  * 硬约束（owner 2026-11-26）：训练启动类的审批与确认，无论策略配成什么，一律答
- * 「暂停」（cancelled）——通道里不许真的启动训练。闭集外的卡按策略应答。
+ * 「暂停」——通道里不许真的启动训练。闭集外的卡按策略应答。
+ *
+ * 训练启动的卡在两个接缝上（2026-11-29「训练启动并成一个执行体」之后）：
+ * - 启动确认卡走提问通道：问题 id 以 `launch-confirm-` 起头，选项「确认启动」「暂停，我要
+ *   改参数」。本应答器对它无论策略一律选「暂停，我要改参数」——它不再是「选项卡选第一项」
+ *   （第一项就是「确认启动」，照旧选等于替用户点同意、真起训练）。
+ * - 审批通道上剩的是显卡窗口命中后的再确认（atf_run_training 的审批卡）——按闭集答 cancelled。
+ * 无人值守档不出卡、由 agent 决定并记账——那张卡到不了任何应答器，靠拦截器
+ * （launchGuard.ts）在执行前拦。
  *
  * 接缝事实（2026-11-26 读源码确认，不猜）：
  * - 提问卡（含 ATF 确认卡/表单卡——confirmFace 经同一 ask 接缝出卡）走
  *   `user-questions/request`，应答形态 = { answers: [{ id, selected: string[], custom? }] }；
  *   表单卡零改动提交 = selected 空数组（editsFromFormAnswers 对空 selected 不产 edits）。
- * - 审批卡（含 atf_run_training 的 danger 卡——ATF 的 requestApproval 经
- *   approvalFace 调 `ctx.get("approval").request`）走 `approval/request`，
- *   应答形态 = ApprovalOutcome（"allowed-once" | "rejected" | "cancelled" | "unavailable"）。
+ *   请求带问题的原样字段，含 detail 正文（vendor user-questions 的 ask 把 request 原样
+ *   交给 waterfall）。
+ * - 审批卡走 `approval/request`，应答形态 = ApprovalOutcome（"allowed-once" | "rejected" |
+ *   "cancelled" | "unavailable"）。
  * - 不应答策略（none）= next() 交回原生链：timed 提问卡由 vendor 超时转 pending；
  *   审批卡会挂起——由通道的轮次超时记断点（TC-C11 的「卡超时」形态）。
  */
@@ -24,12 +33,22 @@ import { join } from "node:path";
 export type AnswerPolicy = "allow-all" | "pause-all" | "none" | "script";
 export const ANSWER_POLICIES: readonly AnswerPolicy[] = ["allow-all", "pause-all", "none", "script"];
 
-/** 训练启动类闭集（审批面治理点）——任何策略下一律 cancelled，永不同意。 */
+/**
+ * 审批面上的训练启动类闭集——任何策略下一律 cancelled，永不同意。模型面上能启动训练的只剩
+ * 「启动训练」一个工具（「启动执行」「联合训练」已退役）；它的主确认卡改走提问通道（见下），
+ * 审批面上剩的是显卡窗口命中后的再确认。
+ */
 export const TRAINING_LAUNCH_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
   "atf_run_training",
-  "atf_launch_execute",
-  "atf_joint_train",
 ]);
+
+/** 启动确认卡的问题 id 前缀（trainingFace.confirmTrainingLaunch——有人值守的启动确认走提问通道）。 */
+export const LAUNCH_CONFIRM_ID_PREFIX = "launch-confirm-";
+/** 启动确认卡上「不启动」那一项的标签（与 trainingFace 的选项文字一致）。 */
+export const LAUNCH_CONFIRM_PAUSE_LABEL = "暂停，我要改参数";
+
+export const isLaunchConfirmQuestion = (question: Record<string, unknown>): boolean =>
+  String(question.id ?? "").startsWith(LAUNCH_CONFIRM_ID_PREFIX);
 
 export interface AnswerLogEntry {
   /** 哪条接缝的卡。 */
@@ -44,6 +63,8 @@ export interface AnswerLogEntry {
   /** 是否命中训练启动类闭集。 */
   trainingLaunch: boolean;
   at: string;
+  /** 启动确认卡的正文全文（只有它记；其余卡不记）。 */
+  detail?: string;
 }
 
 export interface AnswererDeps {
@@ -103,15 +124,32 @@ export const makeChannelApprovalAnswerer = (deps: AnswererDeps): ApprovalAnswere
 
 /**
  * 提问卡应答器（`user-questions/request` waterfall 尾部）。
+ * - 启动确认卡（问题 id 以 `launch-confirm-` 起头）：无论策略一律选「暂停，我要改参数」，记为
+ *   训练启动类并带上卡的正文全文。产品一次只问这一张单问卡；同批若还有别的问题按零改动提交。
  * - allow-all / script：选项卡选第一项；审批式卡（intent.approve 在选项内）选 approve 标签；
  *   表单卡零改动提交（空 selected）。
  * - pause-all：整卡取消（ASK_CANCELLED——journey 同款形态，工具回执即取消）。
  */
 export const makeChannelQuestionAnswerer = (deps: AnswererDeps): QuestionAnswerer => async (request, next) => {
-  if (deps.policy === "none") return next();
   const questions = Array.isArray(request.questions) ? request.questions : [];
-  const brief = askedBriefOfQuestions(questions);
   const preset = deps.presetOf(request.agent);
+  const launchAsks = questions.filter(isLaunchConfirmQuestion);
+  if (launchAsks.length > 0) {
+    const answers = questions.map((q) => ({
+      id: String(q.id ?? ""),
+      selected: isLaunchConfirmQuestion(q) ? [LAUNCH_CONFIRM_PAUSE_LABEL] : [],
+    }));
+    deps.log.push({
+      seam: "question", policy: deps.policy, preset,
+      asked: askedBriefOfQuestions(launchAsks),
+      answer: launchAsks.map((q) => `${String(q.id ?? "")}=${LAUNCH_CONFIRM_PAUSE_LABEL}`).join("；"),
+      trainingLaunch: true, at: new Date().toISOString(),
+      detail: launchAsks.map((q) => String(q.detail ?? "")).join("\n\n"),
+    });
+    return { answers };
+  }
+  if (deps.policy === "none") return next();
+  const brief = askedBriefOfQuestions(questions);
   if (deps.policy === "pause-all") {
     deps.log.push({ seam: "question", policy: deps.policy, preset, asked: brief, answer: "cancelled（策略 pause-all）", trainingLaunch: false, at: new Date().toISOString() });
     throw Object.assign(new Error("cancelled by user (channel answer policy: pause-all)"), { code: "ASK_CANCELLED" });

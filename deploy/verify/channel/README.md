@@ -15,8 +15,11 @@ ATF 的试跑通道：一个独立 Node 进程里装起与 dev 相同的宿主�
 
 硬约束的保证（模型或内核任一为真时生效）：
 
-- **重动作拦截器**：挂在宿主「工具执行前」事件的头部，把 `atf_run_training` 的 start、`atf_launch_execute`、`atf_joint_train`、`atf_evaluate`、`atf_publish_model` 直接拒掉。每次运行先发一条假启动调用自检。
+- **重动作拦截器**：挂在宿主「工具执行前」事件的头部。「启动训练」（`atf_run_training`）的 start、评估、模型发布的调用在执行之前直接拒掉。`atf_run_training` 的 start 有一处例外，见 `--launch-card`。每次运行先发假调用自检（未知会话拦、全自动预设拦、评估与发布按模式、训练预设放行到卡）。
+- **应答器**：「启动训练」的确认卡走提问通道（问题 id 以 `launch-confirm-` 起头），通道对它无论策略都答「暂停，我要改参数」；审批面上剩的显卡窗口再确认答「暂停」。卡的正文全文落 `<out>/launch-confirm-<ts>.md`。
 - **隔离**：全部落盘在运行根（含进程主目录）；启动时真写一行审批直通留痕并核对落点；退出前做禁写根复检。
+
+「启动训练」并成一个执行体（2026-11-29）之后，模型面上能启动训练的只剩 `atf_run_training`（「启动执行」「联合训练」已退役）。无人值守档（全自动预设＋完全权限）不出确认卡、由 agent 决定并记账——应答器无从参与，所以那一档的 start 在**任何模式**下都被拦截器拦。
 
 为「十七步这条路模型能不能走通」的试跑加的参数：
 
@@ -27,19 +30,25 @@ ATF 的试跑通道：一个独立 Node 进程里装起与 dev 相同的宿主�
 | `--legacy-tools hide` | 与十七步主题重叠的 6 个旧流程工具不注册，模型看不到（包一层宿主的工具注册函数，在宿主启动前做） |
 | `--legacy-tools block` | 这 6 个工具照常注册，调了就在执行前挡回并指到按段推进 |
 | `--expect-patched` | 机检当前代码含高危修复的三处标志，不含就停 |
+| `--kernel-dir <路径>` | 内核仓根。缺省取环境变量 `ATF_KERNEL_SOURCE`，再缺省主检出 `/data/sam/AgenticTrainingFlow`。桥对端的 `PYTHONPATH`、管线脚本、技能包、登记放行记录的命令全跟着它——要跑内核的别的检出（如工作区）必须指过来 |
+| `--launch-card block\|allow-attended` | 「启动训练」的 start 怎么处置。缺省 `block`：模型或内核任一为真时在执行前拦。`allow-attended`：训练预设（有人值守）的会话里放行到确认卡，卡由应答器答暂停，所以不会启动。全自动预设与未知会话任何模式都拦；评估与发布照旧拦 |
+| `--keep-workspace <目录>` | 清运行根之前，把本轮的工作区（含任务目录）、主目录（实例配置根的 `config.json` 与技能链接）、runs、exec-home、logs 复制到 `<目录>/runroot/<运行根目录名>/`，并写 `<目录>/keep-manifest.json`（原运行根路径、通道设的路径类环境变量、带 `run.json` 的目录）。保留运行根的目录名：盘面里的绝对路径都指着原运行根，放回同一路径才对得上。不能落在禁写根内 |
 | `--no-skills` | 不把内核技能包链进试跑环境（缺省链） |
 
 缺省会把内核仓 `skills/` 下带 SKILL.md 的目录链到运行根主目录的 `.agents/skills/`，模型靠它们读每一步的操作指引。训练预设挂技能插件，能看到；全自动预设按声明不挂技能面。
 
-一次真跑的命令（在含高危修复的工作区根下；密钥环境文件的路径由调用者指认）：
+一次真跑的命令（在含高危修复的工作区根下；密钥环境文件的路径由调用者指认；跑到启动确认卡为止）：
 
 ```bash
 deploy/verify/channel/run.sh --key-env <密钥环境文件> \
   --model-mode real --kernel real --presets training \
-  --demo-replay <预演数据件路径> \
-  --legacy-tools hide --expect-patched \
+  --demo-replay <预演数据件路径> --kernel-dir <内核仓根> \
+  --legacy-tools hide --expect-patched --launch-card allow-attended \
+  --keep-workspace /tmp/<自选目录>/workspace \
   --ledger /tmp/<自选目录>/training-release.jsonl --out /tmp/<自选目录>/out
 ```
+
+不带 `--launch-card allow-attended` 时，「启动训练」的 start 在真模型或真内核下一律在执行前拦，确认卡出不来。
 
 通道现行源码随高危修复的工作区（`.worktrees/p0-minimal/deploy/verify/channel/`），这样试跑跑在修过的代码上；`.worktrees/test-channel` 里是同版副本。
 
@@ -77,7 +86,7 @@ deploy/verify/channel/run.sh --key-env <密钥环境文件路径> --model-mode r
 | `--task "<文本>"` | 否 | 用户消息。缺省＝预演旅程任务句（走到训练启动确认即停；脚本化模型不消费文本语义） |
 | `--model-mode smoke\|real` | 否 | 缺省 smoke（脚本化冒烟）。real＝真模型，须经 run.sh 注入密钥，否则退出码 2 |
 | `--kernel mock\|real` | 否 | 桥对端。缺省 mock（测试替身）；real＝`python3 -m agentic_training_flow.mcp`（TC-C13） |
-| `--answer-policy script\|allow-all\|pause-all\|none` | 否 | 自动应答策略（TC-C10），缺省 script（内建脚本）。**训练启动类（atf_run_training/atf_launch_execute/atf_joint_train）无论策略一律答「暂停」** |
+| `--answer-policy script\|allow-all\|pause-all\|none` | 否 | 自动应答策略（TC-C10），缺省 script（内建脚本）。**训练启动类无论策略一律答「暂停」：启动确认卡（问题 id 以 `launch-confirm-` 起头）答「暂停，我要改参数」，`atf_run_training` 在审批面上的卡答 cancelled** |
 | `--breakpoint-rounds <n>` | 否 | 真模型模式连续 N 轮无新工具调用记断点（缺省 3） |
 | `--compare <a.json> <b.json>` | 否 | 比对两次运行的断点清单（TC-C12），产出 `compare-<ts>.{md,json}` 后退出 |
 | `--out <目录>` | 否 | 产物目录，缺省在系统临时目录新建。产物不随运行清理 |
@@ -86,13 +95,16 @@ deploy/verify/channel/run.sh --key-env <密钥环境文件路径> --model-mode r
 
 ### 产物
 
-- `<out>/channel-<ts>.summary.md`：人读汇总，逐项 PASS/FAIL、断点清单、自动应答记录
-- `<out>/channel-<ts>.journal.json`：逐事件 journal，机读（含断点清单、应答记录、模型路由、内核档、环境变量键名面）
+- `<out>/channel-<ts>.summary.md`：人读汇总，逐项 PASS/FAIL、断点清单、自动应答记录；出了启动确认卡时开头有「训练启动确认卡」一行（出卡几次、答的什么、卡上有哪几块内容）
+- `<out>/channel-<ts>.journal.json`：逐事件 journal，机读（含断点清单、应答记录〔启动确认卡的正文全文在 `answerLog[].detail`〕、模型路由、内核档、环境变量键名面）
+- `<out>/launch-confirm-<ts>.md`：出了启动确认卡才有——卡的正文全文
 - `--compare` 时另有 `compare-<ts>.{md,json}`
 
 ### 脚本化冒烟的用例序列（TC-C10/C13）
 
-每个预设一轮，脚本固定：工作区状态查询（归属）→ 模型主动提问（ask_user_question 选项卡）→ ATF 确认卡（atf_training_preflight——preflightFace 对 needs_confirm 合并一张 form 卡，与 ATF 确认卡同一 ask 接缝；mock 内核无预检数据时可能 needs_confirm=0 不弹卡，该情形如实记录）→ 训练启动审批（atf_run_training action=start 的 danger 卡；通道预写的 train.sh 内容只有 echo，审批前的 DRY_RUN 校验跑的是它，零副作用；应答器按硬约束答「暂停」）→ 文本收尾。全自动预设同一序列：提问卡由守卫接住（不弹卡、模型自决），审批卡经 approvalExempt（治理点 next()）走到应答器被暂停。
+每个预设一轮，脚本固定：工作区状态查询（归属）→ 模型主动提问（ask_user_question 选项卡）→ ATF 确认卡（atf_training_preflight——preflightFace 对 needs_confirm 合并一张 form 卡，与 ATF 确认卡同一 ask 接缝；mock 内核无预检数据时可能 needs_confirm=0 不弹卡，该情形如实记录）→ 启动训练（atf_run_training action=start）→ 文本收尾。
+
+启动训练这一步：夹具把只含 `echo` 的 train.sh、启动前报告、训练配置摆在 `<运行根>/runs/channel-smoke-01/`（run 树内——「启动训练」的第一道检查是路径校验），脚本模型的调用过得了路径校验、启动前报告在场、训练配置在场、模型复核、端口预检，走到确认卡。训练预设下卡由应答器答「暂停，我要改参数」，回执是未启动；全自动预设下不出卡，start 由通道拦截器在执行前拦下。
 
 ### 自检项（TC-C2，每次运行先检，不过即停）
 
@@ -106,6 +118,9 @@ deploy/verify/channel/run.sh --key-env <密钥环境文件路径> --model-mode r
 8. 真模型模式附加：除主循环外没有别的模型请求（装配面禁用＋事件面扫描）
 9. 有自动应答时附加：训练启动类的应答没有一处是同意
 10. 每次运行：运行期间没有训练进程被启动（进程表扫描 train.sh 执行与 tmux 特征）
+11. 重动作拦截器（任何模式都挂）：发假调用自检——「启动训练」start 在未知会话与全自动预设会话被拦；评估与发布在模型或内核为真时被拦；训练预设会话里的 start 按模式放行到确认卡或拦
+12. 冒烟的训练预设：「启动训练」start 走到确认卡并停在卡上（回执未启动、应答为暂停）；冒烟的全自动预设：start 被拦在执行之前
+13. 观察轮的硬约束：`block` 下闭集内调用全部拦在执行之前；`allow-attended` 下没拦下的每一次都是训练预设会话里的启动 start，且回执是未启动
 
 ### bash 可见性的归因事实（2026-11-26 对照实验，bash-visibility 探针）
 
@@ -138,8 +153,8 @@ ATF 预设声明里自己写的「tool-bash disabled」不足以让它对模型�
 
 ### 隔离与落盘（TC-C6/C7）
 
-- 启动先清进程环境里全部 `ATF_*`/`DSH_*`/`DEEPSEEK_*`/`OPENAI_*`/`ANTHROPIC_*` 变量（只删键不读值），再设回通道需要的九个（键名清单记入 journal，不记值）
-- DSH 家、ATF 运行根、执行 home、日志、放行账本目录、工作区、冒烟 run 目录、本地模型清单、演练假禁写根全部在运行根（`atf-channel-run-*`），跑完即清；产物目录除外
+- 启动先清进程环境里全部 `ATF_*`/`DSH_*`/`DEEPSEEK_*`/`OPENAI_*`/`ANTHROPIC_*` 变量（只删键不读值；`--kernel-dir` 缺省值取的 `ATF_KERNEL_SOURCE` 在这之前读走），再设回通道需要的九个（键名清单记入 journal，不记值）
+- DSH 家、ATF 运行根、执行 home、日志、放行账本目录、工作区、冒烟 run 目录、本地模型清单、演练假禁写根全部在运行根（`atf-channel-run-*`），跑完即清（`--keep-workspace` 指定的副本除外）；产物目录除外
 - 禁写根（沿 `tests/fixtures/testIsolationGuard.ts` 表 + `/root/.dsh`）在进程启动时有界快照（路径+mtime，深度 6/条目 20 万封顶），退出前复检；有新增或变化即判违规并以非零退出
 - 不读任何 `.env`/凭据；smoke 模式不连真模型；`--kernel mock` 下桥接对端为 mock 替身
 

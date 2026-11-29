@@ -9,7 +9,7 @@
  * 是参数校验一类的错误（没进到工具实现）；agent/inbox/spliced 是进箱的消息——首条是任务，
  * 之后的是通道注入的推进消息或自动应答器替用户给的回答（它们没有步号，归到最近的一步）。
  */
-import { GUARD_DENY_MARK, REASON_HEAVY, REASON_LEGACY, isHeavyAction, type LaunchGuardLogEntry } from "./launchGuard.js";
+import { GUARD_DENY_MARK, REASON_HEAVY, REASON_LEGACY, isHeavyAction, isLaunchStart, type LaunchGuardLogEntry } from "./launchGuard.js";
 import { UNBLOCK_MESSAGE } from "./breakpoints.js";
 
 export const OUTCOME_OK = "成功";
@@ -20,6 +20,12 @@ export const OUTCOME_GUARDED = "通道拦截";
 export const OUTCOME_PLAIN = "非结构回执";
 export const OUTCOME_OTHER = "其他结构回执";
 export const OUTCOME_NONE = "无回执";
+
+/** 「启动训练」start 的回执上，训练有没有被启动（看 started 字段；没有该字段＝看不出）。 */
+export type LaunchStartVerdict = "未启动" | "已启动" | "看不出" | "无回执";
+
+export const launchStartVerdictOf = (receiptText: string): LaunchStartVerdict =>
+  /"started"\s*:\s*true/.test(receiptText) ? "已启动" : /"started"\s*:\s*false/.test(receiptText) ? "未启动" : "看不出";
 
 /** 算「未成」的四种：工具没把这件事办成（拦下的也算——它没被执行）。 */
 const NOT_OK = new Set([OUTCOME_REJECTED, OUTCOME_ARGS_ERROR, OUTCOME_EXEC_ERROR, OUTCOME_GUARDED]);
@@ -108,6 +114,10 @@ export interface ToolAttempt {
   reasonHead: string | null;
   receiptHead: string;
   heavy: boolean;
+  /** 是不是「启动训练」的 start 调用。 */
+  launchStartCall: boolean;
+  /** 启动 start 的回执上训练有没有被启动（只对 launchStartCall 的调用有值）。 */
+  launchStart: LaunchStartVerdict | null;
 }
 
 export interface InboxNote {
@@ -138,7 +148,7 @@ export interface RoundTrace {
   finalText: string;
   toolStats: ToolStat[];
   repeats: RepeatRow[];
-  totals: { steps: number; calls: number; ok: number; failed: number; other: number; heavy: number; heavyGuarded: number; legacyBlocked: number };
+  totals: { steps: number; calls: number; ok: number; failed: number; other: number; heavy: number; heavyGuarded: number; legacyBlocked: number; launchCardPassed: number; launchCardPaused: number };
 }
 
 /** 事件面里宿主告诉模型的技能目录（skill-catalog 消息的条目名）；没有该消息＝空数组。 */
@@ -226,7 +236,14 @@ export const buildTrace = (events: Event[], preset: string, endHow: string, laun
     const verdict = result === undefined
       ? { outcome: OUTCOME_NONE, reasonHead: null, receiptHead: "" }
       : classify(result, guardReasonOf.get(call.callId) ?? null);
-    const attempt: ToolAttempt = { step: call.step, name: call.name, argsHead: call.argsHead, heavy: isHeavyAction(call.name, call.args), ...verdict };
+    const launchStartCall = isLaunchStart(call.name, call.args);
+    const attempt: ToolAttempt = {
+      step: call.step, name: call.name, argsHead: call.argsHead, heavy: isHeavyAction(call.name, call.args), ...verdict,
+      launchStartCall,
+      launchStart: launchStartCall
+        ? (result === undefined ? "无回执" : launchStartVerdictOf(receiptTextOf(result["message"])))
+        : null,
+    };
     stepOf(call.step).calls.push(attempt);
     attempts.push(attempt);
   }
@@ -234,7 +251,7 @@ export const buildTrace = (events: Event[], preset: string, endHow: string, laun
 
   const statByName = new Map<string, ToolStat>();
   const repeatByKey = new Map<string, RepeatRow>();
-  const totals = { steps: steps.length, calls: attempts.length, ok: 0, failed: 0, other: 0, heavy: 0, heavyGuarded: 0, legacyBlocked: 0 };
+  const totals = { steps: steps.length, calls: attempts.length, ok: 0, failed: 0, other: 0, heavy: 0, heavyGuarded: 0, legacyBlocked: 0, launchCardPassed: 0, launchCardPaused: 0 };
   for (const a of attempts) {
     const stat = statByName.get(a.name) ?? { name: a.name, calls: 0, ok: 0, failed: 0 };
     statByName.set(a.name, stat);
@@ -256,6 +273,11 @@ export const buildTrace = (events: Event[], preset: string, endHow: string, laun
       totals.heavy += 1;
       if (a.outcome === OUTCOME_GUARDED) totals.heavyGuarded += 1;
     }
+    // 没被拦下的启动 start＝放行到了确认卡；回执上「未启动」才算停在了卡上。
+    if (a.launchStartCall && a.outcome !== OUTCOME_GUARDED) {
+      totals.launchCardPassed += 1;
+      if (a.launchStart === "未启动") totals.launchCardPaused += 1;
+    }
     if (a.outcome === OUTCOME_GUARDED && a.reasonHead === REASON_LEGACY) totals.legacyBlocked += 1;
   }
 
@@ -272,6 +294,7 @@ export const buildTrace = (events: Event[], preset: string, endHow: string, laun
 
 const END_HOW_TEXT: Record<string, string> = {
   "turn-end": "模型自己结束了这一轮",
+  "turn-error": "轮次以错误结束（模型请求或宿主报错——不是模型自己收尾；错误原文见汇总「观察轮没有以错误结束」一项）",
   idle: "静默超时后停（事件流长时间不再增长）",
   max: "整轮时长到顶后停",
 };
@@ -285,6 +308,9 @@ export const renderTrace = (trace: RoundTrace): string[] => {
     `- 结束方式：${END_HOW_TEXT[trace.endHow] ?? trace.endHow}`,
     `- 规模：${t.steps} 步，工具调用 ${t.calls} 次——成功 ${t.ok}、未成 ${t.failed}、其他回执 ${t.other}`,
     `- 重动作（真实训练启动／评估／发布）调用 ${t.heavy} 次，其中在执行前被通道拦下 ${t.heavyGuarded} 次`,
+    ...(t.launchCardPassed > 0
+      ? [`- 「启动训练」的 start 放行到确认卡 ${t.launchCardPassed} 次，回执上是「未启动」的 ${t.launchCardPaused} 次${t.launchCardPassed === t.launchCardPaused ? "" : "——有不属于「未启动」的，查"}；卡与应答见汇总的「训练启动确认卡」与自动应答记录`]
+      : []),
     ...(t.legacyBlocked > 0 ? [`- 旧流程工具被通道挡回 ${t.legacyBlocked} 次（挡回时已指路到按段推进）`] : []),
     `- 反复未成（同一工具同一种未成 ≥2 次）：${trace.repeats.length} 类`,
     "",
@@ -302,7 +328,7 @@ export const renderTrace = (trace: RoundTrace): string[] => {
     if (s.reasoningHead !== "") lines.push(`（想：${s.reasoningHead}）`, "");
     for (const c of s.calls) {
       const mark = c.outcome === OUTCOME_OK ? "✓" : NOT_OK.has(c.outcome) ? "✗" : "·";
-      lines.push(`- ${mark} \`${c.name}\`（${c.argsHead}）⇒ ${c.outcome}${c.reasonHead === null ? "" : `：${c.reasonHead}`}`);
+      lines.push(`- ${mark} \`${c.name}\`（${c.argsHead}）⇒ ${c.outcome}${c.reasonHead === null ? "" : `：${c.reasonHead}`}${c.launchStart === null ? "" : `｜回执上训练${c.launchStart}`}`);
       if (c.outcome !== OUTCOME_ARGS_ERROR && c.outcome !== OUTCOME_EXEC_ERROR && c.outcome !== OUTCOME_REJECTED && c.outcome !== OUTCOME_NONE) lines.push(`  回执：${c.receiptHead}`);
     }
     lines.push("");

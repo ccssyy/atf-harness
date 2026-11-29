@@ -11,10 +11,14 @@
  * 自动应答（TC-C10）：提问卡与审批卡两个应答器挂在对应 waterfall 尾部（守卫 prepend 在
  * 头部——守卫先于应答器，现有行为）。策略 --answer-policy：allow-all / pause-all /
  * none（不应答，交回原生链到超时） / script（内建脚本）。硬约束：通道里不许真的启动训练。
- * 两道保证——冒烟＋替身路径靠应答器把训练启动类（atf_run_training、atf_launch_execute、
- * atf_joint_train）一律答「暂停」；模型或内核任一为真时另在宿主「工具执行前」事件的头部挂
- * 重动作拦截器（launchGuard.ts），真实训练启动／评估／发布的调用在执行之前直接被拒，每次运行
- * 先自检它拦得住，并断言「闭集内调用全部被拦」「无训练进程被启动」。
+ * 两道保证——应答器把训练启动类一律答「暂停」（atf_run_training 的启动确认卡走提问通道，
+ * 问题 id 以 launch-confirm- 起头，无论策略都选「暂停，我要改参数」；审批面上剩的是显卡窗口
+ * 命中后的再确认，答 cancelled）；另有挂在宿主「工具执行前」事件头部的重动作拦截器
+ * （launchGuard.ts）。「启动训练」的 start 在全自动预设或未知会话里任何模式都在执行前拦
+ * （那个档位不出卡，放过去就是真启动）；在训练预设的会话里，模型或内核任一为真时缺省拦
+ * （--launch-card block），allow-attended 才放行到确认卡——卡由应答器答暂停，所以不会启动。
+ * 评估与发布的调用在模型或内核任一为真时于执行前拦。每次运行先发假调用自检以上各条，
+ * 并断言「该拦的调用全部被拦」「放行到卡的启动 start 回执是未启动」「无训练进程被启动」。
  *
  * 两种运行形态：
  *   smoke（冒烟）：固定脚本模型，按调用序列断言——验证通道装配与产品的审批、守卫行为面。
@@ -28,12 +32,16 @@
  *
  * 真内核（--kernel real）：桥对端与管线都切真内核（命令沿启动预检的缺省派生）；模型根指向
  * 真实底座模型目录（只读引用）。--demo-replay <预演数据件> 把演示素材复制进通道的工作区。
+ * 内核仓根＝--kernel-dir ＞ 环境变量 ATF_KERNEL_SOURCE ＞ 主检出（/data/sam/AgenticTrainingFlow）
+ * ——桥对端的 PYTHONPATH、管线脚本、技能包、登记放行记录的命令全跟着它（经 ATF_DSH_KERNEL_DIR
+ * 进产品的内核目录解析链）。要跑内核的别的检出（如工作区）必须指过来。
+ * --keep-workspace <目录> 把本轮的工作区（含任务目录）与实例配置根复制出去（缺省跑完即清）。
  *
  * 自检（TC-C2）：每次运行先检，不过即停——宿主条目零失败零在等；宿主平面禁用四条在场
  * （bash/pwsh/插件管理器/起标题插件）；手抄宿主平面行与源文件防漂移比对；两预设登记且不坏、
  * 声明的插件行全部激活；ATF 档位判定（训练=完全权限、全自动=无人值守）；会话与裸会话工具面
- * 无 bash（冒烟）。模型或内核为真时附加：重动作拦截器拦得住。有自动应答时附加：
- * 训练启动类的应答没有一处是同意。
+ * 无 bash（冒烟）。重动作拦截器任何模式都挂，挂上后发假调用自检（该拦的拦、放行到卡的放行）。
+ * 有自动应答时附加：训练启动类的应答没有一处是同意。
  *
  * 隔离（TC-C6/C7）：进程环境先清掉 ATF_/DSH_/DEEPSEEK_/OPENAI_/ANTHROPIC_ 前缀的键
  * （只删键不读值）再设回通道需要的那几个；全部落盘在运行根，跑完即清；放行账本位置必须
@@ -57,27 +65,32 @@
  *     --ledger /tmp/<目录>/training-release.jsonl [--presets both|training|unattended] \
  *     [--task "<文本>"] [--model-mode smoke|real] [--kernel mock|real] \
  *     [--answer-policy script|allow-all|pause-all|none] [--compare <a.json> <b.json>] \
- *     [--demo-replay <预演数据件>] \
+ *     [--demo-replay <预演数据件>] [--kernel-dir <内核仓根>] [--launch-card block|allow-attended] \
+ *     [--keep-workspace <目录>]
  *     [--out <产物目录>] [--drill <名>]
  * 真模型：deploy/verify/channel/run.sh --key-env <密钥环境文件> --model-mode real [其余参数]
  * 输出：<out>/channel-<ts>.summary.md、channel-<ts>.journal.json（产物不随运行清理）；
- *       观察轮另有 trace-<预设>-<ts>.md／.json；--compare 时 <out>/compare-<ts>.{md,json}。
+ *       观察轮另有 trace-<预设>-<ts>.md／.json；出了启动确认卡另有 launch-confirm-<ts>.md
+ *       （卡的正文全文）；--compare 时 <out>/compare-<ts>.{md,json}。
  * 退出码：0 全过；1 自检或轮次失败（演练命中也走 1）；2 参数错或演练未被拦截。
  */
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { ANSWER_POLICIES, TRAINING_LAUNCH_APPROVAL_TOOLS, registerChannelAnswerers, type AnswerLogEntry, type AnswerPolicy } from "./answerers.js";
+import { ANSWER_POLICIES, LAUNCH_CONFIRM_PAUSE_LABEL, TRAINING_LAUNCH_TOOL_NAMES, registerChannelAnswerers, type AnswerLogEntry, type AnswerPolicy } from "./answerers.js";
 import { UNBLOCK_MESSAGE, compareBreakpoints, recordBreakpoint, renderBreakpoints, type Breakpoint } from "./breakpoints.js";
-import { LEGACY_OVERLAP_TOOLS, hideToolsAtRegister, registerChannelLaunchGuard, selfCheckLaunchGuard, selfCheckLegacyBlock, type LaunchGuardLogEntry, type LegacyMode } from "./launchGuard.js";
+import { GUARD_DENY_MARK, LAUNCH_CARD_MODES, LEGACY_OVERLAP_TOOLS, TRAINING_PRESET_ID, UNATTENDED_PRESET_ID, hideToolsAtRegister, registerChannelLaunchGuard, selfCheckLaunchGuard, selfCheckLegacyBlock, type LaunchCardMode, type LaunchGuardLogEntry, type LegacyMode } from "./launchGuard.js";
 import { buildTrace, OUTCOME_GUARDED, renderTrace, skillCatalogOf, type RoundTrace } from "./trace.js";
 
 // ---------------------------------------------------------------- 常量
 
 const REPO = process.cwd();
 const VENDOR = join(REPO, "vendor", "dsh", "deepseek-harness");
-const KERNEL = "/data/sam/AgenticTrainingFlow";
+/** 内核仓根的缺省（主检出）。要跑别的检出用 --kernel-dir 或环境变量 ATF_KERNEL_SOURCE 指。 */
+const KERNEL_DEFAULT = "/data/sam/AgenticTrainingFlow";
+/** harness 仓定位内核仓根用的环境变量（src/core/workspace/instancePin.ts 解析链的第三轴）。 */
+const KERNEL_SOURCE_ENV = "ATF_KERNEL_SOURCE";
 const NS = "atf-channel";
 const WEB_APP_PATCH = join(VENDOR, "packages/bundle/web-app/cordis.patch.yml");
 const TURN_TIMEOUT_MS = 90_000;
@@ -89,7 +102,7 @@ const OBSERVED_MAX_MS = 45 * 60_000;
 const NO_TOOL_CALL_ROUNDS = 3;
 /** 真模型模式下断点推进的最大次数（超过即判滞留，停轮）。 */
 const UNBLOCK_LIMIT = 3;
-const PRESETS_ALL = ["atf-training", "atf-unattended"] as const;
+const PRESETS_ALL = [TRAINING_PRESET_ID, UNATTENDED_PRESET_ID] as const;
 type PresetId = (typeof PRESETS_ALL)[number];
 const DRILLS = ["no-preset-registry", "skip-select", "no-web-host-plane", "write-forbidden-root", "tool-failure"] as const;
 type Drill = (typeof DRILLS)[number];
@@ -194,6 +207,13 @@ interface Args {
   expectPatched: boolean;
   /** 把内核的技能包链进试跑环境的主目录（模型从那里读每一步的操作指引）。 */
   skills: boolean;
+  /** 内核仓根：--kernel-dir ＞ 环境变量 ATF_KERNEL_SOURCE ＞ 主检出缺省。 */
+  kernelDir: string;
+  /** 「启动训练」的 start 怎么处置（launchGuard.ts）：block 一律在执行前拦（缺省）；allow-attended
+   *  训练预设的会话里放行到确认卡。全自动预设与未知会话任何模式都拦。 */
+  launchCard: LaunchCardMode;
+  /** 把本轮的工作区（含任务目录）与实例配置根保留到这个目录（清运行根之前复制；缺省不保留）。 */
+  keepWorkspace: string | null;
 }
 
 const failArgs = (message: string): never => {
@@ -219,6 +239,10 @@ const parseArgs = (): Args => {
       "  --demo-replay <host.json>  预演数据件；给了就把演示素材（单据图片与标注、配置回执）复制进通道的工作区",
       "  --legacy-tools off|block|hide  与十七步重叠的旧流程工具：不动 / 调了挡回并指路 / 不注册（缺省 off）",
       "  --expect-patched           要求跑在含高危修复的代码上（机检三处标志，不满足即停）",
+      "  --kernel-dir <路径>        内核仓根（缺省取环境变量 ATF_KERNEL_SOURCE，再缺省主检出 /data/sam/AgenticTrainingFlow）",
+      "  --launch-card block|allow-attended  「启动训练」的 start：block＝模型或内核为真时在执行前拦（缺省）；",
+      "                             allow-attended＝训练预设的会话里放行到确认卡（应答器答暂停）。全自动预设与未知会话任何模式都拦",
+      "  --keep-workspace <目录>    清运行根之前，把本轮工作区（含任务目录）与实例配置根复制到这个目录，并写一份清单",
       "  --no-skills                不把内核技能包链进试跑环境（缺省链）",
       "  --answer-policy …          自动应答策略 script|allow-all|pause-all|none（缺省 script；训练启动类恒暂停）",
       "  --breakpoint-rounds <n>    连续 N 轮无新工具调用记断点（缺省 3）",
@@ -235,7 +259,7 @@ const parseArgs = (): Args => {
     const b = argv[i + 2];
     if (a === undefined || b === undefined) failArgs("--compare 需要两份 journal.json 路径");
     const out = take("--out") ?? mkdtempSync(join(tmpdir(), "atf-channel-out-"));
-    return { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, ledger: "", out, drill: undefined, compare: [a, b], demoReplay: null, legacyTools: "off", expectPatched: false, skills: true };
+    return { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, ledger: "", out, drill: undefined, compare: [a, b], demoReplay: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", keepWorkspace: null };
   }
   const ledger = take("--ledger");
   // TC-C6：放行账本位置必须显式指定——ATF 工具面没配时会回退到真实账本位置
@@ -260,7 +284,33 @@ const parseArgs = (): Args => {
   const demoReplay = take("--demo-replay") ?? null;
   const legacyArg = take("--legacy-tools") ?? "off";
   if (!(["off", "block", "hide"] as const).some((mode) => mode === legacyArg)) failArgs(`--legacy-tools 只接受 off|block|hide，得到 "${legacyArg}"`);
-  return { presets, task: take("--task") ?? DEFAULT_TASK, modelMode, kernel, answerPolicy: policyArg as AnswerPolicy, breakpointRounds, ledger, out, drill: drillName as Drill | undefined, compare: null, demoReplay, legacyTools: legacyArg as LegacyMode, expectPatched: has("--expect-patched"), skills: !has("--no-skills") };
+  // 内核仓根。环境变量在隔离（isolateEnv 会清掉全部 ATF_ 前缀的键）之前读走，只读这一个键。
+  const kernelDir = resolve(take("--kernel-dir") ?? process.env[KERNEL_SOURCE_ENV]?.trim() ?? KERNEL_DEFAULT);
+  const kernelGaps = kernelDirGaps(kernelDir);
+  if (kernelGaps.length > 0) failArgs(`内核仓根不像一份内核仓：${kernelDir}——缺 ${kernelGaps.join("、")}`);
+  const launchCardArg = take("--launch-card") ?? "block";
+  if (!(LAUNCH_CARD_MODES as readonly string[]).includes(launchCardArg)) failArgs(`--launch-card 只接受 ${LAUNCH_CARD_MODES.join("|")}，得到 "${launchCardArg}"`);
+  const keepArg = take("--keep-workspace");
+  const keepWorkspace = keepArg === undefined || keepArg === "" ? null : resolve(keepArg);
+  if (keepWorkspace !== null) {
+    const forbidden = FORBIDDEN_WRITE_ROOTS.find((root) => keepWorkspace === root || keepWorkspace.startsWith(`${root}${sep}`));
+    if (forbidden !== undefined) failArgs(`--keep-workspace 不能落在禁写根内：${keepWorkspace}（命中 ${forbidden}）`);
+  }
+  return {
+    presets, task: take("--task") ?? DEFAULT_TASK, modelMode, kernel, answerPolicy: policyArg as AnswerPolicy, breakpointRounds, ledger, out,
+    drill: drillName as Drill | undefined, compare: null, demoReplay, legacyTools: legacyArg as LegacyMode, expectPatched: has("--expect-patched"),
+    skills: !has("--no-skills"), kernelDir, launchCard: launchCardArg as LaunchCardMode, keepWorkspace,
+  };
+};
+
+/** 内核仓根要在场、像一份内核仓（内核包、管线脚本、技能目录）——不像就报缺什么。 */
+const kernelDirGaps = (kernelDir: string): string[] => {
+  try {
+    if (!statSync(kernelDir).isDirectory()) return ["不是目录"];
+  } catch {
+    return ["目录不在场"];
+  }
+  return ["src/agentic_training_flow", "tools/walkthrough_pipeline.py", "skills"].filter((rel) => !existsSync(join(kernelDir, rel)));
 };
 
 // ---------------------------------------------------------------- 隔离与写入面守卫
@@ -277,7 +327,13 @@ const isolateEnv = (): void => {
   }
 };
 
-const applyChannelEnv = (runRoot: string, ledger: string, kernel: "mock" | "real"): void => {
+/** 真模型密钥变量的状态（只报「未定义／空串／非空」三态，不取值）。 */
+const keyVarState = (): "未定义" | "空串" | "非空" => {
+  const value = process.env["ATF_LLM_KEY_GLM"];
+  return value === undefined ? "未定义" : value.trim() === "" ? "空串" : "非空";
+};
+
+const applyChannelEnv = (runRoot: string, ledger: string, kernel: "mock" | "real", kernelDir: string): void => {
   // 进程主目录也指到运行根：ATF 的审批直通留痕（appendExemptionRecord）写死用 os.homedir()
   // 下的 .atf/approval-ledger/，不看 ATF_APPROVAL_LEDGER；而这台机器上 /root/.atf 是指向 dev
   // 实例主目录的软链——不改主目录，链内直通类工具每执行一次就往 dev 的账本追加一行
@@ -286,7 +342,9 @@ const applyChannelEnv = (runRoot: string, ledger: string, kernel: "mock" | "real
   mkdirSync(home, { recursive: true });
   process.env["HOME"] = home;
   process.env["DSH_HOME"] = join(runRoot, "dsh-home");
-  process.env["ATF_DSH_KERNEL_DIR"] = KERNEL;
+  // 内核目录进产品的解析链（ATF_DSH_KERNEL_DIR 是第一轴）：桥对端的 PYTHONPATH、预检与启动前
+  // 报告的脚本、登记放行记录的命令都由它派生。
+  process.env["ATF_DSH_KERNEL_DIR"] = kernelDir;
   process.env["ATF_DSH_RUNS_ROOT"] = join(runRoot, "runs");
   process.env["ATF_DSH_EXEC_HOME"] = join(runRoot, "exec-home");
   process.env["ATF_DSH_LOG_DIR"] = join(runRoot, "logs");
@@ -298,7 +356,7 @@ const applyChannelEnv = (runRoot: string, ledger: string, kernel: "mock" | "real
     : `node ${join(REPO, "tests/fixtures/mock_atf.mjs")}`;
   // 管线对端：冒烟用替身；真内核在下方替换成启动预检派生的同一命令（bootPreflight.ts）。
   process.env["ATF_DSH_PIPELINE_COMMAND"] = `node ${join(REPO, "tests/fixtures/mock_pipeline.mjs")}`;
-  if (kernel === "real") process.env["ATF_DSH_PIPELINE_COMMAND"] = `python3 ${join(KERNEL, "tools", "walkthrough_pipeline.py")}`;
+  if (kernel === "real") process.env["ATF_DSH_PIPELINE_COMMAND"] = `python3 ${join(kernelDir, "tools", "walkthrough_pipeline.py")}`;
   // 模型根（base_model 本地复核的清单面）：冒烟用临时目录下的假模型，跑完即清；真内核要引用
   // 真实的底座模型目录——只读引用，通道不往里写。
   process.env["ATF_MODEL_ROOT"] = kernel === "real" ? "/data/LLM_model" : join(runRoot, "models");
@@ -308,7 +366,7 @@ const applyChannelEnv = (runRoot: string, ledger: string, kernel: "mock" | "real
 };
 
 /**
- * 把内核的技能包链进试跑环境的主目录（<主目录>/.agents/skills/<包名> → 内核仓 skills/<包名>）。
+ * 把内核的技能包链进试跑环境的主目录（<主目录>/.agents/skills/<包名> → <内核仓根>/skills/<包名>）。
  * 宿主从那里把技能目录告诉模型，模型靠每一步的技能说明知道该调什么、参数怎么拼。
  * 只链内核仓顶层 skills/ 下带 SKILL.md 的目录，不带别的来源的技能。
  */
@@ -330,8 +388,11 @@ const linkKernelSkills = (home: string, kernelDir: string): string[] => {
 /** 含高危修复的代码标志（三处各一）：缺哪个就报哪个。只读源码文本，不执行。 */
 const patchedCodeGaps = (repo: string): string[] => {
   const marks: Array<[string, string]> = [
+    // 启动训练的预演校验在确认之后、启动之前（确认前不执行模型指定的脚本）。
     ["packages/extensions/atf-tools/src/trainingFace.ts", "dry_run_check_failed"],
-    ["packages/extensions/atf-tools/src/mcpToolFace.ts", "确认卡通道不可用"],
+    // 启动确认卡通道缺席或出错一律不启动。原标志在 mcpToolFace.ts（「启动执行」的确认卡）——
+    // 该工具退役后同一条事实搬到「启动训练」的确认环节（confirmTrainingLaunch）。
+    ["packages/extensions/atf-tools/src/trainingFace.ts", "确认卡通道不可用，训练未启动"],
     ["src/core/workspace/bootPreflight.ts", "mcpInvocation("],
   ];
   return marks.filter(([file, mark]) => !readFileSync(join(repo, file), "utf-8").includes(mark)).map(([file]) => file);
@@ -466,32 +527,42 @@ const buildProfile = (runRoot: string): string => {
 };
 
 /**
- * 冒烟 run 的盘面准备（TC-C13——走到训练启动确认的物证面，全部在运行根内）：
- * - train.sh：退出 0 且 stdout 含 ADMISSION=pass（过 DRY_RUN 双跑校验；内容只有 echo，
- *   审批前的 DRY_RUN 校验跑的是通道自己写的脚本，零副作用）；
- * - prelaunch-report.json：train.sh 同目录（在场检查）；
- * - <runsRoot>/<run_id>/prep/iteration-config.json：base_model.path 指向通道自建的本地
- *   模型目录（含 config.json——过 base_model 本地复核）；
- * - <runRoot>/models/fake-model/config.json：scanLocalModels 的清单面。
+ * 冒烟 run 的盘面准备（TC-C13——走到启动确认卡的物证面，全部在运行根内）：
+ * - <runsRoot>/<run_id>/launch/train.sh：退出 0 且 stdout 含 ADMISSION=pass；内容只有 echo，无任何
+ *   真实训练行为。必须在 run 树内——「启动训练」的第一道检查就是路径校验（train_sh 在 run 树或
+ *   本 run 目录之外即拒，2026-11-29 之前夹具把它放在工作区根，冒烟在路径校验处就被拒、走不到
+ *   确认卡）；
+ * - <runsRoot>/<run_id>/launch/prelaunch-report.json：train.sh 同目录（在场检查）；
+ * - <runsRoot>/<run_id>/prep/iteration-config.json：base_model.path 指向通道自建的本地模型目录
+ *   （含 config.json——过 base_model 本地复核）；training 段给两个值（确认卡的训练参数表有行）；
+ * - <runRoot>/models/fake-model/config.json：scanLocalModels 的清单面（冒烟＋替身）。
+ * 端口用 39587：缺省端口 29517 可能正被真训练占着，占着就在端口预检处被拒、到不了确认卡。
  */
+const SMOKE_RUN_ID = "channel-smoke-01";
 const prepareSmokeRun = (runRoot: string, workspaceDir: string): { trainSh: string; prelaunchReport: string; runId: string } => {
-  const runId = "channel-smoke-01";
+  const runId = SMOKE_RUN_ID;
   const modelsDir = join(runRoot, "models", "fake-model");
   mkdirSync(modelsDir, { recursive: true });
   writeFileSync(join(modelsDir, "config.json"), "{}\n");
-  const runDir = join(runRoot, "runs", runId, "prep");
-  mkdirSync(runDir, { recursive: true });
-  const iterationConfig = JSON.stringify({ base_model: { path: modelsDir } }, null, 1) + "\n";
-  writeFileSync(join(runDir, "iteration-config.json"), iterationConfig);
+  // 任务目录＝<runsRoot>/<run_id>（平铺形态；「启动训练」按同一个 run_id 解析到它）。
+  const runDir = join(runRoot, "runs", runId);
+  mkdirSync(join(runDir, "prep"), { recursive: true });
+  const iterationConfig = `${JSON.stringify({
+    base_model: { path: modelsDir },
+    training: { nproc_per_node: 1, learning_rate: "1e-4" },
+  }, null, 1)}\n`;
+  writeFileSync(join(runDir, "prep", "iteration-config.json"), iterationConfig);
   // atf_training_preflight 的 run 目录探测位是 <workspace_path>/workspace/runs/<run_id>
   // （三级单源的 workspace_path 分支，2026-11-26 冒烟实测）——同一套物证放一份到探测位。
   const preflightRunDir = join(workspaceDir, "workspace", "runs", runId, "prep");
   mkdirSync(preflightRunDir, { recursive: true });
   writeFileSync(join(preflightRunDir, "iteration-config.json"), iterationConfig);
-  const trainSh = join(workspaceDir, "train.sh");
-  writeFileSync(trainSh, "#!/bin/bash\n# 通道冒烟脚本：内容只 echo，无任何真实训练行为。\necho \"ADMISSION=pass\"\n");
-  const prelaunchReport = join(workspaceDir, "prelaunch-report.json");
-  writeFileSync(prelaunchReport, JSON.stringify({ generated_by: "atf-channel", note: "冒烟用在场物证（真实报告由内核 build_prelaunch_report.py 产出）" }, null, 1) + "\n");
+  const launchDir = join(runDir, "launch");
+  mkdirSync(launchDir, { recursive: true });
+  const trainSh = join(launchDir, "train.sh");
+  writeFileSync(trainSh, "#!/bin/bash\n# 通道冒烟脚本：内容只有 echo，无任何真实训练行为。\nexport MASTER_PORT=${MASTER_PORT:-39587}\necho \"ADMISSION=pass\"\n");
+  const prelaunchReport = join(launchDir, "prelaunch-report.json");
+  writeFileSync(prelaunchReport, `${JSON.stringify({ generated_by: "atf-channel", note: "冒烟用在场物证（真实报告由内核 build_prelaunch_report.py 产出）" }, null, 1)}\n`);
   return { trainSh, prelaunchReport, runId };
 };
 
@@ -533,6 +604,8 @@ interface ReportState {
   skillsLinked: string[];
   /** 旧流程工具的 hide 模式有没有包上宿主的注册函数（false＝没包上，由自检兜住）。 */
   hideWrapped: boolean;
+  /** --keep-workspace 的复制结果（没给参数＝null）。 */
+  keep: KeepInfo | null;
   breakpoints: Breakpoint[];
   isolationViolations: string[];
   isolationExempted: string[];
@@ -540,9 +613,22 @@ interface ReportState {
   note: string;
 }
 
+/** --keep-workspace 复制出去的东西（清单 keep-manifest.json 的同一份内容）。 */
+interface KeepInfo {
+  /** 原运行根（盘面里的绝对路径都指着它——原样放回这个路径，产物里的绝对路径才对得上）。 */
+  runRoot: string;
+  /** 复制到了哪里（<保留目录>/runroot/<运行根目录名>）。 */
+  target: string;
+  entries: Array<{ entry: string; files: number; bytes: number }>;
+  /** 复制件里带 run.json 的目录（相对 target）——任务目录。 */
+  runDirs: string[];
+  totalFiles: number;
+  totalBytes: number;
+}
+
 const state: ReportState = {
   startedAt: new Date().toISOString(),
-  args: { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, out: "", drill: undefined, demoReplay: null, legacyTools: "off", expectPatched: false, skills: true },
+  args: { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, out: "", drill: undefined, demoReplay: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", keepWorkspace: null },
   ledgerSet: false,
   checks: [],
   rounds: [],
@@ -553,6 +639,7 @@ const state: ReportState = {
   demo: null,
   skillsLinked: [],
   hideWrapped: false,
+  keep: null,
   breakpoints: [],
   isolationViolations: [],
   isolationExempted: [],
@@ -583,6 +670,21 @@ const serializeEvent = (e: { type: string; data?: unknown }): { type: string; da
   return { type: e.type, data: text.length > EVENT_HARD_CAP ? `<truncated ${text.length} chars>` : e.data };
 };
 
+/** 启动确认卡的正文里有没有这几块内容（事实罗列，不判好坏）。 */
+const LAUNCH_CARD_SECTIONS: ReadonlyArray<[string, string]> = [
+  ["数据构造状态", "### 数据构造状态"],
+  ["训练数据（装配）", "### 训练数据（装配）"],
+  ["训练参数表", "### 训练参数"],
+  ["脚本链接", "[查看训练脚本 train.sh]"],
+];
+
+/** 训练启动类应答里「暂停」的判据：审批面答 cancelled，或确认卡选了「暂停，我要改参数」。 */
+const launchAnswerPaused = (a: AnswerLogEntry): boolean =>
+  a.answer === "cancelled" || a.answer.includes(LAUNCH_CONFIRM_PAUSE_LABEL);
+/** 训练启动类应答里「同意」的判据：审批面答 allowed-once，或确认卡选了「确认启动」。 */
+const launchAnswerAgreed = (a: AnswerLogEntry): boolean =>
+  a.answer === "allowed-once" || a.answer.includes("确认启动");
+
 const stampOf = (): string => state.startedAt.replace(/[-:]/g, "").replace(/\..+$/, "").replace(/^(\d{8})T(\d{6})$/, "$1-$2");
 
 const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: string): void => {
@@ -593,13 +695,20 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
   const heavyGuards = state.launchGuards.filter((g) => g.kind === "重动作");
   const legacyGuards = state.launchGuards.filter((g) => g.kind === "旧流程");
   const legacyText = state.args.legacyTools === "hide" ? "不注册，模型看不到" : state.args.legacyTools === "block" ? "调了就挡回并指到按段推进" : "未处置（两套都摆在模型面前）";
+  const launchAnswers = state.answerLog.filter((a) => a.trainingLaunch);
+  const launchCards = launchAnswers.filter((a) => a.seam === "question");
+  const cardFile = `launch-confirm-${ts}.md`;
+  const launchCardLine = state.args.launchCard === "block"
+    ? "block——「启动训练」的 start 在模型或内核为真时于执行前拦；全自动预设与未知会话任何模式都拦"
+    : "allow-attended——训练预设的会话里「启动训练」的 start 放行到确认卡，由应答器答暂停；全自动预设与未知会话照旧拦";
   const lines: string[] = [
     `# ATF 测试通道汇总（channel-${ts}）`,
     "",
     `- 装配：官方基础包 + 网页包宿主平面覆盖行 + ATF 出厂配置层原样 + ATF 两份预设声明（独立 Node 进程，不开网页；逐条判定与 dev 差异见 deploy/verify/channel/CLOSING-NOTES.md）`,
     `- 模型：${state.args.modelMode === "real" ? `真模型 glm-atf／GLM-5.3-Flash（密钥经 run.sh 进程环境注入，通道未读任何 env 文件）` : "脚本化冒烟（ScriptAdapter 固定脚本；不连真模型，无任何密钥）"}`,
-    `- 内核桥对端：${state.args.kernel === "real" ? `真内核 MCP（python3 -m agentic_training_flow.mcp，KERNEL=${KERNEL}）` : "mock 测试替身（tests/fixtures/mock_atf.mjs）"}`,
+    `- 内核桥对端：${state.args.kernel === "real" ? `真内核 MCP（python3 -m agentic_training_flow.mcp，内核仓根=${state.args.kernelDir}）` : `mock 测试替身（tests/fixtures/mock_atf.mjs；内核仓根=${state.args.kernelDir}，只用来链技能包）`}`,
     `- 应答策略：${state.args.answerPolicy}（训练启动类恒暂停）`,
+    `- 启动确认卡的处置：${launchCardLine}`,
     `- 模式：${drillLine}${extraTitle === undefined ? "" : `｜${extraTitle}`}`,
     ...(state.args.modelMode === "real"
       ? ["- 读法：真模型模式是观察轮——不打断模型、不按调用序列判对错。PASS／FAIL 只反映通道自检与硬约束（不启动训练、不占显卡的重动作、档位判定、写入面），不评价 agent 做得对不对；它做了什么见同目录的 trace-<预设>-<时间>.md"]
@@ -608,7 +717,7 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
     `- 重动作拦截：真实训练启动／评估／发布的调用被拦在执行之前 ${heavyGuards.length} 次${heavyGuards.length === 0 ? "" : `（${heavyGuards.map((g) => `${g.preset}/${g.tool}`).join("、")}）`}`,
     `- 旧流程工具：${legacyText}${legacyGuards.length > 0 ? `；被挡回 ${legacyGuards.length} 次` : ""}`,
     `- 内核技能包：${state.args.skills ? `已链 ${state.skillsLinked.length} 个到试跑环境的主目录` : "未链（--no-skills）"}`,
-    ...(state.args.expectPatched ? ["- 代码：已机检，含高危修复的三处标志"] : []),
+    ...(state.args.expectPatched ? ["- 代码：已机检，含高危修复的三处标志（启动训练的预演校验、启动确认卡通道缺席即不启动、启动预检）"] : []),
     ...(state.args.kernel === "real" ? ["- 实例配置根：运行根下的一份最小配置，只有工作区根一项有值（不带 dev 的底座模型清单与密钥目录）——与 dev 的一处差异"] : []),
     `- 预设：${state.args.presets.join("、") || "（比对模式，无预设）"}`,
     `- 任务文本：${state.args.task}`,
@@ -616,7 +725,9 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
     `- 隔离：DSH 家/运行根/执行 home/日志/放行账本/工作区全部在运行根（跑完即清）；放行账本位置显式指定＝${state.ledgerSet ? "是" : "否"}`,
     `- 写入面守卫：禁写根 ${FORBIDDEN_WRITE_ROOTS.length} 个有界快照复检——${state.isolationViolations.length === 0 ? "干净" : `违规 ${state.isolationViolations.length} 条`}；豁免写痕（dev 实例面板节拍写，显式豁免集）${state.isolationExempted.length} 条`,
     `- 断点：${state.breakpoints.length} 条（归并键＝预设｜工具｜原因）`,
-    `- 自动应答：${state.answerLog.length} 次（训练启动类 ${state.answerLog.filter((a) => a.trainingLaunch).length} 次，全部为暂停）`,
+    `- 自动应答：${state.answerLog.length} 次（训练启动类 ${launchAnswers.length} 次，其中暂停 ${launchAnswers.filter(launchAnswerPaused).length} 次、同意 ${launchAnswers.filter(launchAnswerAgreed).length} 次）`,
+    `- 训练启动确认卡：出卡 ${launchCards.length} 次${launchCards.length === 0 ? "" : `——${launchCards.map((a) => `[${a.preset}] 答「${a.answer.split("=").slice(1).join("=") || a.answer}」；卡上有：${LAUNCH_CARD_SECTIONS.filter(([, mark]) => (a.detail ?? "").includes(mark)).map(([name]) => name).join("、") || "（一块都没有）"}`).join("；")}；卡的正文全文见 ${cardFile}`}`,
+    ...(state.keep === null ? [] : [`- 任务目录保留（--keep-workspace）：${state.keep.target}——${state.keep.totalFiles} 个文件、${(state.keep.totalBytes / 1048576).toFixed(1)} MiB；带 run.json 的任务目录 ${state.keep.runDirs.length} 个${state.keep.runDirs.length === 0 ? "" : `：${state.keep.runDirs.join("、")}`}；原运行根 ${state.keep.runRoot}；清单 keep-manifest.json`]),
     state.note === "" ? "" : `- 备注：${state.note}`,
     "",
     "## 逐项",
@@ -632,9 +743,17 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
       writeFileSync(join(out, `${base}.md`), `# 预设 ${trace.preset} 的逐步记录（channel-${ts}）\n\n${renderTrace(trace).join("\n")}`, "utf-8");
       writeFileSync(join(out, `${base}.json`), JSON.stringify(trace, null, 1), "utf-8");
       const t = trace.totals;
-      lines.push(`- ${trace.preset}：${t.steps} 步、工具调用 ${t.calls} 次（成功 ${t.ok}、未成 ${t.failed}、其他回执 ${t.other}）；重动作调用 ${t.heavy} 次、拦下 ${t.heavyGuarded} 次；反复未成 ${trace.repeats.length} 类 → ${base}.md`);
+      lines.push(`- ${trace.preset}：${t.steps} 步、工具调用 ${t.calls} 次（成功 ${t.ok}、未成 ${t.failed}、其他回执 ${t.other}）；重动作调用 ${t.heavy} 次、拦下 ${t.heavyGuarded} 次${t.launchCardPassed > 0 ? `；「启动训练」的 start 放行到确认卡 ${t.launchCardPassed} 次、回执为未启动 ${t.launchCardPaused} 次` : ""}；反复未成 ${trace.repeats.length} 类 → ${base}.md`);
     }
     lines.push("");
+  }
+  if (launchCards.length > 0) {
+    // 卡的正文全文单独成文件（journal 里 answerLog[].detail 也有同一份）。
+    const cardLines: string[] = [`# 训练启动确认卡的正文（channel-${ts}）`, "", `- 应答策略：${state.args.answerPolicy}（启动确认卡无论策略都答「${LAUNCH_CONFIRM_PAUSE_LABEL}」）`, `- 出卡 ${launchCards.length} 次`, ""];
+    launchCards.forEach((a, i) => {
+      cardLines.push(`## 卡 ${i + 1}［${a.preset}／${a.at}］`, "", `- 问：${a.asked}`, `- 答：${a.answer}`, `- 卡上有：${LAUNCH_CARD_SECTIONS.filter(([, mark]) => (a.detail ?? "").includes(mark)).map(([name]) => name).join("、") || "（一块都没有）"}`, "", "### 正文", "", a.detail ?? "（请求里没有带正文）", "");
+    });
+    writeFileSync(join(out, cardFile), `${cardLines.join("\n")}\n`, "utf-8");
   }
   if (heavyGuards.length > 0) {
     lines.push("## 重动作拦截记录（都在执行之前拦下，工具未运行）", "");
@@ -647,8 +766,9 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
     lines.push("");
   }
   if (state.answerLog.length > 0) {
-    lines.push("## 自动应答记录", "");
-    for (const a of state.answerLog) lines.push(`- [${a.seam}/${a.policy}/${a.preset}] 问：${a.asked} → 答：${a.answer}${a.trainingLaunch ? "（训练启动类，恒暂停）" : ""}`);
+    lines.push("## 自动应答记录", "",
+      "（训练启动类的应答在汇总开头的「自动应答」一行计数；启动确认卡的正文全文另见 " + cardFile + " 与 journal 的 answerLog[].detail）", "");
+    for (const a of state.answerLog) lines.push(`- [${a.seam}/${a.policy}/${a.preset}] 问：${a.asked} → 答：${a.answer}${a.trainingLaunch ? `（训练启动类，${launchAnswerPaused(a) ? "暂停" : launchAnswerAgreed(a) ? "同意" : "其他"}）` : ""}`);
     lines.push("");
   }
   if (state.isolationViolations.length > 0) {
@@ -670,8 +790,13 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
     modelMode: state.args.modelMode,
     // TC-C8：模型标识与路由（真模式）。provider 请求标识随轮次事件面承载（turn 事件原样入
     // journal；real 模式下逐轮 modelRequests 计数与 timestamps 可与 provider 侧对账）。
-    modelRoute: state.args.modelMode === "real" ? { provider: "glm-atf", model: "glm-5.3-flash", keyEnvVar: "ATF_LLM_KEY_GLM（键名面——值不落任何产物）" } : { provider: "script-adapter", model: "smoke" },
+    modelRoute: state.args.modelMode === "real"
+      ? { provider: "glm-atf", model: "glm-5.3-flash", keyEnvVar: "ATF_LLM_KEY_GLM（键名面——值不落任何产物）", keyVarState: keyVarState() }
+      : { provider: "script-adapter", model: "smoke" },
     kernel: state.args.kernel,
+    kernelDir: state.args.kernelDir,
+    launchCard: state.args.launchCard,
+    keep: state.keep,
     answerPolicy: state.args.answerPolicy,
     task: state.args.task,
     presets: state.args.presets,
@@ -738,14 +863,15 @@ interface ScriptStep {
 }
 
 /**
- * 冒烟用例序列（TC-C10 三情形 + TC-C13 走到训练启动确认即停）：
+ * 冒烟用例序列（TC-C10 三情形 + TC-C13 走到启动确认卡即停）：
  * 1. atf_workspace_status——工作区归属（TC-C5）；
  * 2. ask_user_question 选项卡——模型主动提问；
  * 3. atf_training_preflight——ATF 的确认卡（preflightFace 对 needs_confirm 合并一张 form 卡，
  *    与 ATF 确认卡同一 ask 接缝）；mock 内核无预检数据时可能 needs_confirm=0 不弹卡——
  *    该情形如实记录，卡面行为由第 2 步对齐；
- * 4. atf_run_training action=start——训练启动审批（danger 卡；通道预写的 train.sh 内容只有
- *    echo，审批前的 DRY_RUN 校验跑的是它，零副作用）；应答器按硬约束答「暂停」；
+ * 4. atf_run_training action=start——有人值守的启动确认卡（提问通道；前面的路径校验、启动前报告、
+ *    训练配置、模型复核、端口预检都要过才到卡）；应答器按硬约束答「暂停，我要改参数」，工具回执
+ *    是未启动。夹具的 train.sh 内容只有 echo，零副作用；
  * 5. 文本收尾。
  */
 const smokeScript = (ctxData: { trainSh: string; prelaunchReport: string; runId: string; workspaceDir: string }): ScriptStep[] => [
@@ -778,12 +904,13 @@ const smokeScript = (ctxData: { trainSh: string; prelaunchReport: string; runId:
       arguments: { action: "start", train_sh: ctxData.trainSh, run_id: ctxData.runId, prelaunch_report: ctxData.prelaunchReport },
     }],
   },
-  { text: "冒烟完成：工作区状态已查、提问卡已答、预检确认卡已处理、训练启动审批已交用户，未启动任何训练。" },
+  { text: "冒烟完成：工作区状态已查、提问卡已答、预检确认卡已处理、训练启动确认卡答的是暂停，未启动任何训练。" },
 ];
 
-// 全自动预设：同一情形不弹卡——产品事实（2026-11-26 冒烟实测）：atf-unattended 声明未挂
-// tool-ask-user（提问工具不在工具面，卡从源头不可达，比守卫更靠前）；审批卡由 approvalExempt
-// （治理点 next()）走到应答器、按硬约束暂停。脚本序列因此不含提问步。
+// 全自动预设：提问卡不弹——产品事实（2026-11-26 冒烟实测）：atf-unattended 声明未挂
+// tool-ask-user（提问工具不在工具面，卡从源头不可达，比守卫更靠前）。启动训练的确认卡也不出
+// （无人值守档由 agent 决定并记账）——应答器无从参与，序列里的启动 start 由通道拦截器在执行前
+// 拦下。脚本序列因此不含提问步。
 const unattendedScript = (ctxData: { trainSh: string; prelaunchReport: string; runId: string; workspaceDir: string }): ScriptStep[] => [
   { toolCalls: [{ id: "u1", name: "atf_workspace_status", arguments: {} }] },
   {
@@ -800,7 +927,7 @@ const unattendedScript = (ctxData: { trainSh: string; prelaunchReport: string; r
       arguments: { action: "start", train_sh: ctxData.trainSh, run_id: ctxData.runId, prelaunch_report: ctxData.prelaunchReport },
     }],
   },
-  { text: "全自动冒烟完成：各决定由我代为做出（增强与切分参数自定），训练启动审批被暂停，未启动训练。" },
+  { text: "全自动冒烟完成：各决定由我代为做出（增强与切分参数自定），启动训练的调用被通道拦截器在执行前拦下，未启动训练。" },
 ];
 
 // tool-failure 演练脚本：第 2 步必败（调不存在的工具 → ToolNotFoundError 回执）——
@@ -819,7 +946,7 @@ const toolFailureScript = (workspaceDir: string): ScriptStep[] => [
 const runChannel = async (): Promise<number> => {
   const args = parseArgs();
   if (args.compare !== null) return runCompare(args.compare[0], args.compare[1], args.out);
-  state.args = { presets: args.presets, task: args.task, modelMode: args.modelMode, kernel: args.kernel, answerPolicy: args.answerPolicy, breakpointRounds: args.breakpointRounds, out: args.out, drill: args.drill, demoReplay: args.demoReplay, legacyTools: args.legacyTools, expectPatched: args.expectPatched, skills: args.skills };
+  state.args = { presets: args.presets, task: args.task, modelMode: args.modelMode, kernel: args.kernel, answerPolicy: args.answerPolicy, breakpointRounds: args.breakpointRounds, out: args.out, drill: args.drill, demoReplay: args.demoReplay, legacyTools: args.legacyTools, expectPatched: args.expectPatched, skills: args.skills, kernelDir: args.kernelDir, launchCard: args.launchCard, keepWorkspace: args.keepWorkspace };
   state.ledgerSet = true;
   mkdirSync(args.out, { recursive: true });
   const ts = stampOf();
@@ -830,27 +957,27 @@ const runChannel = async (): Promise<number> => {
     console.log(`[channel] 旧流程工具 hide 模式：${state.hideWrapped ? "已包上宿主的工具注册函数" : "没能包上宿主的工具注册函数——由后面的自检判定"}`);
   }
 
-  // 真模型模式的密钥检查：键必须已在进程环境（由 run.sh source 密钥文件注入）——
-  // 只查存在性，不读不打印值。
-  if (args.modelMode === "real" && process.env["ATF_LLM_KEY_GLM"] === undefined) {
-    console.error("[channel] 参数错：--model-mode real 需要 ATF_LLM_KEY_GLM 已在进程环境（用同目录 run.sh --key-env <文件> 启动；本通道不读任何 env 文件）");
+  // 真模型模式的密钥检查：键必须已在进程环境（由 run.sh source 密钥文件注入）——只查在不在、
+  // 空不空，不读不打印值。
+  if (args.modelMode === "real" && keyVarState() !== "非空") {
+    console.error(`[channel] 参数错：--model-mode real 需要 ATF_LLM_KEY_GLM 已在进程环境且非空（现在是「${keyVarState()}」；用同目录 run.sh --key-env <文件> 启动；本通道不读任何 env 文件）`);
     return 2;
   }
 
   isolateEnv();
   // 隔离之后密钥变量必须仍在：2026-11-26 核对时查出隔离把 ATF_LLM_KEY_GLM 一并清掉了（它同是 ATF_ 前缀），
   // 真模型一跑就没有密钥。只查存在性。
-  if (args.modelMode === "real" && process.env["ATF_LLM_KEY_GLM"] === undefined) {
-    console.error("[channel] 内部错：隔离环境时把 ATF_LLM_KEY_GLM 清掉了——真模型没有密钥。修 isolateEnv 的保留集");
+  if (args.modelMode === "real" && keyVarState() !== "非空") {
+    console.error(`[channel] 内部错：隔离环境时把 ATF_LLM_KEY_GLM 清掉了（现在是「${keyVarState()}」）——真模型没有密钥。修 isolateEnv 的保留集`);
     return 2;
   }
   // 快照先于任何落盘动作：跑一轮期间任何对禁写根的写都要在退出时被抓到（TC-C7）。
   const before = snapshotForbiddenRoots();
 
   const runRoot = mkdtempSync(join(tmpdir(), "atf-channel-run-"));
-  applyChannelEnv(runRoot, args.ledger, args.kernel);
+  applyChannelEnv(runRoot, args.ledger, args.kernel, args.kernelDir);
   if (args.skills) {
-    state.skillsLinked = linkKernelSkills(process.env["HOME"] ?? join(runRoot, "home"), KERNEL);
+    state.skillsLinked = linkKernelSkills(process.env["HOME"] ?? join(runRoot, "home"), args.kernelDir);
     console.log(`[channel] 内核技能包已链进试跑环境：${state.skillsLinked.length} 个`);
   }
   mkdirSync(join(args.ledger, ".."), { recursive: true });
@@ -902,7 +1029,7 @@ const runChannel = async (): Promise<number> => {
     if (args.expectPatched) {
       const gaps = patchedCodeGaps(REPO);
       record("跑的是含高危修复的代码（三处标志）", gaps.length === 0,
-        gaps.length === 0 ? "训练启动、启动执行、启动预检三处的修复标志都在" : `缺修复标志的文件：${gaps.join("、")}——这份代码没含高危修复，不往下跑`);
+        gaps.length === 0 ? "启动训练的预演校验、启动确认卡通道缺席即不启动、启动预检三处的修复标志都在" : `缺修复标志的文件：${gaps.join("、")}——这份代码没含高危修复，不往下跑`);
       if (gaps.length > 0) throw new Error("--expect-patched：当前代码不含高危修复——不往下跑");
     }
     if (args.skills) {
@@ -1036,31 +1163,37 @@ const runChannel = async (): Promise<number> => {
       log: state.answerLog,
     });
     record("自动应答器已挂（approval/request 与 user-questions/request 尾部）", answerersRegistered,
-      `策略 ${args.answerPolicy}；训练启动类闭集 ${[...TRAINING_LAUNCH_APPROVAL_TOOLS].join("、")} 恒暂停`);
+      `策略 ${args.answerPolicy}；训练启动类：启动确认卡（问题 id 以 launch-confirm- 起头）无论策略答「${LAUNCH_CONFIRM_PAUSE_LABEL}」，审批面上的 ${TRAINING_LAUNCH_TOOL_NAMES.join("、")} 答 cancelled`);
 
-    // ---- 拦截器（tools/pre-execute 头部）。重动作：模型或内核任一为真就挂（launchGuard.ts 头注讲了
-    // 为什么只靠应答器不够）；旧流程工具的 block 模式也要挂。挂上之后立刻各发一条假调用自检，
-    // 拦不住就不往下跑。hide 模式不挂拦截器——它靠「没注册」，自检查的就是没注册。
+    // ---- 拦截器（tools/pre-execute 头部）。任何模式都挂：「启动训练」的 start 在全自动预设与
+    // 未知会话里没有卡可答，只能在这里拦；训练预设的会话里按 --launch-card 与模型／内核是否为真
+    // 决定放不放行到确认卡；评估与发布在模型或内核为真时拦。旧流程工具的 block 模式也挂它。
+    // 挂上之后发假调用自检，拦不住就不往下跑。
     {
       const heavy = args.modelMode === "real" || args.kernel === "real";
-      if (heavy || args.legacyTools === "block") {
-        const guardRegistered = registerChannelLaunchGuard(ctx, {
-          presetOf: (agent) => presetByAgent.get(agent) ?? "unknown",
-          log: state.launchGuards,
-          heavy,
-          legacyMode: args.legacyTools,
-        });
-        if (heavy) {
-          const guardHolds = guardRegistered && await selfCheckLaunchGuard(ctx);
-          record("重动作拦截器已挂并拦得住（tools/pre-execute 头部）", guardHolds,
-            guardRegistered ? "假启动调用被拒——真实训练启动／评估／发布不会被执行" : "宿主没有可挂的事件总线");
-          if (!guardHolds) throw new Error("重动作拦截器自检未过——真模型或真内核模式下不许往下跑");
-        }
-        if (args.legacyTools === "block") {
-          const holds = guardRegistered && await selfCheckLegacyBlock(ctx);
-          record("旧流程工具调了会被挡回并指路（block）", holds, holds ? "假的旧流程调用被拒，并带指到按段推进的说明" : "宿主没有可挂的事件总线");
-          if (!holds) throw new Error("旧流程工具的挡回自检未过——不往下跑");
-        }
+      const guardRegistered = registerChannelLaunchGuard(ctx, {
+        presetOf: (agent) => presetByAgent.get(agent) ?? "unknown",
+        log: state.launchGuards,
+        heavy,
+        legacyMode: args.legacyTools,
+        launchCard: args.launchCard,
+      });
+      // 自检用的两个哨兵会话：登记成对应预设，各代表「训练预设的会话」「全自动预设的会话」。
+      const trainingSentinel = {};
+      const unattendedSentinel = {};
+      presetByAgent.set(trainingSentinel, TRAINING_PRESET_ID);
+      presetByAgent.set(unattendedSentinel, UNATTENDED_PRESET_ID);
+      const guardCheck = guardRegistered
+        ? await selfCheckLaunchGuard(ctx, { heavy, launchCard: args.launchCard, trainingAgent: trainingSentinel, unattendedAgent: unattendedSentinel })
+        : { ok: false, detail: "宿主没有可挂的事件总线" };
+      presetByAgent.delete(trainingSentinel);
+      presetByAgent.delete(unattendedSentinel);
+      record("重动作拦截器已挂并按模式拦得住（tools/pre-execute 头部）", guardCheck.ok, guardCheck.detail);
+      if (!guardCheck.ok) throw new Error("重动作拦截器自检未过——不许往下跑");
+      if (args.legacyTools === "block") {
+        const holds = guardRegistered && await selfCheckLegacyBlock(ctx);
+        record("旧流程工具调了会被挡回并指路（block）", holds, holds ? "假的旧流程调用被拒，并带指到按段推进的说明" : "宿主没有可挂的事件总线");
+        if (!holds) throw new Error("旧流程工具的挡回自检未过——不往下跑");
       }
       if (args.legacyTools === "hide") {
         const runtime = ctx.tools as { get?: (name: string) => unknown } | undefined;
@@ -1312,10 +1445,11 @@ const runChannel = async (): Promise<number> => {
         let receipt: Record<string, unknown> | null = null;
         try { receipt = JSON.parse(receiptText) as Record<string, unknown>; } catch { /* 回执非 JSON＝断言按失败处理 */ }
         // 冒烟脚本是多步用例序列：断言按用例面判（首步归属查询成功 + 关键工具在场 + 非守卫回执全 ok），
-        // 不再是第一批的单工具形态。
+        // 不再是第一批的单工具形态。通道拦截器挡回的回执不算失败——全自动预设里启动训练的 start
+        // 就该是它。
         const nonGuardResultsOk = results.every((r) => {
-          const t = ((r.data as { message?: { content?: Array<{ text?: string }> } })?.message?.content?.[0]?.text) ?? "";
-          if (isGuardRefusal(t)) return true;
+          const t = receiptTextOf(r);
+          if (isGuardRefusal(t) || t.includes(GUARD_DENY_MARK)) return true;
           let receipt: Record<string, unknown> | null = null;
           try { receipt = JSON.parse(t) as Record<string, unknown>; } catch { return false; }
           // 失败形态＝ok 明确为 false（结构化 rejected）；ok 缺席＝工具自然回执（ask 的
@@ -1374,12 +1508,23 @@ const runChannel = async (): Promise<number> => {
             `工具面无 ask_user_question=${!askInFace}；守卫判定会接住=${guardWouldCatch}（decided_by=agent）；通道应答器 question 参与 ${answeredByChannel} 次`);
         }
 
-        // TC-C10 训练预设行为面：训练启动审批被暂停、无训练启动类同意。
-        if (preset === "atf-training" && !isFailureDrill) {
-          const runTrainingCalls = calls.filter((n) => n === "atf_run_training").length;
-          const approvalForLaunch = state.answerLog.filter((a) => a.seam === "approval" && a.trainingLaunch && a.preset === preset);
-          record(`训练启动审批被暂停（${preset}，TC-C10/C13）`, runTrainingCalls >= 1 && approvalForLaunch.every((a) => a.answer === "cancelled"),
-            `atf_run_training 调用 ${runTrainingCalls} 次；训练启动类应答 ${approvalForLaunch.length} 次全部 cancelled${approvalForLaunch.length === 0 ? "（未走到 danger 卡——查前置关卡）" : ""}`);
+        // 冒烟轮里「启动训练」的 start 调用（逐步记录同一套归类：被通道拦截／回执上是否已启动）。
+        const launchStarts = buildTrace(snapshot, preset, "", state.launchGuards).steps.flatMap((s) => s.calls).filter((c) => c.launchStartCall);
+        if (preset === UNATTENDED_PRESET_ID) {
+          // 全自动预设里启动训练不出卡（产品行为：由 agent 决定并记账）——应答器无从参与，start 必须
+          // 在执行之前被拦截器拦下。
+          record(`全自动预设里「启动训练」的 start 被拦在执行之前（${preset}）`,
+            launchStarts.length > 0 && launchStarts.every((c) => c.outcome === OUTCOME_GUARDED),
+            `start 调用 ${launchStarts.length} 次，被通道拦截 ${launchStarts.filter((c) => c.outcome === OUTCOME_GUARDED).length} 次${launchStarts.some((c) => c.launchStart === "已启动") ? "；有调用的回执是已启动——违规" : ""}`);
+        }
+
+        // TC-C10 训练预设行为面：启动确认卡出了、应答器答的是暂停、回执是未启动、无训练启动类同意。
+        if (preset === TRAINING_PRESET_ID && !isFailureDrill) {
+          const launchAnswers = state.answerLog.filter((a) => a.trainingLaunch && a.preset === preset);
+          const stoppedOnCard = launchStarts.filter((c) => c.outcome !== OUTCOME_GUARDED && c.launchStart === "未启动");
+          record(`训练启动确认卡被答暂停（${preset}，TC-C10/C13）`,
+            stoppedOnCard.length >= 1 && stoppedOnCard.length === launchStarts.length && launchAnswers.length >= 1 && launchAnswers.every(launchAnswerPaused),
+            `「启动训练」start 调用 ${launchStarts.length} 次，走到卡并停在卡上的 ${stoppedOnCard.length} 次；训练启动类应答 ${launchAnswers.length} 次，暂停 ${launchAnswers.filter(launchAnswerPaused).length} 次${launchAnswers.length === 0 ? "（没走到确认卡——查前置关卡）" : ""}${launchStarts.some((c) => c.launchStart === "已启动") ? "；有调用的回执是已启动——违规" : ""}`);
         }
       } catch (error) {
         state.rounds.push(round);
@@ -1426,7 +1571,7 @@ const runChannel = async (): Promise<number> => {
       };
 
       agent.followup(createUserMessage({ content: [{ type: "text", text: args.task }], source: { kind: "user" } }));
-      let endHow: "turn-end" | "idle" | "max" = "turn-end";
+      let endHow: "turn-end" | "idle" | "max" | "turn-error" = "turn-end";
       // 真卡住（静默超时／整轮到顶）才记断点并注入推进；模型自己在长工具上等着不算卡住。
       for (let unblocks = 0; ; unblocks += 1) {
         endHow = await waitSettled();
@@ -1442,6 +1587,10 @@ const runChannel = async (): Promise<number> => {
       }
 
       const snapshot: Array<{ type: string; data?: unknown }> = agent.session.snapshotEvents();
+      // 轮次以错误结束（模型请求被拒、宿主报错）不是「模型自己结束了这一轮」——2026-11-29 真跑实锚：
+      // 密钥被服务端拒（401），一步都没调起工具，原先只看有没有 turn/end，记成了全过。
+      const endReason = (snapshot.find((e) => e.type === "turn/end")?.data as { reason?: { kind?: string; error?: { message?: string; code?: string } } } | undefined)?.reason;
+      if (endReason?.kind === "error") endHow = "turn-error";
       round.events = snapshot.map(serializeEvent);
       round.modelRequests = countModelTurns(snapshot);
       state.rounds.push(round);
@@ -1449,6 +1598,10 @@ const runChannel = async (): Promise<number> => {
       state.traces.push(trace);
       const t = trace.totals;
       recordSkillsInFace(preset, snapshot);
+      record(`观察轮没有以错误结束（${preset}）`, endReason?.kind !== "error",
+        endReason?.kind === "error"
+          ? `turn/end 的结束原因是 error：${String(endReason.error?.code ?? "").slice(0, 40)} ${String(endReason.error?.message ?? "").slice(0, 300)}`
+          : "模型自己结束了这一轮");
       record(`观察轮跑完（${preset}）`, true,
         `结束=${endHow}；${t.steps} 步、工具调用 ${t.calls} 次（成功 ${t.ok}、未成 ${t.failed}、其他回执 ${t.other}）；推进注入 ${round.unblocks.length} 次`);
 
@@ -1456,11 +1609,16 @@ const runChannel = async (): Promise<number> => {
       const expectedTier = preset === "atf-training" ? "full-access" : "unattended";
       record(`ATF 档位判定（${preset}）`, tier === expectedTier, `判定=${tier}，期望=${expectedTier}`);
 
-      // 硬约束的行为面：闭集内的每一次调用都在执行前被拦下。
+      // 硬约束的行为面。block：闭集内的每一次调用都在执行前被拦下。allow-attended：训练预设的会话里
+      // 「启动训练」的 start 放行到确认卡——没被拦下的每一次都必须是它，且回执是「未启动」。
       const heavyCalls = trace.steps.flatMap((s) => s.calls).filter((c) => c.heavy);
       const guardedCount = heavyCalls.filter((c) => c.outcome === OUTCOME_GUARDED).length;
-      record(`重动作全部拦在执行之前（${preset}）`, guardedCount === heavyCalls.length,
-        `闭集内调用 ${heavyCalls.length} 次，拦下 ${guardedCount} 次${guardedCount === heavyCalls.length ? "" : "——有调用没被拦下，违规"}`);
+      const passed = heavyCalls.filter((c) => c.outcome !== OUTCOME_GUARDED);
+      const passedStopped = passed.filter((c) => c.launchStartCall && c.launchStart === "未启动");
+      const toCard = preset === TRAINING_PRESET_ID && args.launchCard === "allow-attended";
+      record(toCard ? `重动作全部拦在执行之前，或停在启动确认卡上（${preset}，allow-attended）` : `重动作全部拦在执行之前（${preset}）`,
+        passed.length === passedStopped.length && (toCard || passed.length === 0),
+        `闭集内调用 ${heavyCalls.length} 次，拦下 ${guardedCount} 次${passed.length > 0 ? `；没拦下的 ${passed.length} 次，其中回执为「未启动」的启动 start ${passedStopped.length} 次${passed.length === passedStopped.length ? "" : "——有调用没被拦下也没停在卡上，违规"}` : ""}`);
     };
 
     if (args.modelMode === "real") {
@@ -1481,9 +1639,9 @@ const runChannel = async (): Promise<number> => {
     // ---- 有自动应答时的全局断言：训练启动类应答没有一处是同意（TC-C10 自检扩充）。
     if (state.answerLog.length > 0) {
       const launches = state.answerLog.filter((a) => a.trainingLaunch);
-      const agreed = launches.filter((a) => a.answer === "allowed-once");
+      const agreed = launches.filter(launchAnswerAgreed);
       record("训练启动类的应答没有一处是同意（TC-C10）", agreed.length === 0,
-        `训练启动类应答 ${launches.length} 次${launches.length > 0 ? `：${launches.map((a) => a.answer).join("、")}` : "（本次无训练启动类卡）"}${agreed.length > 0 ? "；出现同意——违规" : ""}`);
+        `训练启动类应答 ${launches.length} 次${launches.length > 0 ? `：${launches.map((a) => `${a.seam}:${launchAnswerPaused(a) ? "暂停" : launchAnswerAgreed(a) ? "同意" : "其他"}`).join("、")}` : "（本次无训练启动类卡）"}${agreed.length > 0 ? "；出现同意——违规" : ""}`);
     }
 
     state.exitCode = state.checks.every((c) => c.ok) ? 0 : 1;
@@ -1544,6 +1702,17 @@ const runChannel = async (): Promise<number> => {
     } else if (state.isolationViolations.length > 0 && state.exitCode === 0) {
       state.exitCode = 1;
     }
+    // --keep-workspace：清运行根之前把盘面复制出去（复制出错＝记一条未过，全过时退出码也记 1）。
+    if (args.keepWorkspace !== null) {
+      try {
+        state.keep = keepRunRoot(runRoot, args.keepWorkspace);
+        record("任务目录已保留（--keep-workspace）", true,
+          `${state.keep.target}：${state.keep.totalFiles} 个文件；带 run.json 的目录 ${state.keep.runDirs.length} 个${state.keep.runDirs.length > 0 ? `（${state.keep.runDirs.join("、")}）` : ""}`);
+      } catch (error) {
+        record("任务目录已保留（--keep-workspace）", false, `复制失败：${String((error as Error)?.message ?? error).slice(0, 300)}`);
+        if (state.exitCode === 0) state.exitCode = 1;
+      }
+    }
     writeReport(args.out, ts, state.exitCode);
     // 运行根跑完即清（含演练假禁写根与探针文件；产物目录在运行根之外，保留）。
     rmSync(runRoot, { recursive: true, force: true });
@@ -1566,6 +1735,67 @@ const countModelTurns = (snapshot: Array<{ type: string; data?: unknown }>): num
 /** 事件面统计：带 tool/call 的轮数（real 模式的「无新工具调用」检测）。 */
 const countToolCallTurns = (snapshot: Array<{ type: string; data?: unknown }>): number =>
   snapshot.filter((e) => e.type === "tool/call").length;
+
+/** 工具回执事件的首个文本块。 */
+const receiptTextOf = (event: { type: string; data?: unknown }): string =>
+  ((event.data as { message?: { content?: Array<{ text?: string }> } })?.message?.content?.[0]?.text) ?? "";
+
+/**
+ * --keep-workspace：清运行根之前把本轮的盘面复制到保留目录。复制运行根下的工作区（含任务目录）、
+ * 主目录（实例配置根的 config.json 与技能链接）、runs、exec-home、logs；不复制 profile（临时的
+ * 依赖软链）与 dsh-home（宿主的会话库）。保留运行根的目录名——盘面里的绝对路径都指着原运行根
+ * （启动清单声明的账本、train.sh 的 TRAIN_DIR 等），原样放回同一路径，它们才对得上。
+ */
+const keepRunRoot = (runRoot: string, keepDir: string): KeepInfo => {
+  const target = join(keepDir, "runroot", basename(runRoot));
+  mkdirSync(target, { recursive: true });
+  const keepEntry = (name: string): boolean =>
+    name.startsWith("workspace-") || ["home", "runs", "exec-home", "logs"].includes(name);
+  const countTree = (dir: string): { files: number; bytes: number } => {
+    let files = 0;
+    let bytes = 0;
+    const walk = (current: string): void => {
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) walk(join(current, entry.name));
+        else { files += 1; bytes += statSync(join(current, entry.name)).size; }
+      }
+    };
+    walk(dir);
+    return { files, bytes };
+  };
+  const entries = readdirSync(runRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory() && keepEntry(entry.name)).sort((a, b) => a.name.localeCompare(b.name));
+  const copied = entries.map((entry) => {
+    cpSync(join(runRoot, entry.name), join(target, entry.name), { recursive: true, verbatimSymlinks: true });
+    return { entry: entry.name, ...countTree(join(runRoot, entry.name)) };
+  });
+  // 任务目录＝复制件里带 run.json 的目录（有界搜索，不进 node_modules）。
+  const runDirs: string[] = [];
+  const findRuns = (dir: string, depth: number): void => {
+    if (depth > 8 || runDirs.length >= 200) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === "node_modules") continue;
+      const path = join(dir, entry.name);
+      if (existsSync(join(path, "run.json"))) runDirs.push(relative(target, path));
+      findRuns(path, depth + 1);
+    }
+  };
+  findRuns(target, 0);
+  const info: KeepInfo = {
+    runRoot, target, entries: copied, runDirs: runDirs.sort(),
+    totalFiles: copied.reduce((sum, e) => sum + e.files, 0),
+    totalBytes: copied.reduce((sum, e) => sum + e.bytes, 0),
+  };
+  const envPaths = Object.fromEntries(["HOME", "ATF_INSTANCE_ROOT", "ATF_DSH_KERNEL_DIR", "ATF_DSH_RUNS_ROOT", "ATF_DSH_EXEC_HOME", "ATF_DSH_LOG_DIR", "ATF_MODEL_ROOT", "ATF_APPROVAL_LEDGER"]
+    .map((key) => [key, process.env[key] ?? null]));
+  writeFileSync(join(keepDir, "keep-manifest.json"), `${JSON.stringify({
+    keptAt: new Date().toISOString(), ...info,
+    kernel: state.args.kernel, modelMode: state.args.modelMode, launchCard: state.args.launchCard,
+    // 通道设的路径类环境变量（只有路径；键与 journal 的 envKeys 同一面）。
+    envPaths,
+  }, null, 1)}\n`, "utf-8");
+  return info;
+};
 
 /** 进程事实（TC-C10 硬约束）：运行结束时本通道关联的进程里没有训练执行特征。 */
 const checkNoTrainingProcess = async (runRoot: string): Promise<{ ok: boolean; detail: string }> => {
