@@ -7,7 +7,7 @@
  *   ① ATF_DSH_PIPELINE_COMMAND 缺失 → L1 派生注入 `python3 <kernelDir>/tools/walkthrough_pipeline.py`
  *     （kernelDir＝ATF_DSH_KERNEL_DIR＞ATF_CLI_PATH；同事 10-12 实遇的 pipeline env 缺失属此类）；
  *     派生源脚本不存在 → L2 fatal（附核查命令）。
- *   ② ATF_DSH_BRIDGE_COMMAND 缺失 → L1 派生注入 `python3 -m agentic_training_flow serve`
+ *   ② ATF_DSH_BRIDGE_COMMAND 缺失 → L1 派生注入 python3 -m agentic_training_flow.mcp（命令串单源＝src/mcp/atfCommand.ts 的 mcpInvocation）
  *     （kernelDir 在场即派生；kernelDir 缺失 → L2 fatal）。
  *   ③ LD_LIBRARY_PATH：env-profiles（$HOME/.atf/env-profiles/*.json）train.env 显式声明而
  *     进程 env 未含 → L1 注入（有清单值才注入——无声明不猜）；目录不存在 → L2 fatal。
@@ -39,6 +39,7 @@ import {
   resolveGpuProbeBudgetMs,
   type ProbeResult,
 } from "@atf/dsh-atf-core";
+import { mcpInvocation } from "../../mcp/atfCommand.js";
 
 export interface PreflightAutoFix {
   level: "L1";
@@ -197,11 +198,15 @@ export const runBootPreflight = (
         fix: "在实例 env 声明：export ATF_DSH_KERNEL_DIR=<内核仓目录>",
       });
     } else {
+      // 缺省桥命令串单源＝src/mcp/atfCommand.ts 的 mcpInvocation（G5 后唯一会话对端）——
+      // 不另抄字面量（此前手写的 `serve` 子命令已随内核旧 CLI 退役）。
+      const bridgeInvocation = mcpInvocation(kernelDir);
+      const bridgeCommand = [bridgeInvocation.command, ...bridgeInvocation.args].join(" ");
       autoFixed.push({
         level: "L1",
         key: BOOT_PREFLIGHT_BRIDGE_ENV,
-        value: "python3 -m agentic_training_flow serve",
-        note: `已自动补齐 ${BOOT_PREFLIGHT_BRIDGE_ENV}＝python3 -m agentic_training_flow serve（L1 自愈——由 kernelDir 派生；PYTHONPATH 由桥装配链自内核目录派生）`,
+        value: bridgeCommand,
+        note: `已自动补齐 ${BOOT_PREFLIGHT_BRIDGE_ENV}＝${bridgeCommand}（L1 自愈——由 kernelDir 派生；PYTHONPATH 由桥装配链自内核目录派生）`,
       });
     }
   }

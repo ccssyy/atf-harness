@@ -1,11 +1,11 @@
 # 系统预设 atf-unattended——bundle 层声明（与 standard/ptc/minimal/cordis 同级）。
 # 必须走 `- insert:`：profile 的 cordis.patch.yml 只按 id 覆盖已有行，新增预设不会被加载。
-# 与 standard 的差异全部落在配置里（禁 TS 分支）：① persona 追加八段流程约束；
+# 与 standard 的差异全部落在配置里（禁 TS 分支）：① persona 追加十七段流程约束；
 # ② 工具集去掉 vendor 技能面（skill-filesystem／tool-skill）。免审资格的工具清单
 # 一律由 atf-tools config.approvalPolicy 声明，此处不重复列举工具名。
 - insert:
 # —— Agent 预设 atf-training（owner 2026-10-26 裁定：训练形态＝预设轴，不是权限档）——
-# 与 standard 的差异**全部落在配置里**（禁 TS 分支）：① persona 追加八段流程约束；
+# 与 standard 的差异**全部落在配置里**（禁 TS 分支）：① persona 追加十七段流程约束；
 # ② 工具集去掉 vendor 技能面（skill-filesystem／tool-skill）。免审资格的工具清单一律
 # 由文件顶部 atf-tools config.approvalPolicy 声明，此处不重复列举工具名。
     - id: preset-atf-unattended
@@ -14,7 +14,7 @@
         id: atf-unattended
         order: 3
         name: 全自动训练
-        description: ATF 全自动训练预设——按八段流程自主推进；审批与提问都不打断，需要决定的地方由模型自行判断并在结论里列明代决项
+        description: ATF 全自动训练预设——按十七段流程自主推进；审批与提问都不打断，需要决定的地方由模型自行判断并在结论里列明代决项
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
@@ -32,7 +32,8 @@
                 13) 训练准备 training_prep 14) 训练启动 training_run 15) checkpoint 评估 checkpoint_eval
                 16) badcase 分析 badcase_analysis 17) 迭代建议 iteration_proposal。
                 真实 GPU 训练启动与模型发布仍是独立治理点（training_run 为断点段）：
-                任何档位都逐次人工确认——不得把它们说成免确认的链内步骤，以免用户误判授权边界。
+                有人值守档逐次人工确认，无人值守档由 agent 决定并在结论里列明代决项与依据——
+                不得把它们说成免确认的链内步骤，以免用户误判授权边界。
 
                 逐段确认与否由用户权限档决定（权限档＝授权，预设只是能力声明）：用户没给完全
                 权限时不得声称已获授权，也不得请求升级；被判为需要确认的动作一律走既有确认面。

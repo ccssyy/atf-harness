@@ -649,7 +649,12 @@ const launchConfirmCardOf = async (
 ): Promise<{ ok: boolean; note: string }> => {
   const svc = ctx.get("userQuestions") as { ask?: (payload: unknown) => Promise<{ answers: Array<{ selected?: string[]; custom?: string }> }> } | undefined;
   if (svc === undefined || typeof svc.ask !== "function") {
-    return { ok: true, note: "确认卡通道缺席——按既有审批轨处理" };
+    // 无人值守档（unattended）＝agent 自决档——通道缺席不改变其自决启动路径（owner 2026-11-24）；
+    // 有人值守档 fail-closed：通道不可用＝确认拿不到＝不执行不登记放行（ADR-0022 禁半截链）。
+    if (permissionTierOf(ctx as never, exec as never) === "unattended") {
+      return { ok: true, note: "无人值守档：确认卡通道缺席，按全自动模式的规则继续启动（该模式下确认卡本就交回模型自决；本工具不另记「谁决定」）" };
+    }
+    return { ok: false, note: "确认卡通道不可用，训练启动未执行——未登记放行。改法：① 检查会话是否在前台、宿主提问服务（userQuestions）是否装配，恢复后重推同一调用；② 确属无人值守场景时，由用户在界面上把会话切到全自动训练预设（atf-unattended）后再发起启动——换预设是用户的界面动作，模型不得自行换档（该档由 agent 决定并记账）。" };
   }
   const runId = typeof args["run_id"] === "string" ? args["run_id"] : "";
   const workspacePath = typeof args["workspace_path"] === "string" ? args["workspace_path"] : "";
@@ -775,8 +780,13 @@ const launchConfirmCardOf = async (
     const picked = [...(first?.selected ?? [])].join("") || (first?.custom ?? "");
     const confirmed = picked.includes("确认启动");
     return { ok: confirmed, note: confirmed ? "用户已确认启动（确认卡留痕）" : "用户暂停启动（可在对话里说想改什么参数）" };
-  } catch {
-    return { ok: true, note: "确认卡通道异常——按既有审批轨处理" };
+  } catch (error) {
+    // 同缺席分支：无人值守档 agent 自决（不因通道异常改变其启动路径）；有人值守 fail-closed。
+    if (permissionTierOf(ctx as never, exec as never) === "unattended") {
+      console.warn(`[approval] 无人值守档：启动确认卡通道异常（${String(error instanceof Error ? error.message : error).slice(0, 80)}），按全自动模式的规则继续启动`);
+      return { ok: true, note: "无人值守档：确认卡通道异常，按全自动模式的规则继续启动（本工具不另记「谁决定」）" };
+    }
+    return { ok: false, note: "确认卡通道不可用，训练启动未执行——未登记放行。改法：① 修复会话卡片通道后重推同一调用；② 确属无人值守场景时，由用户在界面上把会话切到全自动训练预设（atf-unattended）后再发起启动——换预设是用户的界面动作，模型不得自行换档（该档由 agent 决定并记账）。" };
   }
 };
 

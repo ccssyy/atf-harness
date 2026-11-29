@@ -116,11 +116,14 @@ describe("atf_run_training（danger 必确认＋DRY_RUN 校验门＋status 枚�
     expect(tmuxAbsent(launchName())).toBe(true);
   });
 
-  it("start：审批放行 + DRY_RUN 失败 → 如实拒启动（校验门），不进 tmux", async () => {
+  it("start：审批放行 + DRY_RUN 失败 → 如实拒启动（校验门；P0 起校验在审批之后——审批先被消耗），不进 tmux", async () => {
     const root = tempRoot();
     const trainSh = writeMockTrainSh(root, false);
-    const tool = buildRunTrainingTool(approvalCtx("allowed-once"), { runsRoot: root, logDir: root, ctx: approvalCtx("allowed-once") }) as unknown as Tool;
+    let approvals = 0;
+    const countingCtx = { get: (s: string) => (s === "approval" ? { request: async () => { approvals += 1; return "allowed-once"; } } : undefined) };
+    const tool = buildRunTrainingTool(countingCtx, { runsRoot: root, logDir: root, ctx: countingCtx }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
+    expect(approvals).toBe(1); // 校验发生在审批之后（owner 2026-11-24：审批前不执行模型指定脚本）
     expect(result.started).toBe(false);
     expect(String(result.dry_stdout_head)).toContain("admission broken");
   });

@@ -1,0 +1,328 @@
+{
+ "_source": "P0 追加批（M-C11/M-C12/M-C13）——产品代码「以子进程执行文件或命令」调用点清单。机器半（machine.files）由 tests/dshTools/execEntryScan.ts 同一扫描逻辑产出，守卫（execEntryGuard.test.ts）逐字对账；人工半（entries/internal）按代码核清填写，不参与机器比对。 2026-11-26 主会话核对后更正：扫描范围放宽到 .js 等源文件（补 5 个入库编译物的调用点），人工半四处记录按代码改正。",
+ "_regen": "重跑命令：cd <仓根> && node tests/dshTools/execEntryScan.ts（打印 machine.files）；守卫对账：npx vitest run tests/dshTools/execEntryGuard.test.ts",
+ "scan": {
+  "roots": [
+   "packages/extensions",
+   "src"
+  ],
+  "excluded_dir_parts": [
+   "vendor",
+   "node_modules",
+   "dist",
+   "generated"
+  ],
+  "excluded_file_pattern": ".test.* / .spec.*（包内测试与入库的旧编译物测试）",
+  "source_file_pattern": ".ts / .tsx / .mts / .cts / .js / .mjs / .cjs——src/ 下的入库编译物仍被跟踪、仍可被 node 直接运行，一并纳入",
+  "marker": "node:child_process",
+  "unit": "文件级（不含行号）——文件内容含 marker 字样即登记；triggers＝静态命名 import 行提取的名字（动态引入记 dynamic-import，其余形态为空数组）。手写拼接的模块名不在识别范围——2026-11-26 核对时仓内零命中"
+ },
+ "machine": {
+  "files": [
+   {
+    "file": "packages/extensions/atf-core/src/evalServiceHealth.ts",
+    "triggers": [
+     "execFile"
+    ]
+   },
+   {
+    "file": "packages/extensions/atf-core/src/gpuProbe.ts",
+    "triggers": [
+     "spawn",
+     "spawnSync"
+    ]
+   },
+   {
+    "file": "packages/extensions/atf-core/src/promote.ts",
+    "triggers": [
+     "spawn"
+    ]
+   },
+   {
+    "file": "packages/extensions/atf-core/src/readOnlyTools.ts",
+    "triggers": [
+     "execFile"
+    ]
+   },
+   {
+    "file": "packages/extensions/atf-core/src/smartDefaults.ts",
+    "triggers": [
+     "execFileSync"
+    ]
+   },
+   {
+    "file": "packages/extensions/atf-core/src/tmuxLiveness.ts",
+    "triggers": [
+     "execSync"
+    ]
+   },
+   {
+    "file": "packages/extensions/atf-core/src/trainObsSync.ts",
+    "triggers": [
+     "execFile"
+    ]
+   },
+   {
+    "file": "packages/extensions/atf-tools/src/pipelineFace.ts",
+    "triggers": [
+     "execFile"
+    ]
+   },
+   {
+    "file": "packages/extensions/atf-tools/src/quantizeFace.ts",
+    "triggers": [
+     "execFile"
+    ]
+   },
+   {
+    "file": "packages/extensions/atf-tools/src/trainingFace.ts",
+    "triggers": [
+     "dynamic-import",
+     "execFile",
+     "execSync",
+     "spawn"
+    ]
+   },
+   {
+    "file": "packages/extensions/atf-ui/src/server.ts",
+    "triggers": [
+     "execFile",
+     "execFileSync"
+    ]
+   },
+   {
+    "file": "src/acp/smokeL1acp.js",
+    "triggers": [
+     "spawn"
+    ]
+   },
+   {
+    "file": "src/core/workspace/bootPreflight.ts",
+    "triggers": [
+     "execFileSync"
+    ]
+   },
+   {
+    "file": "src/core/workspace/scratchExec.ts",
+    "triggers": [
+     "spawn"
+    ]
+   },
+   {
+    "file": "src/mcp/atfCommand.ts",
+    "triggers": [
+     "execFile"
+    ]
+   },
+   {
+    "file": "src/mcp/bridgeCommand.ts",
+    "triggers": [
+     "execFileSync"
+    ]
+   },
+   {
+    "file": "src/mcp/connection.ts",
+    "triggers": [
+     "ChildProcessWithoutNullStreams",
+     "spawn"
+    ]
+   },
+   {
+    "file": "src/run/smokeL1a.js",
+    "triggers": [
+     "spawn"
+    ]
+   },
+   {
+    "file": "src/run/smokeR2.js",
+    "triggers": [
+     "execFile"
+    ]
+   },
+   {
+    "file": "src/ui/smokeL1ui.js",
+    "triggers": [
+     "spawn"
+    ]
+   },
+   {
+    "file": "src/ui/tui.js",
+    "triggers": [
+     "execFile"
+    ]
+   }
+  ]
+ },
+ "entries": [
+  {
+   "entry": "vendor bash（禁用中）",
+   "category": "模型给定命令",
+   "guard": "disabled: true——由网页包宿主平面的全局禁用行决定（vendor packages/bundle/web-app/cordis.patch.yml 对 tool-bash／tool-pwsh／tool-plugin-manager 的覆盖）。ATF 两份训练预设里另有不挂 bash 的行，但它单独不足以让 bash 不可见",
+   "trigger": "vendor 工具面（模型调用 bash 工具）",
+   "confirmation": "vendor 审批轴（禁用中＝不可达）",
+   "files": [],
+   "note": "vendor 插件不在机器扫描范围（排除 vendor/）——机器半无对应文件，属已知边界。不可达的依据＝网页包 cordis.patch.yml 的 tool-bash 覆盖行（2026-11-26 对照探针：模型能否看到 bash 只随网页包的禁用行变化，ATF 预设行是并列声明、不是充分条件）。无界面装配若不叠网页包的宿主平面行，bash 会重新可见"
+  },
+  {
+   "entry": "atf_run_training",
+   "category": "模型给定路径",
+   "guard": "train_sh 绝对路径＋run 树（runsRoot）或本 run 目录内（run_tree_escape，P0 加）；prelaunch 报告在场检查；base_model.path 本地复核（model_path_missing）；端口预检（port_occupied_non_residue fail-closed）；审批通过后 DRY_RUN=1 校验（dry_run_check_failed，P0 挪位）；tmux 命名域＋双启请示＋启动探活",
+   "trigger": "模型工具调用（action=start；action=status 只读不起进程）",
+   "confirmation": "有人值守档：danger 审批卡逐次人工确认（真实 GPU 代价操作；owner 2026-11-24 保审批前不执行脚本裁定；owner 裁定 1 乙）。无人值守档：按档位定义由 agent 决定并落账 decided_by=agent（atf-tools/src/permissionTier.ts 头注）——该档放行与记账的实现不在 2026-11-26 的核对范围，未核；测试通道的全自动预设试跑会直接检验",
+   "files": [
+    "packages/extensions/atf-tools/src/trainingFace.ts"
+   ],
+   "note": "train_sh 由模型参数给定——审批前只做检查不执行脚本（P0 前曾审批前执行两遍，SEC-1）；归入本入口依据＝start 链实现在 trainingFace.ts execute 内"
+  },
+  {
+   "entry": "atf_joint_train",
+   "category": "模型给定路径（直接调 atf_run_training 的执行体）",
+   "guard": "与 atf_run_training 同一执行体＝同一条守卫链（路径校验/prelaunch/模型复核/端口预检/审批后 DRY_RUN 校验）；前置另有槽位对账与联合启动确认卡",
+   "trigger": "模型工具调用（run_id/workspace_path/oversample 等）",
+   "confirmation": "训练启动确认卡（userQuestions「确认启动」；通道缺席＝拒绝执行 joint_launch_confirm_unavailable）",
+   "files": [
+    "packages/extensions/atf-tools/src/jointTrainFace.ts",
+    "packages/extensions/atf-tools/src/trainingFace.ts"
+   ],
+   "note": "jointTrainFace:497 经 buildRunTrainingTool 直调同一 execute——不另起执行面；归入依据＝启动件路径由 assemble 落点派生（launch/train.sh）"
+  },
+  {
+   "entry": "atf_quantize_annotations",
+   "category": "路径固定",
+   "guard": "annotations_path/out_path 绝对路径＋文件白名单（A4）；out_path 四形态 fail-closed（等于/嵌套/祖先/非空）；mode 枚举闭集（round|floor|ceil）；内核脚本自身仍是唯一执行者",
+   "trigger": "模型工具调用（annotations_path/out_path/mode/dry_run/allow_degenerate）",
+   "confirmation": "无人工确认卡——APPROVAL_SEMANTICS_BY_TOOL=chain_advance（直通留痕写审计账，ADR-0022）",
+   "files": [
+    "packages/extensions/atf-tools/src/quantizeFace.ts"
+   ],
+   "note": "核清后定＝路径固定：命令串装配面单源（index.ts:250 python3 <kernelDir>/tools/quantize_annotations.py），模型传不了命令或脚本路径，只有数据路径参数（且受白名单与落点守卫）——与 atf_pipeline_stage 同类，不是「模型给定路径」"
+  },
+  {
+   "entry": "atf_launch_execute",
+   "category": "模型给定路径（启动脚本是模型可传参数）",
+   "guard": "resolveLaunchShPath 三形态守卫（绝对＝本 run 目录内 run_tree_escape；相对＝run 树优先/scratch 回落）；放行记录登记（--record-training-release，内核审批账本闸）；GPU 排队挂门；启动确认卡（P0 后通道缺席/异常＝不放行，无人值守档由 agent 自决并记账）；已知边界（2026-11-26 核对时发现，未处置）：路径判定不解析符号链接——run 目录内的链接若指向目录外，按字面路径放行（atf_run_training 的 train_sh 已按真实路径判定，见其 guard）",
+   "trigger": "模型工具调用（launch_sh 三形态/run_id/workspace_path）",
+   "confirmation": "训练启动确认卡——用户「确认启动」；暂停＝launch_paused_by_user 不启动",
+   "files": [
+    "packages/extensions/atf-core/src/workspaceTools.ts",
+    "packages/extensions/atf-core/src/scratchExec.ts",
+    "packages/extensions/atf-tools/src/mcpToolFace.ts"
+   ],
+   "note": "执行底座＝scratchExec.ts 的 runScratchCommand/runLaunchScript（spawn）；放行账本登记与启动参数在 workspaceTools.ts launchExecuteHandler；确认卡在 mcpToolFace.ts launchConfirmCardOf——机器半只登记 scratchExec.ts（真正起子进程的文件）"
+  },
+  {
+   "entry": "atf_pipeline_stage",
+   "category": "路径固定",
+   "guard": "段参数 schema 校验＋内核段闸（卡域/闭集带/段序）；pipelineCommand 装配单源（index.ts:177＝boot 预检 L1 派生 python3 <kernelDir>/tools/walkthrough_pipeline.py → env → config mock 缺省）",
+   "trigger": "模型工具调用（stage/run_id/workspace_path/段参数）",
+   "confirmation": "无独立人工卡——APPROVAL_SEMANTICS_BY_TOOL=chain_advance（链内直通留痕，ADR-0022）；联合训练路径的内部段审批由联合启动确认卡承接（jointTrainFace innerCtx）",
+   "files": [
+    "packages/extensions/atf-tools/src/pipelineFace.ts"
+   ],
+   "note": "命令路径装配派生、模型不可指定——「路径固定」；--stage 单段执行面（walkthrough_pipeline.py 内核 pin 单源）"
+  },
+  {
+   "entry": "atf_evaluate",
+   "category": "路径固定，内容可改写",
+   "guard": "参数 schema 校验；生成/放行脚本路径 kernelDir 单源派生（genService/prelaunch/ckpt-plan）；评估放行经确认卡（九必报项确认后 --record-eval-release）",
+   "trigger": "模型工具调用（service_config/env_profile/adapter_path 等内容参数）",
+   "confirmation": "评估放行确认卡——报告九必报项确认后才登记放行记录并执行",
+   "files": [
+    "packages/extensions/atf-tools/src/trainingFace.ts"
+   ],
+   "note": "脚本路径固定（kernelDir 派生），service_config/env_profile 等内容由模型给定——「内容可改写」指这些参数内容；归入依据＝eval/ckpt 段 runCapture 调用全在 trainingFace.ts"
+  },
+  {
+   "entry": "atf-ui 服务端显存不足时的自动降档重发",
+   "category": "服务端自动触发",
+   "guard": "护栏全 fail-closed：状态文件/bs 已 1/补丁失败/端口占用/DRY_RUN 不过均只通报不重发（server.ts maybeAutoOomFallback 注入面——dryRun=execFile bash DRY_RUN=1、tmux=execFileSync /bin/sh）；重发命令账本 env 同款显式注入",
+   "trigger": "服务端自动——训练观测同步器（server.ts 周期环）检测训练 OOM alert 后经 maybeAutoOomFallback 自动编排降档重发",
+   "confirmation": "无人工确认（自动重发）——通报先于重发落 alerts.json，用户可见可打断",
+   "files": [
+    "packages/extensions/atf-ui/src/server.ts"
+   ],
+   "note": "M-C13 核清：触发方＝观测同步器的 OOM alert 检测（server.ts ~1713 起「批㊶-Q 段3」）；两处子进程调用＝:1727 execFile（重发前 DRY_RUN 校验）与 :1741 execFileSync /bin/sh（tmux 会话操作）"
+  },
+  {
+   "entry": "晋升复现命令",
+   "category": "内容可改写（命令整体取自 meta 文件）",
+   "guard": "可复现闸：重跑恰好一次＋stdout sha256 与源产物不一致即 blocked（not_reproducible）；基础设施故障（IO/spawn 失败/超时/stdout 超限）≠ 闸门裁决，fail-closed 不猜测",
+   "trigger": "未接线——promoteArtifact 晋升闸 A 当前仓内零产品调用（仅 tests/workspace/promote.test.ts 直调；workspaceTools.ts:31 注明「本批无模型面 promote，登记 backlog」）",
+   "confirmation": "无（未接线——接线时的确认设计未核）",
+   "files": [
+    "packages/extensions/atf-core/src/promote.ts"
+   ],
+   "note": "M-C13 核清：复现命令整体取自产物元数据（meta.value.command，promote.ts:88 runReproduce；:225 spawn command[0]）——命令数组由登记的 meta 文件给定，属「内容可改写」；触发方按代码如实填＝暂无（backlog）"
+  }
+ ],
+ "internal_aux": [
+  {
+   "file": "packages/extensions/atf-core/src/gpuProbe.ts",
+   "role": "nvidia-smi 三态探针（ok/failed/timeout）——boot 预检与训练启动闸消费；只读探测"
+  },
+  {
+   "file": "src/core/workspace/bootPreflight.ts",
+   "role": "boot 环境预检探活（python3 -c import sys 缺省实现）——atf-tools apply 启动自检；只读探测"
+  },
+  {
+   "file": "packages/extensions/atf-core/src/tmuxLiveness.ts",
+   "role": "tmux 会话探活/枚举（has-session/list-sessions/list-panes，命名域 fail-closed）——训练 liveness 权威面"
+  },
+  {
+   "file": "packages/extensions/atf-core/src/trainObsSync.ts",
+   "role": "tmux capture-pane 采集训练 pane 日志（观测环）——只读采集"
+  },
+  {
+   "file": "packages/extensions/atf-core/src/readonlyTools.ts",
+   "role": "nvidia-smi 只读查询（atf_gpu_status 等只读工具面）"
+  },
+  {
+   "file": "packages/extensions/atf-core/src/smartDefaults.ts",
+   "role": "nvidia-smi -L 卡数探测（训练参数智能缺省派生）——只读探测"
+  },
+  {
+   "file": "packages/extensions/atf-core/src/evalServiceHealth.ts",
+   "role": "python3 -c 导入内核 eval_service_probe（评估服务健康只读探测；观测环消费）"
+  },
+  {
+   "file": "src/mcp/bridgeCommand.ts",
+   "role": "git describe --tags 版本交叉核对（装配面）——只读"
+  },
+  {
+   "file": "src/mcp/connection.ts",
+   "role": "spawn 内核 MCP server（python3 -m agentic_training_flow.mcp）——桥接契约面工具的对端执行底座（atf-tools 装配与 webui 会话装配消费）"
+  },
+  {
+   "file": "src/mcp/atfCommand.ts",
+   "role": "内核 CLI 一次性调用（deriveAtfCommand/mcpInvocation 的 execFileAsResult）——MCP 面（src/mcp/index.ts）消费"
+  },
+  {
+   "file": "src/ui/tui.js",
+   "role": "遗留的终端界面入口（2026-09 旧自研界面的入库编译物）——execFile 起旧内核初始化命令；未接线：package.json 无 bin、无 script 指向它，packages 与 deploy 零引用，只能手动 node 运行；随入库编译物的清理批次处置"
+  },
+  {
+   "file": "src/run/smokeL1a.js",
+   "role": "遗留的开发期冒烟脚本——spawn 起旧 CLI 入口；头注所称的 npm script 入口已不在 package.json 里，只能手动运行"
+  },
+  {
+   "file": "src/run/smokeR2.js",
+   "role": "遗留的开发期冒烟脚本——execFile 起 git status 与旧内核初始化／serve 命令，另起内核对端；只能手动运行"
+  },
+  {
+   "file": "src/ui/smokeL1ui.js",
+   "role": "遗留的开发期冒烟脚本——spawn 起旧终端界面入口；只能手动运行"
+  },
+  {
+   "file": "src/acp/smokeL1acp.js",
+   "role": "遗留的开发期冒烟脚本——spawn 起 npx 对照工具与 pkill；只能手动运行"
+  },
+  {
+   "file": "packages/extensions/atf-core/src/promote.ts",
+   "role": "属入口「晋升复现命令」（见 entries）"
+  },
+  {
+   "file": "packages/extensions/atf-ui/src/server.ts",
+   "role": "属入口「atf-ui 服务端显存不足时的自动降档重发」（见 entries）"
+  }
+ ]
+}

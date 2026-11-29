@@ -24,8 +24,8 @@ import { spawn, execFile, execSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as net from "node:net";
 import { homedir, userInfo } from "node:os";
-import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, renameSync, statSync, copyFileSync as copyFileSyncBuiltin } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, renameSync, statSync, copyFileSync as copyFileSyncBuiltin } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { buildMonitorSnapshot, formatTaskCard } from "../../atf-ui/src/snapshot.js";
 import { scanRunDir } from "../../atf-ui/src/server.js";
@@ -425,10 +425,13 @@ const portOccupantFromSs = (port: number): PortOccupant | null => {
   }
 };
 
-/** 端口占用探针：null＝空闲；其余为占用（占用者身份尽力识别）。 */
+/** 端口占用探针：null＝空闲；其余为占用（占用者身份尽力识别）。bind 失败退避重探一次——
+ *  两个并发启动的端口预检会互相撞探测窗口（对方的探测套接字还开着＝假 EADDRINUSE；P0 删掉
+ *  审批前那遍长耗时执行后失去天然错峰，重叠显形），瞬时碰撞与真占用靠第二次 bind 区分。 */
 export async function probePortOccupant(port: number): Promise<PortOccupant | null> {
-  const free = await bindProbe(port);
-  if (free) return null;
+  if (await bindProbe(port)) return null;
+  await new Promise((r) => setTimeout(r, 150));
+  if (await bindProbe(port)) return null;
   return portOccupantFromSs(port);
 }
 
@@ -1039,21 +1042,34 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
           },
         });
       }
-      // —— start：DRY_RUN 校验 → 端口预检（批⑳dot3 修复 3）→ danger 必确认 → 启动 ——
-      // DRY_RUN 前置校验（打印型零副作用，先于审批——坏脚本不进卡面）
-      const dry = await runCapture("bash", [args.train_sh], 60_000).then(async (r) => {
-        void r;
-        const env = { ...process.env, DRY_RUN: "1" } as Record<string, string>;
-        const { execFile: ef } = await import("node:child_process");
-        return await new Promise<{ code: number | null; stdout: string }>((resolve) => {
-          ef("bash", [args.train_sh], { timeout: 60_000, env, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
-            const raw = error === null ? 0 : (error as NodeJS.ErrnoException & { code?: number | string }).code;
-            resolve({ code: typeof raw === "number" ? raw : null, stdout: String(stdout) });
-          });
+      // —— start：路径校验 → 预启动报告 → 模型复核 → 端口预检 → danger 必确认 → DRY_RUN 校验 → 启动 ——
+      // 路径校验（审批前四项检查之首）：train_sh 必须绝对路径，且位于 run 树（runsRoot）或本
+      // run 目录内——判定口径与 atf_launch_execute 的 run_tree_escape 同纪律（workspaceTools
+      // resolveLaunchShPath）；相对路径一律拒（cwd 不可依赖）。审批前不执行模型指定的脚本。
+      if (!isAbsolute(args.train_sh)) {
+        return asToolValue({
+          started: false, error: "run_tree_escape", train_sh: args.train_sh,
+          note: `train_sh 是相对路径——拒绝执行（训练脚本必须用绝对路径且位于 run 树 ${resolve(cfg.runsRoot)} 或本 run 目录内）。改法：① 重新走 training_prep 段生成 train.sh，用回执里的绝对路径重推；② 若脚本已在 run 树内，把路径补成绝对路径后重推。`,
         });
-      });
-      if (dry.code !== 0 || !dry.stdout.includes("ADMISSION=pass")) {
-        return asToolValue({ started: false, error: "DRY_RUN 未通过（数据准入/命令面校验失败）——不启动训练", dry_stdout_head: dry.stdout.slice(0, 500) });
+      }
+      // 启动件、runsRoot、runDir 三者统一按符号链接解析后的真实路径判树内——字面路径在
+      // 树内、真身在树外的链接不放行（审批卡上显示的是链接路径，用户看不出它指向别处）；
+      // 树根不同一归一会把经链接挂载的现场（如 /data/sam/atf-walkthrough → /data/atf/datasets/…）
+      // 误判成越界。落盘前（或权限不可达）＝按字面路径判，后续 prelaunch/DRY_RUN 校验链照旧拦截。
+      const realIfPresent = (path: string): string => {
+        try {
+          return realpathSync(path);
+        } catch {
+          return resolve(path);
+        }
+      };
+      const trainShAbs = realIfPresent(args.train_sh);
+      const inBounds = (rel: string): boolean => rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+      if (!inBounds(relative(realIfPresent(cfg.runsRoot), trainShAbs)) && !inBounds(relative(realIfPresent(runDir), trainShAbs))) {
+        return asToolValue({
+          started: false, error: "run_tree_escape", train_sh: args.train_sh,
+          note: `train_sh 在 run 树（${resolve(cfg.runsRoot)}）与本 run 目录（${runDir}）之外——拒绝执行（审批前不碰模型指定的脚本）。改法：① 把脚本挪进本 run 目录（launch/train.sh）后用绝对路径重推；② 重新走 training_prep 段生成 train.sh 再重推。`,
+        });
       }
       // prelaunch 报告在场检查（批㉕B 段4——prepare SKILL.md:84「报告未生成视为训练放行准入未闭合」）
       const prelaunch = args.prelaunch_report ?? findPrelaunchReport(dirname(args.train_sh));
@@ -1098,6 +1114,27 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
           reversible: "不可自动回滚（产物可人工清理）",
         }) + conflictNote);
       if (!verdict.ok) return approvalDeniedResult("atf_run_training", verdict.outcome);
+      // DRY_RUN 校验（带 DRY_RUN=1 的一遍）——owner 2026-11-24 裁定：审批之前不执行模型
+      // 指定的脚本，校验移到审批通过之后、启动紧前面；不过＝不启动＋指路（不写任何启动产物）。
+      const dry = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
+        const dryEnv = { ...process.env, DRY_RUN: "1" } as Record<string, string>;
+        execFile("bash", [args.train_sh], { timeout: 60_000, env: dryEnv, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+          const raw = error === null ? 0 : (error as NodeJS.ErrnoException & { code?: number | string }).code;
+          resolve({ code: typeof raw === "number" ? raw : null, stdout: String(stdout) });
+        });
+      });
+      if (dry.code !== 0 || !dry.stdout.includes("ADMISSION=pass")) {
+        return asToolValue({
+          started: false,
+          error: "dry_run_check_failed",
+          reason: "审批已通过，但 DRY_RUN 校验未通过（数据准入/命令面校验失败）——训练未启动，未写入任何启动产物",
+          dry_stdout_head: dry.stdout.slice(0, 500),
+          how_to_fix: [
+            "按 dry_stdout_head 修正数据或脚本命令面后，重走 training_prep 段重新生成 train.sh，用同一 run_id 重推",
+            "数据未就绪时先补齐准入（ADMISSION=pass）再发起启动——不要绕过校验直接跑",
+          ],
+        });
+      }
       // 批㊶-W F7：方案确认值 → train.sh 生成面逐键透传对账（start 面即拒——awb_r1
       // 首跑 nproc 确认 8 生成 1 被静默丢弃的回归锚）。对账基线＝config-snapshot.confirmed
       // ＞iteration-config training 段；两处皆缺＝无对账对象（存量 run 重跑兼容——账本
