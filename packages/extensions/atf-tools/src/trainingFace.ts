@@ -39,7 +39,7 @@ import { startLossIngest } from "@atf/dsh-atf-core";
 import { readTrainingCompletion } from "@atf/dsh-atf-core";
 import { probeSession, resolveLaunchSessionName, tmuxCommand, tmuxTrainingEvidenceFor, evalOrchSessionBase, trainingSessionBase, type SessionProbe } from "@atf/dsh-atf-core";
 import { awaitGpuWindow, formatCardTable, gpuQueuePollMsFromEnv, TRAINING_RESIDUE_PATTERN } from "./gpuQueueFace.js";
-import { reconcileConfirmedWithTrainSh, formatReconcileDiff } from "./trainShReconcile.js";
+import { extractTrainShValues, reconcileConfirmedWithTrainSh, formatReconcileDiff } from "./trainShReconcile.js";
 import { editsFromFormAnswers, formAskQuestion, type ChoiceAskQuestion, type FormAskService } from "./confirmFace.js";
 import { appendAskFailureDiagnostic } from "./askDiagnostics.js";
 import { appendSegmentFact } from "@atf/dsh-atf-core";
@@ -381,19 +381,22 @@ export const confirmDoubleLaunch = async (
 // ── 启动确认卡（owner 2026-11-29：有人值守只留一张确认卡，原宿主审批卡退役）──
 
 /** 启动确认卡的几块内容（只读自任务目录：数据构造状态与增强缺口警示、训练数据〔有倍率账
- *  才有〕、训练参数表、启动脚本链接）。卡放在装配之后——用户看到的是这一轮的真实参数。 */
+ *  才有〕、随机种子、训练参数表、启动脚本链接）。卡放在装配之后——用户看到的是这一轮的真实参数。 */
 export interface LaunchConfirmSections {
   /** 数据构造状态与增强缺口警示（markdown 列表）。 */
   construction: string;
-  /** 训练数据：单据清单、各类行数×倍率、随机种子（markdown 列表；任务目录里没有倍率账＝空串）。 */
+  /** 训练数据：单据清单、各类行数×倍率（markdown 列表；任务目录里没有倍率账＝空串）。 */
   oversample: string;
+  /** 随机种子（markdown 列表）：数据装配的种子取自倍率账，训练的种子取自启动脚本的 --seed——
+   *  各有一行、各有才出；两行都没有＝空串。 */
+  seeds: string;
   /** 训练参数表（markdown 表；训练配置缺席或不可读＝空串）。 */
   paramTable: string;
   /** 启动脚本与启动前报告的链接（markdown 链接；启动件不在场＝空串）。 */
   scriptLink: string;
 }
 
-export const launchConfirmSectionsOf = (runDir: string): LaunchConfirmSections => {
+export const launchConfirmSectionsOf = (runDir: string, trainSh: string): LaunchConfirmSections => {
   // ① 数据构造状态：详报归对话流——本卡只留一行引用＋增强缺口警示（完整 kind 组成/
   //    token 门/负样本对账在 variants-analysis-<doc>.md 与对话流报告）
   const lines: string[] = ["### 数据构造状态"];
@@ -448,6 +451,12 @@ export const launchConfirmSectionsOf = (runDir: string): LaunchConfirmSections =
         ["nproc_per_node(卡数)", nproc],
         ["visible_devices(卡位)", visibleDevices],
       ];
+      // DeepSpeed 档位与量化方式：训练配置里有哪项出哪项（取法同下面的键——training 段优先，再顶层）
+      const setupKeys: Array<[string, string]> = [
+        ["deepspeed", "deepspeed(DeepSpeed 档位)"],
+        ["quantization_bit", "quantization_bit(量化位数)"],
+        ["quantization_method", "quantization_method(量化方式)"],
+      ];
       const keys = ["learning_rate", "num_train_epochs", "per_device_train_batch_size",
         "gradient_accumulation_steps", "global_batch_size", "optim", "lora_rank", "lora_alpha",
         "cutoff_len", "warmup_ratio"];
@@ -455,6 +464,9 @@ export const launchConfirmSectionsOf = (runDir: string): LaunchConfirmSections =
         ...resourceKeys
           .filter(([, v]) => v !== undefined)
           .map(([label, v]) => `| ${label} | ${String(v)} |`),
+        ...setupKeys
+          .filter(([key]) => training[key] !== undefined || config[key] !== undefined)
+          .map(([key, label]) => `| ${label} | ${String(training[key] ?? config[key] ?? "")} |`),
         ...keys
           .filter((key) => training[key] !== undefined || config[key] !== undefined)
           .map((key) => `| ${key} | ${String(training[key] ?? config[key] ?? "")} |`),
@@ -470,7 +482,7 @@ export const launchConfirmSectionsOf = (runDir: string): LaunchConfirmSections =
       if (rows.length > 0) paramTable = "\n### 训练参数\n\n| 参数 | 值 |\n|---|---|\n" + rows.join("\n");
     } catch { /* 配置不可读按缺省呈现 */ }
   }
-  // ③ 训练数据：有倍率账才呈现（账由训练准备的装配写——单据清单、各类行数×倍率、随机种子）
+  // ③ 训练数据：有倍率账才呈现（账由训练准备的装配写——单据清单、各类行数×倍率）
   let oversample = "";
   const oversampleNote = readOversampleNote(runDir);
   if (oversampleNote !== null) {
@@ -478,20 +490,27 @@ export const launchConfirmSectionsOf = (runDir: string): LaunchConfirmSections =
       "\n### 训练数据（装配）",
       `- 单据清单：${oversampleNote.classes.map((entry) => entry.doc_type).join("、")}`,
       `- 各类行数×倍率：${oversampleNote.classes.map((entry) => `${entry.doc_type} ${String(entry.source_rows)} 行×${String(entry.ratio)}`).join(" ＋ ")}（合并后 ${String(oversampleNote.merged_rows)} 行）`,
-      `- 随机种子：${String(oversampleNote.seed)}`,
     ].join("\n");
   }
+  // 随机种子分两行、各说各的：数据装配用的那个在倍率账里，训练器用的那个是启动脚本传给它的
+  // --seed——两个数可以不一样（真机上装配是 0、训练是 42），不能只报其中一个
+  const trainSeed = extractTrainShValues(readFileSync(trainSh, "utf8"))["seed"];
+  const seedLines = [
+    oversampleNote !== null ? `- 数据装配随机种子：${String(oversampleNote.seed)}` : null,
+    trainSeed !== undefined ? `- 训练随机种子：${trainSeed}` : null,
+  ].filter((line): line is string => line !== null);
+  const seeds = seedLines.length > 0 ? `\n### 随机种子\n${seedLines.join("\n")}` : "";
   // ④ 启动脚本链接（train.sh——vendor 本地文件链接原生可点击）
   let scriptLink = "";
-  const trainSh = join(runDir, "launch", "train.sh");
-  if (existsSync(trainSh)) {
-    scriptLink = `\n\n[查看训练脚本 train.sh](${trainSh})`;
+  const linkedTrainSh = join(runDir, "launch", "train.sh");
+  if (existsSync(linkedTrainSh)) {
+    scriptLink = `\n\n[查看训练脚本 train.sh](${linkedTrainSh})`;
     const prelaunch = join(runDir, "launch", "prelaunch-report.md");
     if (existsSync(prelaunch)) {
       scriptLink += ` ｜ [完整启动前报告](${prelaunch})`;
     }
   }
-  return { construction: lines.join("\n"), oversample, paramTable, scriptLink };
+  return { construction: lines.join("\n"), oversample, seeds, paramTable, scriptLink };
 };
 
 /** 启动确认的结果：通过时带「谁决定的」（有人值守＝用户在卡上确认；无人值守档＝agent）。 */
@@ -506,7 +525,7 @@ const LAUNCH_CONFIRM_CHANNEL_FIX =
 /**
  * 启动训练的确认环节（替代原宿主审批卡——有人值守只出这一张卡，点一次）。
  * - 有人值守的两个档（不分预设）：出确认卡，正文＝数据构造状态、训练数据（有倍率账才有）、
- *   训练参数表、脚本链接，再加原审批卡的三句话；只有选「确认启动」才算确认。通道缺席或
+ *   随机种子、训练参数表、脚本链接，再加原审批卡的三句话；只有选「确认启动」才算确认。通道缺席或
  *   出错一律不启动（fail-closed）。
  * - 无人值守档：没有人可问——不出卡，由 agent 决定启动（放行记录写 agent）。
  */
@@ -524,13 +543,13 @@ export const confirmTrainingLaunch = async (
       note: `确认卡通道不可用，训练未启动——未登记放行记录。改法：① 检查会话是否在前台、宿主提问服务（userQuestions）是否装配，恢复后重推同一调用；${LAUNCH_CONFIRM_CHANNEL_FIX}`,
     };
   }
-  const sections = launchConfirmSectionsOf(input.runDir);
+  const sections = launchConfirmSectionsOf(input.runDir, input.trainSh);
   const question: ChoiceAskQuestion = {
     id: `launch-confirm-${input.runId}`,
     question: `训练启动确认 — ${input.runId}`,
     header: "训练启动",
     detail: [
-      [sections.construction, sections.oversample, sections.paramTable, sections.scriptLink].filter((part) => part !== "").join("\n"),
+      [sections.construction, sections.oversample, sections.seeds, sections.paramTable, sections.scriptLink].filter((part) => part !== "").join("\n"),
       buildApprovalReason({
         action: "启动真实 GPU 训练",
         target: `（train.sh=${input.trainSh}）`,
@@ -688,6 +707,18 @@ export async function terminateOccupant(pid: number): Promise<boolean> {
   }
 }
 
+/** 清掉主端口上的疑似残留（SIGTERM→宽限→SIGKILL，再复探）：null＝端口已空；否则是「清不掉」
+ *  的回执体。只动像训练残留的占用者——占用者身份识别不出、或不是训练进程时不碰。 */
+const clearPortResidue = async (
+  port: number,
+  occupant: PortOccupant,
+  note: string,
+): Promise<{ started: false; error: "port_occupied_cleanup_failed"; port: number; note: string } | null> => {
+  const killed = occupant.residueLike && occupant.pid > 0 ? await terminateOccupant(occupant.pid) : false;
+  const still = killed ? await probePortOccupant(port) : occupant;
+  return !killed || still !== null ? { started: false, error: "port_occupied_cleanup_failed", port, note } : null;
+};
+
 /** 批㊶-S1 段 1/2：闭环推荐层事实核对（确定性事实＝实锚目录/产物核对；推荐语由 agent 指引面
  *  承载——❌禁 if-else 业务规则，本块只列事实与可直用参数）。 */
 export interface EvalReadiness {
@@ -796,11 +827,15 @@ export const checkModelPublishPrereq = (runDir: string): ModelPublishCheck => {
   return { ok: true, four_set_ready: true };
 };
 
-/** 启动确认卡上的端口冲突附注（根因上卡面——撞前知道）。 */
-export function formatPortConflictNote(port: number, occupant: PortOccupant): string {
+/** 启动确认卡上的端口冲突附注（根因上卡面——撞前知道）。同一任务的训练会话在场时，占用者
+ *  多半就是正在跑的训练而不是残留：卡面如实说，并讲明清不清要等后面的重复启动请示。 */
+export function formatPortConflictNote(port: number, occupant: PortOccupant, sameTaskSessionPresent = false): string {
   const who = occupant.pid > 0
     ? `进程 ${occupant.pid}(${(occupant.cmdline || occupant.name || "未知").slice(0, 120)})`
     : "未知进程（占用者身份识别不可用）";
+  if (sameTaskSessionPresent && occupant.residueLike) {
+    return `端口 ${port} 已被${who}占用——这是同任务正在跑的训练（占着这个端口），不是残留；确认启动后会再问一次是否清理旧会话并重启，不确认就不动它`;
+  }
   return occupant.residueLike
     ? `端口 ${port} 已被${who}占用——疑似上轮残留，建议清理后重试 [确认清理并重试] [手动处理]`
     : `端口 ${port} 已被${who}占用——非训练进程，不自动清理，请手动处理后重试 [手动处理]`;
@@ -1349,13 +1384,19 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
           note: `start 面复核拒绝：iteration-config 的 base_model.path（${modelCheck.path ?? "缺席"}）${modelCheck.reasonText}——不进训练进程。本机可用模型（${modelCheck.root}）：${modelCheck.models.length > 0 ? modelCheck.models.join("、") : "（清单为空）"}；请改用本地绝对路径后重推`,
         });
       }
-      // 端口预检：占用即根因上卡面；非训练进程占用 fail-closed 不自动清理
+      // 端口预检：占用即根因上卡面；非训练进程占用 fail-closed 不自动清理。
+      // 占用者是不是残留，取决于同一任务有没有训练会话在场——在场时端口多半是被正在跑的
+      // 训练占着：卡面如实说，清不清留给后面的重复启动请示
       const port = extractMasterPort(readFileSync(args.train_sh, "utf8"));
       const occupant = await probePortOccupant(port);
       if (occupant !== null && !occupant.residueLike) {
         return asToolValue({ started: false, error: "port_occupied_non_residue", port, occupant, note: formatPortConflictNote(port, occupant) });
       }
-      const conflictNote = occupant !== null ? `\n${formatPortConflictNote(port, occupant)}` : "";
+      // 批㊶-P1 S1：会话名走作用域基名＋命名域单源（launch 域不受 fail-closed 限制——pre-kill
+      // 与 new-session 同目标名，天然不跨域）；命令构造走 tmuxCommand（D2① 测试 socket 注入点同源）。
+      const sessionBase = trainingSessionBase(args.run_id);
+      const sessionName = resolveLaunchSessionName(sessionBase);
+      const conflictNote = occupant !== null ? `\n${formatPortConflictNote(port, occupant, probeSession(sessionBase).present)}` : "";
       // 训练自动驾驶（Agent 预设 = atf-training **且** 权限档 = danger-full-access）下，
       // 方案确认与段卡免逐段确认，显卡窗口命中后的再确认也免；启动确认卡不看预设——
       // 有人值守的两个档永远保留人工确认，由确认卡承载（真实 GPU 代价操作一次人工确认，
@@ -1487,13 +1528,12 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
           if (!amber.ok) return approvalDeniedResult("atf_run_training", amber.outcome);
         }
       }
-      if (occupant !== null) {
-        // 卡面 [确认清理并重试] 语义：SIGTERM→宽限→SIGKILL，复探仍占用即保留现场停手
-        const killed = occupant.pid > 0 ? await terminateOccupant(occupant.pid) : false;
-        const still = killed ? await probePortOccupant(port) : occupant;
-        if (!killed || still !== null) {
-          return asToolValue({ started: false, error: "port_occupied_cleanup_failed", port, note: "清理后端口仍被占用——保留现场停手，请手动处理" });
-        }
+      // 清主端口上的疑似残留占用者，复探仍占用即保留现场停手。同一任务的训练会话在场时不清：
+      // 占用者是正在跑的训练，不是残留——清不清由后面的重复启动请示决定（这里现探会话：
+      // 端口预检到这里隔着用户看卡与显卡排队，预检时的会话状态可能已经变了）
+      if (occupant !== null && !probeSession(sessionBase).present) {
+        const uncleared = await clearPortResidue(port, occupant, "清理后端口仍被占用——保留现场停手，请手动处理");
+        if (uncleared !== null) return asToolValue(uncleared);
       }
       // tmux 常驻＋tee 日志＋tail 进料
       const logPath = join(cfg.logDir, "train-stdout.log");
@@ -1509,13 +1549,11 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
       // （未设 ATF_APPROVAL_LEDGER 时为空串＝沿 train.sh 内 ${...:-$HOME/...} 缺省式）
       const ledgerPrefix = ledgerEnvPrefixForShell(process.env);
       const { execSync } = await import("node:child_process");
-      // 批㊶-P1 S1：会话名走作用域基名＋命名域单源（launch 域不受 fail-closed 限制——pre-kill
-      // 与 new-session 同目标名，天然不跨域）；命令构造走 tmuxCommand（D2① 测试 socket 注入点同源）。
       // 批㊶-P1 S3：同 run_id 双启串行闸（防御纵深）——作用域会话在场＝同 run 已有训练，
       // 经请示卡问用户（确认词 yes 才清旧重启）；拒绝/取消/服务缺失一律不启动（不静默双启）。
       // 探测被命名域拒绝（前缀未设）＝存在性不可判——launch 域存量语义不变（闸不误伤）。
-      const sessionBase = trainingSessionBase(args.run_id);
-      const sessionName = resolveLaunchSessionName(sessionBase);
+      // 会话名与作用域基名在端口预检处已取（sessionBase／sessionName）。
+      let relaunchConfirmed = false;
       if (probeSession(sessionBase).present) {
         // 无人值守档：没有人可问——不终止在跑的训练，也不启动，把下一步交回模型
         if (unattendedLaunch) {
@@ -1539,6 +1577,7 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
             note: gate.note,
           });
         }
+        relaunchConfirmed = true;
       }
       // 登记放行记录（确认之后、启动紧前面——对账、排队、双启闸任何一道拒绝都不在账本里
       // 留下放行记录；放在清旧会话之前，写不成就连旧会话也不动）。内核训练脚本的放行闸
@@ -1561,6 +1600,15 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
       // 首次放行时间（launch-kpi.json 的 first_launch_at——首写固定，重复启动不覆盖；写失败不阻塞启动）
       recordFirstLaunchAt(runDir, new Date().toISOString());
       try { execSync(tmuxCommand(`kill-session -t ${sessionName} 2>/dev/null`)); } catch { /* 无旧会话 */ }
+      // 旧会话是经重复启动请示同意后清掉的：它里面的训练占着的主端口要确认真的让出来了——
+      // 还占着就是脱离会话的残留，按残留清；清不掉不启动（此时放行记录已登记，回执如实说）
+      if (relaunchConfirmed) {
+        const residue = await probePortOccupant(port);
+        if (residue !== null) {
+          const uncleared = await clearPortResidue(port, residue, "旧会话已清理、放行记录已登记，但主端口仍被占用——训练未启动，请手动处理后重试");
+          if (uncleared !== null) return asToolValue(uncleared);
+        }
+      }
       // D50：spawn 面两件——started.at（completion.started 数据源）＋tmux 尾声真退出码捕获
       // （tee 管道下 $?＝tee 的；PIPESTATUS[0] 才是 train.sh 的）→ training/exit.code
       // （同步环 completion.json 的权威 exit_code 源；`\$` 经外层 sh 转义直达 tmux 内层 bash）。

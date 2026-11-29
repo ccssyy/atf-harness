@@ -7,8 +7,11 @@
  *   L-基2  找不到训练配置不启动（不执行脚本、不写记录、回执带两条改法）；
  *   L-修1  登记的位置与失败处置（登记失败不启动／指纹不一致不启动／重复启动不新增行／回执带结果）；
  *   L-修9  有人值守只留一张确认卡（两个档各一张；几块内容＋三句话；零审批请求；暂停与通道故障不启动；
- *          有倍率账时卡上有单据清单、各类行数×倍率、随机种子）；
+ *          有倍率账时卡上有单据清单、各类行数×倍率、数据装配随机种子；训练随机种子取自启动脚本的 --seed；
+ *          参数表带 DeepSpeed 档位与量化方式——训练配置里有才出）；
  *   L-修10 无人值守档（不出卡、agent 决定并记账；同一任务已有训练在跑时不启动、不清场）；
+ *   L-修10 同一任务的训练在跑、占着主端口时再启动：先问后清（确认卡如实说、不先终止在跑的训练；
+ *          请示同意后清旧会话并确认端口让出；无人值守档不终止在跑的训练；没有同任务会话的残留照旧清）；
  *   L-修2／L-修10 显卡排队——窗口命中后的再确认（无人值守档不出卡、有人值守再确认一次、等待被中止不启动）；
  *   L-修11／L-基4／L-基7 训练准备的装配：倍率与随机种子、装配前检查、传了倍率没装配时不生效；
  *          两条端到端（多类带倍率／一类）各走「训练准备带装配 → 启动训练」；
@@ -19,17 +22,18 @@
  * trainingLaunchStub.ts）；段命令用替身（tests/fixtures/mock_pipeline_assemble.mjs——记录收到的
  * 参数并按内核装配的落点形态产件）；另有一条走真内核的端到端用例，内核仓根取 ATF_KERNEL_SOURCE。
  */
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { buildRunTrainingTool } from "../../packages/extensions/atf-tools/src/trainingFace.js";
+import { buildRunTrainingTool, extractMasterPort, probePortOccupant } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 import { buildPipelineTool, OVERSAMPLE_NOTE_FILENAME } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
 import { readLaunchKpi, releaseSubjectShaOf, resolveLaunchSessionName, trainingSessionBase } from "@atf/dsh-atf-core";
 import type { awaitGpuWindow } from "../../packages/extensions/atf-tools/src/gpuQueueFace.js";
 import { launchConfirmCtx, readReleaseLedger, withAssemblableRun, writeStubKernel, type StubAskQuestion } from "../fixtures/trainingLaunchStub.js";
 import { guardTrainingLock } from "../fixtures/trainingLock.js";
-import { tmuxTestOk } from "../fixtures/tmuxTestSocket.js";
+import { tmuxTest, tmuxTestOk } from "../fixtures/tmuxTestSocket.js";
 
 // 批㊶-K：GPU 排队编排直启旁路（测试不等待真实 GPU 窗口——与 trainingFace.test.ts 同款）；
 // 显卡排队那组用例自己临时打开（窗口经配置注入，不依赖真机显卡）。
@@ -73,10 +77,18 @@ const sessionExec = { callId: "tl", agent: { session: { id: "sess-tl-single-entr
 const noteOf = (receipt: Receipt): string => String(receipt["note"] ?? "");
 
 /** 档位两轴＋两条通道都可观测的 ctx（tierCtxOutcome／AUTOPILOT_AXES 同款注入）。
- *  approvals 记每一次审批请求（本步有人值守应当零次）；asks 记每一次提问的原样问题。 */
+ *  approvals 记每一次审批请求（本步有人值守应当零次）；asks 记每一次提问的原样问题。
+ *  relaunchAnswer 是对重复启动请示（表单卡，proceed 填 yes 才算同意清理重启）的填空内容，
+ *  缺省留空；onAsk 在每次提问被问到时调用（在那一刻观察现场）。 */
 const tierCtx = (
   axes: { preset: string | null; sandbox: string },
-  opts: { answer?: string; questions?: "ok" | "absent" | "throws"; approval?: string } = {},
+  opts: {
+    answer?: string;
+    questions?: "ok" | "absent" | "throws";
+    approval?: string;
+    relaunchAnswer?: string;
+    onAsk?: (questions: ReadonlyArray<StubAskQuestion>) => void;
+  } = {},
 ): { ctx: { get(service: string): unknown }; approvals: string[]; asks: ReadonlyArray<StubAskQuestion>[] } => {
   const approvals: string[] = [];
   const asks: ReadonlyArray<StubAskQuestion>[] = [];
@@ -96,8 +108,14 @@ const tierCtx = (
           ask: async ({ questions }: { questions: ReadonlyArray<StubAskQuestion> }) => {
             if (opts.questions === "throws") throw new Error("card bridge down");
             asks.push(questions.map((question) => ({ ...question })));
-            const answer = opts.answer ?? "确认启动";
-            return { answers: questions.map((question) => ({ id: question.id, selected: [answer], custom: "" })) };
+            opts.onAsk?.(questions);
+            return {
+              answers: questions.map((question) => ({
+                id: question.id,
+                selected: [question.id.startsWith("double-launch-") ? (opts.relaunchAnswer ?? "") : (opts.answer ?? "确认启动")],
+                custom: "",
+              })),
+            };
           },
         };
       }
@@ -323,6 +341,28 @@ describe("L-修1——写放行记录：登记在所有启动前检查之后，�
 describe("L-修9——有人值守只留一张确认卡", () => {
   beforeEach((ctx) => guardTrainingLock(ctx));
 
+  /** 给任务目录落一份倍率账（装配之后 harness 写的那份，确认卡读它）：pl、swb 两类。 */
+  const writeOversampleNote = (f: LaunchFixture, seed: number): void => {
+    const variantsRoot = join(f.runDir, "data", "variants");
+    mkdirSync(variantsRoot, { recursive: true });
+    writeFileSync(join(variantsRoot, OVERSAMPLE_NOTE_FILENAME), JSON.stringify({
+      schema_version: "JointOversampleNote/v1", seed, ratios: { pl: 1, swb: 2 },
+      classes: [
+        { doc_type: "pl", source_rows: 3, ratio: 1, final_rows: 3 },
+        { doc_type: "swb", source_rows: 2, ratio: 2, final_rows: 4 },
+      ],
+      merged: { row_count: 7, sha256: "0".repeat(64), builder_sha256: "0".repeat(64), passthrough: false },
+    }));
+  };
+
+  /** 往训练配置里补几个键（top 进顶层、training 进 training 段）。要在写启动脚本之前调——
+   *  启动清单里的指纹取自配置。 */
+  const addConfigKeys = (f: LaunchFixture, top: Record<string, unknown>, training: Record<string, unknown>): void => {
+    const doc = JSON.parse(readFileSync(f.configPath, "utf8")) as Record<string, unknown>;
+    const trainingDoc = (doc["training"] ?? {}) as Record<string, unknown>;
+    writeFileSync(f.configPath, `${JSON.stringify({ ...doc, ...top, training: { ...trainingDoc, ...training } }, null, 1)}\n`);
+  };
+
   it.each(MANNED_TIERS)("L-修9 $name：只出一张确认卡（三块内容＋三句话在卡上），没有任何审批请求", async (tier) => {
     const f = seedLaunch(tempRoot());
     await seedTrainSh(f);
@@ -340,6 +380,8 @@ describe("L-修9——有人值守只留一张确认卡", () => {
     expect(detail).toContain("### 训练参数");
     expect(detail).toContain("| nproc_per_node(卡数) | 1 |");
     expect(detail).toContain("| learning_rate | 1e-4 |");
+    expect(detail).not.toContain("deepspeed"); // 训练配置里没有的项不出行
+    expect(detail).not.toContain("quantization_");
     expect(detail).toContain(`[查看训练脚本 train.sh](${f.trainSh})`);
     expect(detail).toContain("[完整启动前报告]");
     // 原审批卡的三句话
@@ -422,26 +464,62 @@ describe("L-修9——有人值守只留一张确认卡", () => {
     expect(detail).not.toContain("随机种子");
   });
 
-  it("L-修9 任务目录里有倍率账 → 卡上有单据清单、各类行数×倍率、随机种子", async () => {
+  it("L-修9 任务目录里有倍率账 → 卡上有单据清单、各类行数×倍率、数据装配随机种子；启动脚本不带 --seed 就不出训练随机种子", async () => {
     const f = seedLaunch(tempRoot());
     await seedTrainSh(f);
-    const variantsRoot = join(f.runDir, "data", "variants");
-    mkdirSync(variantsRoot, { recursive: true });
-    writeFileSync(join(variantsRoot, OVERSAMPLE_NOTE_FILENAME), JSON.stringify({
-      schema_version: "JointOversampleNote/v1", seed: 42, ratios: { pl: 1, swb: 2 },
-      classes: [
-        { doc_type: "pl", source_rows: 3, ratio: 1, final_rows: 3 },
-        { doc_type: "swb", source_rows: 2, ratio: 2, final_rows: 4 },
-      ],
-      merged: { row_count: 7, sha256: "0".repeat(64), builder_sha256: "0".repeat(64), passthrough: false },
-    }));
+    writeOversampleNote(f, 42);
     const observed = tierCtx(MANNED_TIERS[1]);
     await start(observed.ctx, f, f.kernel.kernelDir, sessionExec);
     const detail = String(observed.asks[0]?.[0]?.detail);
     expect(detail).toContain("训练数据（装配）");
     expect(detail).toContain("单据清单：pl、swb");
     expect(detail).toContain("各类行数×倍率：pl 3 行×1 ＋ swb 2 行×2（合并后 7 行）");
-    expect(detail).toContain("随机种子：42");
+    expect(detail).toContain("数据装配随机种子：42");
+    expect(detail).not.toContain("训练随机种子");
+  });
+
+  // 真机上装配用的是 0、训练用的是 42——卡上原先只报了装配那个，读卡的人以为训练也是 0
+  it.each([
+    ["写在同一行", "TRAIN_CMD=( '--seed' '42' '--data_seed' '42' '--learning_rate' '1e-4' '--num_train_epochs' '3' '--per_device_train_batch_size' '2' )"],
+    ["逐项一行、行尾续行（真机生成器的写法）", [
+      "TRAIN_CMD=( \\",
+      "  '--seed' \\",
+      "  '42' \\",
+      "  '--data_seed' \\",
+      "  '42' \\",
+      "  '--learning_rate' \\",
+      "  '1e-4' \\",
+      "  '--num_train_epochs' \\",
+      "  '3' \\",
+      "  '--per_device_train_batch_size' \\",
+      "  '2' \\",
+      ")",
+    ].join("\n")],
+  ])("L-修9 随机种子分两行：启动脚本的 --seed %s 时，卡上数据装配随机种子报倍率账里的、训练随机种子报脚本里的", async (_form, trainCmd) => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    writeFileSync(f.trainSh, readFileSync(f.trainSh, "utf8").replace(/^TRAIN_CMD=\( .*$/m, trainCmd));
+    writeOversampleNote(f, 0);
+    const observed = tierCtx(MANNED_TIERS[1]);
+    const result = await start(observed.ctx, f, f.kernel.kernelDir, sessionExec);
+    expect(result["started"]).toBe(true); // 改写的启动脚本仍能过对账、照常启动
+    const detail = String(observed.asks[0]?.[0]?.detail);
+    expect(detail).toContain("- 数据装配随机种子：0");
+    expect(detail).toContain("- 训练随机种子：42");
+    expect(detail).not.toMatch(/^- 随机种子：/m); // 不再有不说明是哪一个的那一行
+  });
+
+  it("L-修9 训练配置里有 DeepSpeed 档位与量化方式 → 参数表里各有一行（training 段与顶层都认）", async () => {
+    const f = seedLaunch(tempRoot());
+    addConfigKeys(f, { quantization_method: "bnb" }, { deepspeed: "ds_z3_offload", quantization_bit: 4 });
+    await seedTrainSh(f);
+    const observed = tierCtx(MANNED_TIERS[1]);
+    const result = await start(observed.ctx, f, f.kernel.kernelDir, sessionExec);
+    expect(result["started"]).toBe(true);
+    const detail = String(observed.asks[0]?.[0]?.detail);
+    expect(detail).toContain("| deepspeed(DeepSpeed 档位) | ds_z3_offload |");
+    expect(detail).toContain("| quantization_bit(量化位数) | 4 |");
+    expect(detail).toContain("| quantization_method(量化方式) | bnb |");
   });
 
   it("L-修9 训练自动驾驶档（atf-training 预设＋完全权限）：确认卡通道缺席同样不启动——放行只发生在无人值守档", async () => {
@@ -502,6 +580,204 @@ describe("L-修10——无人值守档下训练启动的确认点", () => {
       expect(execLogOf(f)).toEqual(["1"]);
     } finally {
       tmuxTestOk(`kill-session -t ${launchName()}`);
+    }
+  });
+});
+
+// ── 同一任务的训练在跑、占着主端口时再启动：先问后清（占用者是真占端口的活进程）──
+
+/** 占住主端口的一个活进程。 */
+interface PortHolder {
+  /** 该进程此刻是否还在。 */
+  alive: () => boolean;
+  /** 收尾：进程还在就强杀。 */
+  stop: () => void;
+}
+
+/** 替身启动脚本声明的主端口。 */
+const masterPortOf = (f: LaunchFixture): number => extractMasterPort(readFileSync(f.trainSh, "utf8"));
+
+/** 等主端口真的被占住，返回占用者 pid。 */
+const awaitPortHeld = async (port: number): Promise<number> => {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const occupant = await probePortOccupant(port);
+    if (occupant !== null) {
+      expect(occupant.residueLike).toBe(true); // 端口预检把它判成训练进程，才谈得上「残留还是在跑的训练」
+      if (occupant.pid <= 0) throw new Error(`端口 ${port} 被占了，但认不出占用者 pid`);
+      return occupant.pid;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`端口 ${port} 没被占住——占端口的进程没起来`);
+};
+
+/** 起一个占住主端口的活进程：脚本文件名含 torchrun（造法同 trainingFace.test.ts「端口被疑似残留
+ *  占用」那条）。inSession＝放进同任务的训练会话里（正在跑的训练占着端口的样子）；否则是
+ *  脱离会话的进程（残留的样子）。 */
+const holdPort = async (root: string, port: number, inSession: boolean): Promise<PortHolder> => {
+  const stubPath = join(root, "torchrun-stub.js");
+  writeFileSync(stubPath, `require('net').createServer().listen(${port},'0.0.0.0',()=>{});\nsetInterval(()=>{},1000);\n`);
+  if (!inSession) {
+    const child: ChildProcess = spawn(process.execPath, [stubPath], { stdio: "ignore" });
+    await awaitPortHeld(port);
+    return { alive: () => child.exitCode === null && child.signalCode === null, stop: () => { child.kill("SIGKILL"); } };
+  }
+  if (!tmuxTestOk(`new-session -d -s ${launchName()} "${process.execPath} '${stubPath}'"`)) throw new Error("没能起占端口的训练会话");
+  const pid = await awaitPortHeld(port);
+  return {
+    alive: () => { try { process.kill(pid, 0); return true; } catch { return false; } },
+    stop: () => { try { process.kill(pid, "SIGKILL"); } catch { /* 已退 */ } },
+  };
+};
+
+/** 训练会话的 pane 进程 pid（不在场＝null）。 */
+const panePidOf = (): string | null => {
+  try {
+    return tmuxTest(`display-message -p -t ${launchName()} "#{pane_pid}"`).trim();
+  } catch {
+    return null;
+  }
+};
+
+describe("L-修10——同一任务的训练在跑、占着主端口时再启动：先问后清", () => {
+  beforeEach((ctx) => guardTrainingLock(ctx));
+
+  /** 记下「重复启动请示被问到的那一刻」占端口的进程是否还在（没问到请示＝null）。 */
+  const relaunchAskProbe = (holder: PortHolder): { onAsk: (questions: ReadonlyArray<StubAskQuestion>) => void; seen: () => boolean | null } => {
+    let aliveAtAsk: boolean | null = null;
+    return {
+      onAsk: (questions) => {
+        if (questions[0]?.id.startsWith("double-launch-")) aliveAtAsk = holder.alive();
+      },
+      seen: () => aliveAtAsk,
+    };
+  };
+
+  /** 收尾：先清会话（会话里的占端口进程随之退出），再兜底强杀占端口进程。 */
+  const cleanUp = (holder: PortHolder): void => {
+    tmuxTestOk(`kill-session -t ${launchName()} 2>/dev/null`);
+    holder.stop();
+  };
+
+  it("L-修10 有人值守：确认卡通过后先出重复启动请示，此时在跑的训练没被动过；用户不确认 → 不启动、训练与会话原样保留、不写放行记录", async () => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    const port = masterPortOf(f);
+    const holder = await holdPort(f.root, port, true);
+    try {
+      const probe = relaunchAskProbe(holder);
+      const observed = tierCtx(MANNED_TIERS[1], { relaunchAnswer: "", onAsk: probe.onAsk });
+      const result = await start(observed.ctx, f, f.kernel.kernelDir, sessionExec);
+      // 确认卡如实：说的是同任务正在跑的训练、不是残留
+      const confirmDetail = String(observed.asks[0]?.[0]?.detail);
+      expect(confirmDetail).toContain("这是同任务正在跑的训练");
+      expect(confirmDetail).toContain("会再问一次是否清理旧会话并重启");
+      expect(confirmDetail).not.toContain("疑似上轮残留");
+      // 确认卡之后才是重复启动请示；问到它的那一刻，在跑的训练还活着
+      expect(observed.asks.map((questions) => questions[0]?.id)).toEqual([`launch-confirm-${RUN_ID}`, `double-launch-${RUN_ID}`]);
+      expect(probe.seen()).toBe(true);
+      expect(result["started"]).toBe(false);
+      expect(result["error"]).toBe("double_launch_not_confirmed");
+      expect(result["outcome"]).toBe("declined");
+      expect(holder.alive()).toBe(true); // 在跑的训练没有被终止
+      expect(await probePortOccupant(port)).not.toBeNull(); // 仍占着主端口
+      expect(tmuxAbsent()).toBe(false); // 旧会话原样保留
+      expect(existsSync(f.ledger)).toBe(false); // 不写放行记录
+      expect(execLogOf(f)).toEqual(["1"]); // 脚本只被执行过确认之后的校验遍——没有启动
+    } finally {
+      cleanUp(holder);
+    }
+  });
+
+  it("L-修10 有人值守：用户在重复启动请示里答 yes → 旧会话连同占端口的训练被清，然后登记放行并启动", async () => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    const port = masterPortOf(f);
+    const holder = await holdPort(f.root, port, true);
+    const oldPanePid = panePidOf();
+    try {
+      expect(oldPanePid).not.toBeNull(); // 旧会话在场，记下它的 pane 进程号
+      const probe = relaunchAskProbe(holder);
+      const observed = tierCtx(MANNED_TIERS[1], { relaunchAnswer: "proceed=yes", onAsk: probe.onAsk });
+      const result = await start(observed.ctx, f, f.kernel.kernelDir, sessionExec);
+      expect(probe.seen()).toBe(true); // 问到之前没动在跑的训练
+      expect(result["started"]).toBe(true);
+      expect(result["tmux"]).toBe(launchName());
+      expect(holder.alive()).toBe(false); // 占端口的旧训练已被清
+      expect(await probePortOccupant(port)).toBeNull(); // 主端口让出来了
+      expect(panePidOf()).not.toBe(oldPanePid); // 场上是另起的另一个会话，不是旧会话
+      expect(result["release"]).toMatchObject({ result: "recorded", decided_by: "user" });
+      expect(readReleaseLedger(f.ledger)).toHaveLength(1);
+      expect(readFileSync(f.marker, "utf8").trim()).toBe("recorded"); // 启动时账本里已有本配置的记录
+    } finally {
+      cleanUp(holder);
+    }
+  });
+
+  it("L-修10 有人值守：旧会话清掉后主端口仍被占（占端口的进程不在会话里）→ 当残留清掉，然后登记放行并启动", async () => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    const port = masterPortOf(f);
+    tmuxTestOk(`new-session -d -s ${launchName()} "sleep 120"`);
+    const holder = await holdPort(f.root, port, false);
+    try {
+      const probe = relaunchAskProbe(holder);
+      const observed = tierCtx(MANNED_TIERS[1], { relaunchAnswer: "proceed=yes", onAsk: probe.onAsk });
+      const result = await start(observed.ctx, f, f.kernel.kernelDir, sessionExec);
+      expect(probe.seen()).toBe(true); // 请示同意之前，它没被当成残留先清掉
+      expect(result["started"]).toBe(true);
+      expect(holder.alive()).toBe(false); // 请示同意、旧会话清掉后，还占着端口＝残留，被清
+      expect(await probePortOccupant(port)).toBeNull();
+      expect(result["release"]).toMatchObject({ result: "recorded", decided_by: "user" });
+      expect(readReleaseLedger(f.ledger)).toHaveLength(1);
+    } finally {
+      cleanUp(holder);
+    }
+  });
+
+  it("L-修10 无人值守档：同一任务的训练在跑、占着主端口时再启动 → 不问人也不终止在跑的训练，不启动、不写放行记录，回执带两条改法", async () => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    const port = masterPortOf(f);
+    const holder = await holdPort(f.root, port, true);
+    try {
+      const observed = tierCtx(UNATTENDED_AXES);
+      const result = await start(observed.ctx, f, f.kernel.kernelDir, sessionExec);
+      expect(result["started"]).toBe(false);
+      expect(result["error"]).toBe("double_launch_not_confirmed");
+      expect(result["outcome"]).toBe("unattended_session_present");
+      expect(noteOf(result)).toContain("①");
+      expect(noteOf(result)).toContain("②");
+      expect(observed.asks).toHaveLength(0); // 不问人
+      expect(holder.alive()).toBe(true); // 在跑的训练没有被终止
+      expect(await probePortOccupant(port)).not.toBeNull(); // 仍占着主端口
+      expect(tmuxAbsent()).toBe(false); // 旧会话原样保留
+      expect(existsSync(f.ledger)).toBe(false); // 不写放行记录
+      expect(execLogOf(f)).toEqual(["1"]);
+    } finally {
+      cleanUp(holder);
+    }
+  });
+
+  it("L-修10 没有同任务的训练会话、主端口被疑似残留占用 → 确认卡照旧说残留，确认后清掉残留再启动，不出重复启动请示", async () => {
+    const f = seedLaunch(tempRoot());
+    await seedTrainSh(f);
+    const port = masterPortOf(f);
+    const holder = await holdPort(f.root, port, false);
+    try {
+      const observed = tierCtx(MANNED_TIERS[1]);
+      const result = await start(observed.ctx, f, f.kernel.kernelDir, sessionExec);
+      const confirmDetail = String(observed.asks[0]?.[0]?.detail);
+      expect(confirmDetail).toContain("疑似上轮残留");
+      expect(confirmDetail).not.toContain("同任务正在跑的训练");
+      expect(observed.asks).toHaveLength(1); // 没有重复启动请示
+      expect(result["started"]).toBe(true);
+      expect(holder.alive()).toBe(false); // 残留被清
+      expect(await probePortOccupant(port)).toBeNull();
+      expect(readReleaseLedger(f.ledger)).toHaveLength(1);
+    } finally {
+      cleanUp(holder);
     }
   });
 });
@@ -708,10 +984,10 @@ describe("L-修11／L-基4／L-基7——端到端：训练准备带装配 → �
     expect(readFileSync(f.marker, "utf8").trim()).toBe("recorded"); // 启动时账本里已有本配置的记录
     expect(readReleaseLedger(f.ledger)).toHaveLength(1);
     expect(result["release"]).toMatchObject({ result: "recorded", decided_by: "user" });
-    // 用户在确认卡上看到这一轮的真实数据：单据清单、各类行数×倍率、随机种子
+    // 用户在确认卡上看到这一轮的真实数据：单据清单、各类行数×倍率、数据装配随机种子
     expect(confirmDetail).toContain("单据清单：pl、swb");
     expect(confirmDetail).toContain("pl 3 行×1 ＋ swb 2 行×2（合并后 7 行）");
-    expect(confirmDetail).toContain("随机种子：42");
+    expect(confirmDetail).toContain("数据装配随机种子：42");
     expect(confirmDetail).toContain("| learning_rate | 1e-4 |"); // 训练参数表读的是装配产出的训练配置
   });
 
