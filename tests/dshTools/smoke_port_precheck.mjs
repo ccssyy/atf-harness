@@ -2,16 +2,17 @@
  *  2026-11-29 起启动训练多出几道前置，本冒烟照实备齐：有人值守出启动确认卡（提问通道应答
  *  「确认启动」）；启动前报告与训练配置在场；确认之后经内核命令登记放行记录——内核仓根取
  *  ATF_KERNEL_SOURCE，账本落到临时目录（启动清单声明与 env 两处同值，不碰真实账本）。
- *  运行：ATF_KERNEL_SOURCE=<内核仓根> npx tsx tests/dshTools/smoke_port_precheck.mjs
+ *  运行（在工作区根；tsx 取 vendor 的那份，仓内没有裸装的）：
+ *    ATF_KERNEL_SOURCE=<内核仓根> node --import ./vendor/dsh/deepseek-harness/node_modules/tsx/dist/esm/index.mjs tests/dshTools/smoke_port_precheck.mjs
  *  退出码：0＝PASS 或训练锁 held 而 SKIP；1＝FAIL；2＝缺 ATF_KERNEL_SOURCE                    */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import { buildRunTrainingTool, probePortOccupant } from "/data/sam/ATF-Harness/packages/extensions/atf-tools/src/trainingFace.js";
+import { buildRunTrainingTool, probePortOccupant } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 // D112 训练互斥守卫：真训练在跑时本冒烟的端口清理链会杀真训练进程——held 即 SKIP
 // （强制跑须显式 ATF_SMOKE_IGNORE_TRAINING_LOCK=1，自担误杀风险）
-import { detectLiveTraining } from "/data/sam/ATF-Harness/tests/fixtures/trainingLock.js";
+import { detectLiveTraining } from "../fixtures/trainingLock.js";
 const lock = detectLiveTraining();
 if (lock.held && process.env["ATF_SMOKE_IGNORE_TRAINING_LOCK"] !== "1") {
     console.log(`SMOKE SKIP（D112 训练锁 held——真训练在跑：${lock.anchors.slice(0, 3).join("；")}）；强制跑须 ATF_SMOKE_IGNORE_TRAINING_LOCK=1`);

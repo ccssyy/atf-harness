@@ -192,7 +192,7 @@ export interface RunScan {
   doc_slots?: Array<{ doc_type: string; has_candidate: boolean; has_variants: boolean; rows: number | null }>;
 }
 
-/** 批㉛段2：Web 发起训练面（monitor.json 下发——client 摘要对话框与发起消息模板的数据源）。 */
+/** 批㉛段2：Web 发起训练面（monitor.json 下发；原先消费它的网页发起训练对话框与发起消息模板已去掉、待重新设计）。 */
 export interface LaunchSurface {
   train_sh: boolean;
   config_snapshot: boolean;
@@ -908,7 +908,7 @@ export function scanRunDirAt(dir: string, runId: string, liveness?: ScanLiveness
  * 值源优先级：run 的 IterationConfig 实值（source=iteration_config，标注「来自 IterationConfig」）
  * ＞ webui/config-snapshot.json（source=config_snapshot）＞ 批㉚ 段1 缺省表（source=default，
  * KB 四项如实标注「KB 建议·未校准」）。可改轴＝meaning 尾注（KB 项沿批㉚ label 的改法；核心项
- * 走 chat 纯文字应答「lr 改 2e-4」通道，client 对话框统一提示）。
+ * 走 chat 纯文字应答「lr 改 2e-4」通道——原先承载这份摘要的网页对话框已去掉、待重新设计）。
  *
  * token_gate 语义（批㉛段2 修正，A 重评实证）：max_total_tokens 是**数据构造期准入闸门**——
  * 超限样本在构造期截断/拒绝，不作用于评估推理长度（推理截断根因是服务端 completion 缺省，

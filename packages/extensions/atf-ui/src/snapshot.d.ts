@@ -97,7 +97,7 @@ export interface AtfMonitorSnapshot {
     trainlog_tail: unknown;
     /** 批B1：run 显示名（additive 可选——缺席＝旧装配面，client 回退 run_id）。 */
     display?: { title: string } | null;
-    /** E8：单据槽位面（additive——联合训练对话框按类呈现的数据源；空数组＝无槽位）。 */
+    /** E8：单据槽位面（additive——server scanRunDirAt 产物；原先在网页上按类呈现它的联合训练对话框已去掉、待重新设计；空数组＝无槽位）。 */
     doc_slots: Array<{ doc_type: string; has_candidate: boolean; has_variants: boolean; rows: number | null }>;
     training: { active: boolean; points: Array<Record<string, unknown>>; pending_confirm: unknown };
     /** 批㊶-N N-3／批㊶Q增补二2：段内进度（恒输出——顶层直通＞training 子键回退＞null；

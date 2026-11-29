@@ -137,7 +137,7 @@ with sync_playwright() as pw:
           "未选择实验" if "未选择实验" in body else "已解除绑定（上轮残留 cleared）")
     check("继续上次" in body, "幕① 空态含「继续上次」（跨会话全局最近）")
     check("最近实验" in body, "幕① 空态含「最近实验」")
-    check("新建实验" in body, "幕① 空态含「新建实验」")
+    check("新建实验" not in body, "幕① 空态没有「新建实验」（原先开发起训练对话框的两个同名按钮已随对话框删除）")
     check("机器 GPU" in body, "幕① 空态含机器 GPU 一行（只读）")
     check(page.locator(".atf-m-kpis").count() == 0, "幕① 空态零假 KPI")
     check(page.locator(".atf-gpu-grid").count() == 0, "幕① 空态零 GPU 细卡")

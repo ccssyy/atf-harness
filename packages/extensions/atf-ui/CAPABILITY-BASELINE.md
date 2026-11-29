@@ -30,7 +30,7 @@ atf-ui **没有自建 HTTP server**：所有路由都是 `ctx.webServer.register
 |---|---|---|---|
 | 1 | `conversation.session.header.utilities` | list（id `atf-monitor-pill`，order 900） | 「监控」开关 pill ＋ 会话绑定 chip（sessionId 捕获点） |
 | 2 | `sidebar.right.pane.tab` | keyed（key `@atf/dsh-atf-ui`） | 训练监控面板 `MonitorBody`（右栏原生 tab） |
-| 3 | `conversation.composer.dock` | list（id `atf-dock-row`，order 100） | 悬浮任务卡／评估通知栈／丢失工作区横幅／快捷胶囊行／viewer 浮层／训练对话框／联合训练对话框 |
+| 3 | `conversation.composer.dock` | list（id `atf-dock-row`，order 100） | 悬浮任务卡／评估通知栈／丢失工作区横幅／快捷胶囊行／viewer 浮层 |
 | 4 | `conversation.input.right` | list（id `atf-effort-select`，order 100） | 思考档位快切 `EffortSelect`（与原生模型选择同源目录） |
 | 5 | `settings.models.provider-card` | keyed（key `llm-pi-ai`） | per-model 默认思考档下拉 |
 | 6 | `settings.section` | list（id `atf-training-config`，order 900） | 「训练配置」原生设置页 |

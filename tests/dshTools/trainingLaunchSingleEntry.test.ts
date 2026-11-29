@@ -760,7 +760,8 @@ const sourceFilesUnder = (root: string): string[] => {
 };
 
 /** 产品代码的范围：packages/extensions 下各包的 src，与 src/core、src/agent、src/mcp。旧界面壳
- *  src/ui 不在其中（它还会合成已退役工具的调用，随旧壳处置）。 */
+ *  src/ui 不在其中（它还会合成已退役工具的调用，随旧壳处置）；src/core/generated 是生成物
+ *  （随内核段表与源码扫描重生成），也不在其中。 */
 const PRODUCT_ROOTS = [
   ...readdirSync(join(REPO_ROOT, "packages", "extensions"), { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
@@ -770,16 +771,23 @@ const PRODUCT_ROOTS = [
   "src/mcp",
 ].filter((rel) => existsSync(join(REPO_ROOT, rel)));
 
-const productSources = (): Array<{ file: string; code: string }> => PRODUCT_ROOTS
-  .flatMap((rel) => sourceFilesUnder(join(REPO_ROOT, rel)))
+/** 网页包的 client.js 在包根而不在 src 下——各包 src 的通配扫不到它，单独列入。 */
+const PRODUCT_FILES = ["packages/extensions/atf-ui/client.js"].filter((rel) => existsSync(join(REPO_ROOT, rel)));
+
+const productSources = (): Array<{ file: string; code: string }> => [
+  ...PRODUCT_ROOTS.flatMap((rel) => sourceFilesUnder(join(REPO_ROOT, rel))),
+  ...PRODUCT_FILES.map((rel) => join(REPO_ROOT, rel)),
+]
+  .filter((file) => !relative(REPO_ROOT, file).startsWith("src/core/generated/"))
   .map((file) => ({ file, code: codeOf(file) }));
 
 describe("L-基3／L-拓1／L-拓3——检索断言：产品代码里与训练启动有关的几样东西，各只有该有的那些", () => {
-  it("L-基3 产品代码里不再出现两个已退役的工具名", () => {
+  it("L-基3 产品代码里不再出现两个已退役的工具名与两个已删的网页对话框", () => {
+    const retired = ["atf_launch_execute", "atf_joint_train", "TrainDialog", "JointTrainDialog"];
     const hits = productSources()
-      .filter(({ code }) => code.includes("atf_launch_execute") || code.includes("atf_joint_train"))
+      .filter(({ code }) => retired.some((symbol) => code.includes(symbol)))
       .map(({ file }) => relative(REPO_ROOT, file)).sort();
-    expect(hits, "产品代码里仍出现已退役的工具名").toEqual([]);
+    expect(hits, "产品代码里仍出现已退役的工具名或已删的对话框").toEqual([]);
   });
 
   it("L-基3 产品代码里的工具定义名有「启动训练」、没有两个已退役的工具", () => {

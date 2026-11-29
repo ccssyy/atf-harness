@@ -36,9 +36,15 @@ const HARNESS_NEED_USER = new Set([
   "launch_not_confirmed",
 ]);
 
-// ── harness 源码扫描(码收集面=error/code/reason_code(s) 键位的字符串字面值)──
+// ── harness 源码扫描(码收集面=error/code/reason_code(s) 键位的字符串字面值;另有 fail() 首参
+//    ——装配前检查把码作为局部 fail 函数的首参、由它放进段回执的 error 字段,键位正则扫不到。
+//    首参是码形字面量才收:别处的断言失败消息若恰好是码形也会被收进来,缺省 self_heal,
+//    只是多一个查不到的表项)──
 const SCAN_ROOTS = ["packages/extensions/atf-tools/src", "packages/extensions/atf-ui/src", "src/core"];
-const CODE_RE = /(?:error|code|reason_codes?)\s*:\s*["']([a-z][a-z0-9_]+)["']/g;
+const CODE_RES = [
+  /(?:error|code|reason_codes?)\s*:\s*["']([a-z][a-z0-9_]+)["']/g,
+  /\bfail\(\s*["']([a-z][a-z0-9_]+)["']/g,
+];
 const CODE_SHAPE_RE = /^[a-z][a-z0-9_]{3,}$/;
 
 const iterTsFiles = function* (root) {
@@ -58,10 +64,12 @@ for (const rel of SCAN_ROOTS) {
   for (const file of iterTsFiles(abs)) {
     const text = readFileSync(file, "utf8");
     allSourceText.push(text);
-    for (const match of text.matchAll(CODE_RE)) {
-      const code = match[1];
-      if (CODE_SHAPE_RE.test(code) && code !== "true" && code !== "false" && code !== "null") {
-        harnessCodes.add(code);
+    for (const re of CODE_RES) {
+      for (const match of text.matchAll(re)) {
+        const code = match[1];
+        if (CODE_SHAPE_RE.test(code) && code !== "true" && code !== "false" && code !== "null") {
+          harnessCodes.add(code);
+        }
       }
     }
   }
