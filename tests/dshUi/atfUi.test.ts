@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildMonitorSnapshot, buildArtifactsSnapshot, formatGpuAll, formatGpuBinding, formatTaskCard, QUEUE_IDLE_TEXT, SEGMENTS, buildTrainLaunchMessage, CLOSURE_MESSAGE } from "../../packages/extensions/atf-ui/src/snapshot.js";
+import { buildMonitorSnapshot, buildArtifactsSnapshot, formatGpuAll, formatGpuBinding, formatTaskCard, QUEUE_IDLE_TEXT, SEGMENTS, CLOSURE_MESSAGE } from "../../packages/extensions/atf-ui/src/snapshot.js";
 import { PANEL_HTML } from "../../packages/extensions/atf-ui/src/panel.js";
 import { TRAIN_ACTIVE_WINDOW_MS_DEFAULT } from "@atf/dsh-atf-core";
 import { buildIterationSummary, buildEnvSurface, buildLaunchSurface, bridgeBadgeSurface, discoverViewerDirs, gpuBindingOf, injectMonitorGlobal, latestEvalMetrics, parseEvalMetrics, resolveTrainActiveWindowMs, resolveViewerRequest, scanEvalRounds, scanRunDir, scanRunDirAt, scanRuns, looksLikeRun, RUN_MARKER_RELS, trainerHistoryLoss, VIEWER_ROUTE_PREFIX, viewerRouteHandler } from "../../packages/extensions/atf-ui/src/server.js";
@@ -828,7 +828,7 @@ describe("目录结构 v1 呈现增强（client.js 源面锚——浏览器渲�
   });
 });
 
-describe("批㉛段2 发起训练面（IterationConfig 四件套摘要＋launch 扫描＋消息模板）", () => {
+describe("批㉛段2 发起训练面（IterationConfig 四件套摘要＋launch 扫描）", () => {
   it("buildIterationSummary：值源优先级 iteration_config＞snapshot＞缺省，来源标注如实", () => {
     const rows = buildIterationSummary(
       { learning_rate: "1e-4", num_train_epochs: 3, lora_rank: 32 },
@@ -892,26 +892,6 @@ describe("批㉛段2 发起训练面（IterationConfig 四件套摘要＋launch 
     expect(snap.runs[0]?.launch).not.toBeNull();
     const empty = buildMonitorSnapshot([{ ...scan, launch: undefined }]);
     expect(empty.runs[0]?.launch).toBeNull();
-  });
-  it("buildTrainLaunchMessage：DRY_RUN 止步条款＋真训形态 atf_launch_execute，账本核验在列", () => {
-    const dry = buildTrainLaunchMessage({ run_id: "run-x", mode: "dry_run", summary: [{ key: "lr", value: "1e-4", source: "iteration_config" }] });
-    expect(dry).toContain("atf_config_confirm present（run_id=run-x）");
-    expect(dry).toContain("ADMISSION=pass");
-    expect(dry).toContain("--record-training-release");
-    expect(dry).toContain("already_recorded");
-    expect(dry).toContain("到此止");
-    expect(dry).toContain("真实训练候我单独书面点头");
-    expect(dry).not.toContain("放行执行：atf_launch_execute");
-    const real = buildTrainLaunchMessage({ run_id: "run-x", mode: "real" });
-    expect(real).toContain("atf_launch_execute");
-    expect(real).toContain("manifest sha 对拍 fail-closed");
-    expect(real).not.toContain("到此止");
-  });
-  it("client.js 模板双份同语义钉子：DRY_RUN 止步与真训 owner 点头句两处都在（裸服务不打包——改动同步）", () => {
-    const clientSource = readFileSync(join(import.meta.dirname, "../../packages/extensions/atf-ui/client.js"), "utf8");
-    for (const phrase of ["ADMISSION=pass", "already_recorded", "到此止", "真实训练候我单独书面点头", "atf_launch_execute"]) {
-      expect(clientSource).toContain(phrase);
-    }
   });
   it("D34 决策闭环默认指令：CLOSURE_MESSAGE 含封存步（事实日志＋锚点快照落盘）；胶囊与面板页双钉同步", () => {
     // 单源文案（snapshot.js）：封存步在默认步骤集内——闭环默认含封存，不依赖用户点名

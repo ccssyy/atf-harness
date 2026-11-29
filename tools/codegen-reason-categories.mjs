@@ -33,6 +33,7 @@ const HARNESS_NEED_USER = new Set([
   "eval_release_paused_by_user",
   "user_decision_paused",
   "field_choice_unconfirmed",
+  "launch_not_confirmed",
 ]);
 
 // ── harness 源码扫描(码收集面=error/code/reason_code(s) 键位的字符串字面值)──

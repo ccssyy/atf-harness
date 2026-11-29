@@ -227,39 +227,8 @@ export function parseLossSeries(text) {
   }
 }
 
-/**
- * 批㉛段2：训练发起消息模板（client『发起训练』对话框单源——chat 通道正道链指令）。
- * DRY_RUN 缺省：确认卡批准 → DRY_RUN 校验（ADMISSION=pass）→ prelaunch 在场检查 →
- * 账本登记核验 → 止步不开真训（真训须 owner 单独书面点头）。真训形态把第⑤条换为
- * 放行执行语义（仍须经 atf_launch_execute 唯一编排执行点）。
- * @param {{run_id: string, mode: "dry_run"|"real", summary?: Array<{key: string, value: string, source: string}>}} plan
- * @returns 多行消息文本。
- */
-export function buildTrainLaunchMessage(plan) {
-  const runId = plan?.run_id ?? "";
-  const real = plan?.mode === "real";
-  const lines = [
-    `发起训练（${runId} · ${real ? "真实训练" : "DRY_RUN 验收"}）：`,
-    "请按 prepare/run SKILL.md 正道链执行并逐步回报：",
-    `① atf_config_confirm present（run_id=${runId}）——本次训练方案卡呈我确认${plan?.summary && plan.summary.length > 0 ? `（Web 摘要已核：${plan.summary.filter((r) => r.source === "iteration_config").length} 项来自 IterationConfig，其余为缺省/KB 未校准值，卡面如实标注）` : ""}；`,
-    "② 我 Allow once 后：DRY_RUN 校验——DRY_RUN=1 bash 该 run 的 train.sh，输出须含 ADMISSION=pass；",
-    "③ prelaunch 报告在场检查（train.sh 同目录 prelaunch*.md|json）——缺失则按 prepare SKILL.md:84 以 build_prelaunch_report.py 生成到 scratch 并回报路径（不回写 run 目录）；",
-    "④ 账本登记核验：generate_train_launch.py --record-training-release --config <该 IterationConfig>（已放行过则如实回报 already_recorded），贴 ledger 命中行作登记证据；",
-  ];
-  if (real) {
-    lines.push(
-      "⑤ 放行执行：atf_launch_execute（launch_sh=scratch 内 launch.sh，config=同一 IterationConfig，note 注明 owner 书面授权）——唯一编排执行点，manifest sha 对拍 fail-closed；",
-    );
-  } else {
-    lines.push(
-      "⑤ 到此止：不执行 atf_launch_execute、不启动 tmux、不占 GPU——本轮仅 DRY_RUN 验收，真实训练候我单独书面点头。",
-    );
-  }
-  return lines.join("\n");
-}
-
 // ── D34：决策闭环默认指令（PILLS『走完闭环』胶囊单源文案——client.js 半裸服务不打包，
-// 双份同语义＋atfUi.test.ts 双钉，trainLaunchMessage 先例）。此前闭环由用户自由文本驱动、
+// 双份同语义＋atfUi.test.ts 双钉）。此前闭环由用户自由文本驱动、
 // 留痕封存步常被跳过（需点名才补）；本胶囊把封存步置入默认步骤集——闭环默认含封存。
 // 业务语言（用户可见面零内部码/零批次号——P7 禁词纪律），封存语义＝事实日志与锚点快照落盘。 ──
 export const CLOSURE_MESSAGE = [

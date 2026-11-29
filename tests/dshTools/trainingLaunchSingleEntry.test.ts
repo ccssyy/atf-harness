@@ -775,18 +775,11 @@ const productSources = (): Array<{ file: string; code: string }> => PRODUCT_ROOT
   .map((file) => ({ file, code: codeOf(file) }));
 
 describe("L-基3／L-拓1／L-拓3——检索断言：产品代码里与训练启动有关的几样东西，各只有该有的那些", () => {
-  /** 两个已退役的工具名还留在产品代码里的文件——只剩本步不动的网页两件（「发起训练」「联合训练」两个
-   *  按钮的消息模板与状态面；下一步随按钮一起删除）。 */
-  const RETIRED_TOOL_NAME_REFUGES = [
-    "packages/extensions/atf-ui/src/jointTrainState.ts",
-    "packages/extensions/atf-ui/src/snapshot.js",
-  ];
-
-  it("L-基3 产品代码里不再出现两个已退役的工具名（除注明不动的网页两件）", () => {
+  it("L-基3 产品代码里不再出现两个已退役的工具名", () => {
     const hits = productSources()
       .filter(({ code }) => code.includes("atf_launch_execute") || code.includes("atf_joint_train"))
       .map(({ file }) => relative(REPO_ROOT, file)).sort();
-    expect(hits, "产品代码里仍出现已退役的工具名（除注明的网页两件外）").toEqual(RETIRED_TOOL_NAME_REFUGES);
+    expect(hits, "产品代码里仍出现已退役的工具名").toEqual([]);
   });
 
   it("L-基3 产品代码里的工具定义名有「启动训练」、没有两个已退役的工具", () => {

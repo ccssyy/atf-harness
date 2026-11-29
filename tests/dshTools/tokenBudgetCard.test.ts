@@ -351,12 +351,6 @@ describe("批次 R H1-1——atf-ui web 面：buildLaunchSurface token_budget �
     const surface = buildLaunchSurface(join(root, "run-w"));
     expect(surface.token_budget.violations.some((v) => v.includes("预算超过训练截断，训练会截断样本"))).toBe(true);
   });
-  it("client.js 渲染面：TokenBudget 区块与红字样式类在位", () => {
-    const source = readFileSync(join(import.meta.dirname, "../../packages/extensions/atf-ui/client.js"), "utf8");
-    expect(source).toContain("launch.token_budget");
-    expect(source).toContain("atf-train-budget-viol");
-    expect(source).toContain("TokenBudget 三要素");
-  });
 });
 
 // ---------------------------------------------------------------- H1-3 错误回流人话
@@ -729,15 +723,5 @@ describe("b5 像素对——confirmFace 全自动档（recommend 采纳＋通报
     expect(snap.sources?.["image_max_pixels"] ?? "").toContain("default:agent-recommend:");
     expect(snap.sources?.["image_max_pixels"] ?? "").toContain("p95长边3240量子4.4px".replace(/\s+/g, "").slice(0, 24));
     expect(String(result.notification)).toContain("将影响坐标换算与 token");
-  });
-});
-
-describe("b5 像素对——client.js 渲染锚（页面区块与样式类在位）", () => {
-  it("client.js：视觉像素对区块渲染＋violations 红字样式＋additive 键读取", () => {
-    const source = readFileSync(join(import.meta.dirname, "../../packages/extensions/atf-ui/client.js"), "utf8");
-    expect(source).toContain("budget.pixel_pair");
-    expect(source).toContain("视觉像素对");
-    expect(source).toContain("atf-train-pixels");
-    expect(source).toContain("pixel-viol-");
   });
 });

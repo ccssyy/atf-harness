@@ -2476,7 +2476,7 @@
     "type": "<expr:Path>",
     "choices": null,
     "default": null,
-    "required": null
+    "required": true
    },
    {
     "option": "--labels",
@@ -4345,6 +4345,18 @@
     "required": null
    },
    {
+    "option": "--decided-by",
+    "dest": "decided_by",
+    "action": "store",
+    "type": null,
+    "choices": [
+     "user",
+     "agent"
+    ],
+    "default": "user",
+    "required": null
+   },
+   {
     "option": "--note",
     "dest": "note",
     "action": "store",
@@ -5642,6 +5654,29 @@
   ]
  },
  {
+  "script": "tools/check_remediation_pathcheck.py",
+  "args": [
+   {
+    "option": "--root",
+    "dest": "root",
+    "action": "store",
+    "type": null,
+    "choices": null,
+    "default": "<expr:str(Path(__file__).resolve().parents[1])>",
+    "required": null
+   },
+   {
+    "option": "--catalog",
+    "dest": "catalog",
+    "action": "store",
+    "type": null,
+    "choices": null,
+    "default": null,
+    "required": null
+   }
+  ]
+ },
+ {
   "script": "tools/check_skills_pack_parity.py",
   "args": [
    {
@@ -5699,6 +5734,15 @@
     "option": "--repo-root",
     "dest": "repo_root",
     "action": "store",
+    "type": null,
+    "choices": null,
+    "default": null,
+    "required": null
+   },
+   {
+    "option": "--check",
+    "dest": "check_alias",
+    "action": "store_true",
     "type": null,
     "choices": null,
     "default": null,

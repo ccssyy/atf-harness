@@ -267,7 +267,7 @@ describe("B2 绑定 UI（client.js 真加载·jsdom）", () => {
     expect(ws.getAttribute("title")).toBe(WS_A); // title 属性给全名
   });
 
-  it("②未绑定 chip：选择实验 ▾；点击展开面板含「继续上次」＋最近 3＋新建/查看全部", async () => {
+  it("②未绑定 chip：选择实验 ▾；点击展开面板含「继续上次」＋最近 3＋查看全部", async () => {
     bindingPayload = unboundPayload("new");
     await renderHeader("sess-1");
     expect(chipButton().textContent).toContain("选择实验");
@@ -277,7 +277,6 @@ describe("B2 绑定 UI（client.js 真加载·jsdom）", () => {
     expect(panel.textContent).toContain("继续上次");
     expect(panel.textContent).toContain("装箱单 4类"); // history[0] run-a 的 display.title
     expect(panel.textContent).toContain("最近实验");
-    expect(panel.textContent).toContain("新建实验");
     expect(panel.textContent).toContain("查看全部实验（只读）");
   });
 
@@ -381,7 +380,7 @@ describe("B2 绑定 UI（client.js 真加载·jsdom）", () => {
     await renderHeader("sess-1");
     await renderDock();
     const pills = Array.from(paneEl.querySelectorAll("[data-run-related]")) as HTMLButtonElement[];
-    expect(pills.length).toBe(4); // 查状态/继续上次/对比两轮/联合训练（H5 新入口——同 B2 纪律）
+    expect(pills.length).toBe(3); // 查状态/继续上次/对比两轮
     for (const p of pills) {
       expect(p.getAttribute("aria-disabled")).toBe("true");
       expect(p.getAttribute("title")).toBe("先选择实验");
@@ -434,6 +433,36 @@ describe("B2 绑定 UI（client.js 真加载·jsdom）", () => {
     expect(paneEl.querySelector(".atf-loss-chart")).toBeNull(); // 不画假曲线
     expect(paneEl.querySelector(".atf-gpu-grid")).toBeNull(); // 不渲染 GPU 细卡
     expect(paneEl.querySelectorAll(".atf-m-empty-row").length).toBe(3); // 最近 3 条
+  });
+
+  // ── 2026-11-29 起网页上去掉了「发起训练」「联合训练」两个按钮与对话框——锚住不回潮 ──────────
+  const retiredLabels = (texts: string[]): string[] => texts.filter((text) => text.indexOf("发起训练") >= 0 || text.indexOf("联合训练") >= 0);
+
+  it("⑪输入框上方那一排没有「发起训练」「联合训练」；其余按钮照旧（未绑定／已绑定两态）", async () => {
+    const dockButtons = (): string[] => Array.from(paneEl.querySelectorAll("button")).map((b) => b.textContent ?? "");
+    bindingPayload = unboundPayload("new");
+    await renderHeader("sess-1");
+    await renderDock();
+    expect(dockButtons()).toEqual(expect.arrayContaining(["新建训练", "查状态", "继续上次", "对比两轮", "走完闭环", "badcase 可视化"]));
+    expect(retiredLabels(dockButtons())).toEqual([]);
+    bindingPayload = boundPayload();
+    await renderHeader("sess-2");
+    await renderDock();
+    expect(dockButtons()).toEqual(expect.arrayContaining(["新建训练", "查状态", "继续训练：装箱单 4类", "对比两轮", "走完闭环", "badcase 可视化"]));
+    expect(retiredLabels(dockButtons())).toEqual([]);
+  });
+
+  it("⑫未绑定态的选择面板与监控空态里没有「新建实验」（它原先打开的是发起训练对话框）；「查看全部实验（只读）」照旧", async () => {
+    bindingPayload = unboundPayload("new");
+    await renderHeader("sess-1");
+    await act(async () => { chipButton().click(); });
+    await flush();
+    expect(panelEl().textContent).not.toContain("新建实验");
+    expect(panelEl().textContent).toContain("查看全部实验（只读）");
+    await openMonitor();
+    await renderPane();
+    expect(paneEl.textContent).not.toContain("新建实验");
+    expect(paneEl.textContent).toContain("查看全部实验（只读）");
   });
 
   // ── 批B2a：选择面板跨组去重（只改展示——active/last/recent 进 shown，最近与本工作区

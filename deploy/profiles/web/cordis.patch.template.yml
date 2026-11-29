@@ -101,8 +101,8 @@
             - atf_training_preflight
             - atf_records_query
             # D170v2 步3(2026-11-01):链内推进补齐——裁决/准入属八段链内写面(可逆,
-            # run 域内产物),训练+完全权限档免审;治理点(run_training/launch/publish/
-            # joint_train/scratch_exec)不在清单,审批语义零变化。
+            # run 域内产物),训练+完全权限档免审;治理点(run_training/publish/
+            # scratch_exec)不在清单,审批语义零变化。
             - atf_label_qc_resolve
             - atf_admit_data
             - atf_gate

@@ -103,10 +103,6 @@ window.__ModuleLoader__.load({
       sessionId: undefined,
       // 批㉛段1：badcase viewer 浮层状态（null=关；{runId}=开着并指向该 run）
       viewer: null,
-      // 批㉛段2：发起训练对话框状态（null=关；{runId, mode}）
-      train: null,
-      // H5：联合训练字段编辑对话框状态（null=关；{}=开着——编辑态在组件本地 draft）
-      joint: null,
       // 批㉛段3.1：右栏训练监控抽屉（默认收起——chat 不受挡；打开后选 run 联动）
       monitorOpen: false,
       monitorRunId: null,
@@ -124,8 +120,6 @@ window.__ModuleLoader__.load({
       subscribe: function(fn) { var s = this; s.listeners.add(fn); return function() { s.listeners.delete(fn) } },
       setViewer: function(v) { this.viewer = v; this.listeners.forEach(function(fn) { fn() }) },
       setHero: function(v) { if (this.heroMounted === v) return; this.heroMounted = v; this.listeners.forEach(function(fn) { fn() }) },
-      setTrain: function(v) { this.train = v; this.listeners.forEach(function(fn) { fn() }) },
-      setJoint: function(v) { this.joint = v; this.listeners.forEach(function(fn) { fn() }) },
       setMonitor: function(open, runId) { this.monitorOpen = open; if (runId !== undefined) this.monitorRunId = runId; this.listeners.forEach(function(fn) { fn() }) },
       setMonitorShowAll: function(v) { this.monitorShowAll = v === true; this.listeners.forEach(function(fn) { fn() }) },
       setBindingPanel: function(open) { this.bindingPanel = open === true; this.listeners.forEach(function(fn) { fn() }) },
@@ -493,257 +487,6 @@ window.__ModuleLoader__.load({
       return ((mon && mon.runs) || []).filter(function(r) { return (r.viewers || []).length > 0 })
     }
 
-    /** 可发起训练的 run 清单（批㉛段2：launch.train_sh 或 iteration_config 在场）。 */
-    function launchableRuns(mon) {
-      return ((mon && mon.runs) || []).filter(function(r) {
-        var l = r.launch
-        return !!l && (l.train_sh === true || !!l.iteration_config)
-      })
-    }
-
-    /** 训练发起消息模板（批㉛段2）——与 snapshot.js buildTrainLaunchMessage 单源语义
-     *  同步维护（client 半裸服务不打包，无法 require 仓内模块；tests/dshUi/atfUi.test.ts
-     *  有双份同语义钉子：两处模板都须含 DRY_RUN 止步条款与真训 owner 点头句，改动同步）。 */
-    function trainLaunchMessage(plan) {
-      var real = plan.mode === 'real'
-      var lines = [
-        '发起训练（' + plan.run_id + ' · ' + (real ? '真实训练' : 'DRY_RUN 验收') + '）：',
-        '请按 prepare/run SKILL.md 正道链执行并逐步回报：',
-        '① atf_config_confirm present（run_id=' + plan.run_id + '）——本次训练方案卡呈我确认' + (plan.summaryCount > 0 ? '（Web 摘要已核：' + plan.summaryCount + ' 项来自 IterationConfig，其余为缺省/KB 未校准值，卡面如实标注）' : '') + '；',
-        '② 我 Allow once 后：DRY_RUN 校验——DRY_RUN=1 bash 该 run 的 train.sh，输出须含 ADMISSION=pass；',
-        '③ prelaunch 报告在场检查（train.sh 同目录 prelaunch*.md|json）——缺失则按 prepare SKILL.md:84 以 build_prelaunch_report.py 生成到 scratch 并回报路径（不回写 run 目录）；',
-        '④ 账本登记核验：generate_train_launch.py --record-training-release --config <该 IterationConfig>（已放行过则如实回报 already_recorded），贴 ledger 命中行作登记证据；',
-      ]
-      lines.push(real
-        ? '⑤ 放行执行：atf_launch_execute（launch_sh=scratch 内 launch.sh，config=同一 IterationConfig，note 注明 owner 书面授权）——唯一编排执行点，manifest sha 对拍 fail-closed；'
-        : '⑤ 到此止：不执行 atf_launch_execute、不启动 tmux、不占 GPU——本轮仅 DRY_RUN 验收，真实训练候我单独书面点头。')
-      return lines.join('\n')
-    }
-
-    // ── H5-JOINT-PURE-START（vitest 抽取锚——纯函数区，禁闭包依赖）──
-    // 联合训练字段卡前校验——与 packages/extensions/atf-ui/src/jointTrainState.ts
-    // jointSpecIssues 同语义双份（client 半裸服务不打包无法 require；双侧测试同夹具
-    // 同判定——jointTrain.test.ts×jointTrainUi.test.ts 双钉，CLOSURE_MESSAGE 先例）。
-    // E8 单 run 收敛：类草稿无 run_id（类随槽位走）；判定闭集＝类清单非空／doc_type
-    // 非空且不重复／document_zh 非空／每类选中字段非空／field_id 非空且类内唯一／
-    // zh 与 definition 非空。
-    function jointSpecIssues(classes) {
-      var issues = []
-      if (!Array.isArray(classes) || classes.length === 0) {
-        return [{ code: 'joint_datasets_empty', message: '还没有选择任何单据类型——联合训练至少要有一个类型' }]
-      }
-      var seen = {}
-      for (var i = 0; i < classes.length; i++) {
-        var item = classes[i] || {}
-        var docType = typeof item.doc_type === 'string' ? item.doc_type.trim() : ''
-        if (docType === '') {
-          issues.push({ code: 'joint_doc_type_duplicate', message: '有类型没有填单据类型名——每个类型都要写类型名' })
-          continue
-        }
-        if (seen[docType]) {
-          issues.push({ code: 'joint_doc_type_duplicate', doc_type: docType, message: '单据类型「' + docType + '」重复——同一类型只能出现一次' })
-          continue
-        }
-        seen[docType] = true
-        var documentZh = typeof item.document_zh === 'string' ? item.document_zh.trim() : ''
-        if (documentZh === '') issues.push({ code: 'joint_document_zh_missing', doc_type: docType, message: '「' + docType + '」缺单据中文名——prompt 渲染必需' })
-        var fields = Array.isArray(item.fields) ? item.fields : []
-        var selected = []
-        for (var j = 0; j < fields.length; j++) {
-          if (fields[j] && fields[j].selected !== false) selected.push(fields[j])
-        }
-        if (selected.length === 0) {
-          issues.push({ code: 'joint_field_missing', doc_type: docType, message: '「' + docType + '」一个字段都没选——至少要为每个类型勾选 1 个字段' })
-          continue
-        }
-        var seenIds = {}
-        for (var k = 0; k < selected.length; k++) {
-          var f = selected[k]
-          var fieldId = f && typeof f.field_id === 'string' ? f.field_id.trim() : ''
-          if (fieldId === '') {
-            issues.push({ code: 'joint_field_id_invalid', doc_type: docType, message: '「' + docType + '」有字段没填字段名——字段名必填' })
-            continue
-          }
-          if (seenIds[fieldId]) {
-            issues.push({ code: 'joint_field_id_invalid', doc_type: docType, field_id: fieldId, message: '「' + docType + '」字段名「' + fieldId + '」重复——同一类型内字段名不能重名' })
-            continue
-          }
-          seenIds[fieldId] = true
-          var zh = f && typeof f.zh === 'string' ? f.zh.trim() : ''
-          var def = f && typeof f.definition === 'string' ? f.definition.trim() : ''
-          if (zh === '' || def === '') {
-            issues.push({ code: 'joint_field_desc_missing', doc_type: docType, field_id: fieldId, message: '「' + docType + '」字段「' + fieldId + '」缺中文名或字段说明——没有说明就无法写进提取要求' })
-          }
-        }
-      }
-      return issues
-    }
-
-    // H5 行数千分位（卡面/消息「预计 3,410 行」口径——与 jointTrainState.formatRowCount 同构）。
-    function jointFormatRowCount(count) {
-      return String(count).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
-    }
-
-    // E8 联合训练发起消息（业务语言——与 jointTrainState.buildJointTrainMessage 同语义双份；
-    // trainLaunchMessage 先例）。单 run 语义：文案＝「本次训练（N 类）」——不出现目标实验
-    // （target run）与 prep/joint；字段规格已按类登记在槽位，消息不重复内联。
-    function buildJointTrainMessage(plan) {
-      var typeList = plan.classes.map(function(c) { return c.doc_type }).join('、')
-      var dataDetail = plan.classes.map(function(c) {
-        return c.doc_type + (typeof c.rows === 'number' ? ' ' + jointFormatRowCount(c.rows) + ' 行' : '') + (typeof c.field_count === 'number' ? ' · ' + String(c.field_count) + ' 字段' : '')
-      }).join(' ＋ ')
-      var lines = [
-        '本次训练（' + String(plan.classes.length) + ' 类：' + typeList + ' → run ' + plan.run_id + '）：',
-        '请用 atf_joint_train 工具一次完成数据构建与训练启动（一个入口，不要拆步）：',
-        'run_id：' + plan.run_id,
-        '类型与数据：' + dataDetail,
-      ]
-      if (plan.oversample && Object.keys(plan.oversample).length > 0) lines.push('oversample：' + JSON.stringify(plan.oversample))
-      else lines.push('oversample：省略（全部类型 1 倍）')
-      if (typeof plan.seed === 'number') lines.push('seed：' + String(plan.seed))
-      if (typeof plan.base_model_family === 'string' && plan.base_model_family.trim() !== '') lines.push('base_model_family：' + plan.base_model_family.trim())
-      lines.push('字段规格：已按类登记在 experiment-setup（field-config.json），消息不重复内联。')
-      if (typeof plan.estimated_rows === 'number') lines.push('预计 ' + jointFormatRowCount(plan.estimated_rows) + ' 行。')
-      lines.push('我会在确认卡上核对类型／各类行数／合并倍率后放行。')
-      return lines.join('\n')
-    }
-    // ── H5-JOINT-PURE-END ──
-
-    // ── E8：联合训练对话框（单 run 槽位形态——字段规格槽位登记，不由卡面收集）──
-    // run＝当前绑定实验（唯一数据源——类数据都在它的单据槽位里）；类清单/行数来自
-    // monitor 投影 doc_slots（server listDocSlots 枚举单源——client 无盘读取面）。
-    // 卡前快败：未绑定／无槽位／倍率键集或值非法／seed 非法——红字拦下，不生成消息
-    // （不进 chat 正道链，就不会出确认卡）。
-    function JointTrainDialog() {
-      var joint = React.useSyncExternalStore(
-        function(fn) { return store.subscribe(fn) },
-        function() { return store.joint })
-      var mon = useMonitor()
-      var b = useBinding()
-      var bound = b.status === 'ready' && b.active !== null
-      var activeRun = bound ? findRunById(mon, b.active.run_id) : null
-      var docSlots = activeRun !== null && Array.isArray(activeRun.doc_slots) ? activeRun.doc_slots : []
-      var st = React.useState(null)
-      var draft = st[0], setDraft = st[1]
-      var open = joint !== null
-      React.useEffect(function() {
-        if (open && draft === null) {
-          setDraft({ seed: '', oversampleText: '', familyText: '', error: null })
-        }
-        if (!open && draft !== null) setDraft(null)
-      }, [open, draft])
-      if (!open || draft === null) return null
-      var patch = function(next) { setDraft(Object.assign({}, draft, next)) }
-      var generate = function() {
-        // 卡前快败（红字拦下——不生成消息不进正道链，就不会出确认卡）。
-        if (!bound || activeRun === null) {
-          patch({ error: { fatal: '还没有绑定实验——本次训练以当前绑定实验的单据槽位为数据源，先在实验选择面板绑定' } })
-          return
-        }
-        if (docSlots.length === 0) {
-          patch({ error: { fatal: '该实验还没有单据槽位——先完成数据准备（每类单据各占一个槽位），再发起本次训练' } })
-          return
-        }
-        var oversample = null
-        var oversampleText = draft.oversampleText.trim()
-        if (oversampleText !== '') {
-          try { oversample = JSON.parse(oversampleText) } catch (e) { oversample = undefined }
-          var oversampleBad = !oversample || typeof oversample !== 'object' || Array.isArray(oversample)
-          if (!oversampleBad) {
-            var keys = Object.keys(oversample).sort()
-            var want = docSlots.map(function(s) { return s.doc_type }).sort()
-            if (keys.join('\u0000') !== want.join('\u0000')) oversampleBad = 'keyset'
-            else {
-              for (var ratioKey in oversample) {
-                var v = oversample[ratioKey]
-                if (typeof v !== 'number' || Math.floor(v) !== v || v < 1) { oversampleBad = 'value'; break }
-              }
-            }
-          }
-          if (oversampleBad) {
-            patch({ error: { fatal: oversampleBad === 'keyset'
-              ? '合并倍率键集与槽位类型不一致——每个类型都要给倍率，或整体省略（＝全部 1 倍）'
-              : '合并倍率非法——倍率须为 ≥1 的整数（如 {"单据A":1,"单据B":2}）；省略＝全部 1 倍' } })
-            return
-          }
-        }
-        var seed = null
-        if (draft.seed.trim() !== '') {
-          seed = Number(draft.seed.trim())
-          if (!isFinite(seed) || Math.floor(seed) !== seed || seed < 0) {
-            patch({ error: { fatal: 'seed 须为 ≥0 的整数（缺省 0）' } })
-            return
-          }
-        }
-        var family = draft.familyText.trim()
-        var msgClasses = docSlots.map(function(s) {
-          return { doc_type: s.doc_type, rows: typeof s.rows === 'number' ? s.rows : undefined }
-        })
-        // 预计行数＝Σ(类行数×倍率)；任一类行数未知则不算（消息不带预计行，不造数）
-        var estimated = 0
-        for (var i = 0; i < docSlots.length; i++) {
-          if (typeof docSlots[i].rows !== 'number') { estimated = null; break }
-          estimated += docSlots[i].rows * (oversample !== null ? (oversample[docSlots[i].doc_type] || 1) : 1)
-        }
-        var msg = buildJointTrainMessage({
-          run_id: activeRun.run_id,
-          classes: msgClasses,
-          oversample: oversample === null ? undefined : oversample,
-          seed: seed === null ? undefined : seed,
-          base_model_family: family === '' ? undefined : family,
-          estimated_rows: estimated === null ? undefined : estimated,
-        })
-        var input = document.querySelector('textarea') || document.querySelector('[contenteditable="true"]')
-        if (input) {
-          input.focus()
-          document.execCommand('insertText', false, msg)
-        }
-        store.setJoint(null)
-        setDraft(null)
-      }
-      var slotRows = docSlots.map(function(s) {
-        return React.createElement('div', {
-          key: 'joint-slot-' + s.doc_type, className: 'atf-joint-slot', 'data-joint-slot': s.doc_type,
-        },
-          React.createElement('b', null, s.doc_type),
-          React.createElement('span', null, typeof s.rows === 'number' ? jointFormatRowCount(s.rows) + ' 行' : '行数未知'),
-          React.createElement('span', { className: 'atf-viewer-empty' }, s.has_candidate ? '候选已建' : '候选未建'))
-      })
-      var errView = null
-      if (draft.error !== null && draft.error !== undefined) {
-        errView = React.createElement('div', {
-          className: 'atf-joint-err', role: 'alert',
-          style: { color: 'var(--dsw-static-red-500)', marginTop: 8, whiteSpace: 'pre-wrap' },
-        }, draft.error.fatal || '')
-      }
-      return React.createElement('div', {
-        className: 'atf-viewer-overlay',
-        onClick: function(e) { if (e.target === e.currentTarget) { store.setJoint(null); setDraft(null) } },
-      },
-        React.createElement('div', { className: 'atf-viewer-frame atf-train-frame atf-joint-frame' },
-          React.createElement('div', { className: 'atf-viewer-head' },
-            React.createElement('b', null, '联合训练（按单据槽位）'),
-            React.createElement('span', { className: 'atf-viewer-empty' }, '一个实验的 N 类槽位一次训练——字段规格已按类登记，无需在此编辑'),
-            React.createElement('button', { className: 'atf-pill', title: '关闭', onClick: function() { store.setJoint(null); setDraft(null) } }, '×')),
-          React.createElement('div', { className: 'atf-train-body' },
-            React.createElement('div', { className: 'atf-joint-target' },
-              React.createElement('label', null, '本次训练实验：',
-                React.createElement('span', { 'data-joint-run': '1' }, activeRun !== null ? displayTitleOf(activeRun) + '（' + activeRun.run_id + '）' : '（未绑定）')),
-              React.createElement('label', null, 'seed：',
-                React.createElement('input', { 'data-joint-seed': '1', style: { width: 72 }, value: draft.seed, placeholder: '0', onChange: function(e) { patch({ seed: e.target.value }) } })),
-              React.createElement('label', null, '倍率（可选）：',
-                React.createElement('input', { 'data-joint-oversample': '1', style: { width: 170 }, value: draft.oversampleText, placeholder: '{"单据A":1,"单据B":2}——省略全 1', onChange: function(e) { patch({ oversampleText: e.target.value }) } })),
-              React.createElement('label', null, '基座模型族（可选）：',
-                React.createElement('input', { 'data-joint-family': '1', style: { width: 120 }, value: draft.familyText, placeholder: '缺省 qwen3_vl', onChange: function(e) { patch({ familyText: e.target.value }) } }))),
-            React.createElement('div', { className: 'atf-joint-slots' },
-              React.createElement('div', { className: 'atf-joint-slots-head' },
-                React.createElement('b', null, '单据槽位（' + String(docSlots.length) + ' 类——来自该实验的数据准备）')),
-              docSlots.length > 0 ? slotRows : React.createElement('div', { className: 'atf-viewer-empty' }, '还没有单据槽位——先完成数据准备段')),
-            errView,
-            React.createElement('div', { className: 'atf-train-actions' },
-              React.createElement('button', { className: 'atf-pill atf-train-send', 'data-joint-generate': '1', onClick: generate }, '生成发起消息（进 chat 正道链→确认卡）'),
-              React.createElement('span', { className: 'atf-viewer-empty' }, '未绑定／无槽位／倍率或 seed 非法会在这里红字拦下——不会出确认卡')))))
-    }
     // ── D11-2 运行监控面板（原生右栏 tab body——按 UI 稿 v2 逐区块，区块序不得调整）──
     // 顶部条（run/状态/进度/ETA/数据陈旧角标）→ 九段 stepper（禁 unknown，pending 指因）
     // → KPI×4（步进/Loss/指标 F1/显存）→ Loss 曲线（等距刻度＋网格＋图例＋hover＋原始/平滑）
@@ -1184,9 +927,6 @@ window.__ModuleLoader__.load({
           : null,
         React.createElement('div', { className: 'atf-m-empty-actions' },
           React.createElement('button', {
-            className: 'atf-pill', onClick: function() { store.setTrain({ runId: null, mode: 'dry_run' }) },
-          }, '新建实验'),
-          React.createElement('button', {
             className: 'atf-pill', title: '只读浏览全部实验（不改变绑定）',
             onClick: function() { store.setMonitorShowAll(true); store.setMonitor(true, null) },
           }, '查看全部实验（只读）')),
@@ -1604,118 +1344,6 @@ window.__ModuleLoader__.load({
         msg ? React.createElement('div', { style: { fontSize: 12, marginTop: 10, color: msg.kind === 'err' ? 'var(--dsw-static-red-500)' : 'var(--dsw-static-green-500)' } }, msg.text) : null,
         React.createElement('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 } },
           React.createElement('button', { className: 'atf-pill atf-train-send', onClick: save }, '保存')))
-    }
-
-    /** 发起训练对话框（批㉛段2）：run 选择＋IterationConfig 四件套摘要（含义＋值＋来源标注＋
-     *  可改提示）＋DRY_RUN/真训形态＋生成发起消息（chat 通道走 atf_config_confirm 确认卡——
-     *  批㉑ M2 内嵌审批通道，批准/驳回都在 chat 流）。摘要数据＝monitor.json launch.summary
-     *  （同步器 buildIterationSummary 四件套——token_gate 语义＝构造准入闸门，非推理截断根因）。 */
-    function TrainDialog() {
-      var train = React.useSyncExternalStore(
-        function(fn) { return store.subscribe(fn) },
-        function() { return store.train },
-      )
-      var mon = useMonitor()
-      var candidates = launchableRuns(mon)
-      var runId = train && train.runId && candidates.some(function(r) { return r.run_id === train.runId })
-        ? train.runId
-        : (candidates[0] ? candidates[0].run_id : null)
-      var run = runId ? candidates.find(function(r) { return r.run_id === runId }) : null
-      var mode = train && train.mode === 'real' ? 'real' : 'dry_run'
-      if (train === null) return null
-      var summary = (run && run.launch && run.launch.summary) || []
-      // 批次 R H1-1：TokenBudget 三要素区数据（monitor.json launch.token_budget；旧快照缺席＝null 不渲染）
-      var budget = (run && run.launch && run.launch.token_budget) || null
-      var sendMsg = function() {
-        var iterCount = summary.filter(function(row) { return row.source === 'iteration_config' }).length
-        var msg = trainLaunchMessage({ run_id: runId, mode: mode, summaryCount: iterCount })
-        var input = document.querySelector('textarea') || document.querySelector('[contenteditable="true"]')
-        if (input) {
-          input.focus()
-          document.execCommand('insertText', false, msg)
-        }
-        store.setTrain(null)
-      }
-      return React.createElement('div', {
-        className: 'atf-viewer-overlay',
-        onClick: function(e) { if (e.target === e.currentTarget) store.setTrain(null) },
-      },
-        React.createElement('div', { className: 'atf-viewer-frame atf-train-frame' },
-          React.createElement('div', { className: 'atf-viewer-head' },
-            React.createElement('b', null, '发起训练'),
-            candidates.length > 0
-              ? React.createElement('select', {
-                  className: 'atf-viewer-select',
-                  value: runId || '',
-                  onChange: function(e) { store.setTrain({ runId: e.target.value, mode: mode }) },
-                },
-                candidates.map(function(r) {
-                  return React.createElement('option', { key: r.run_id, value: r.run_id }, r.run_id)
-                }))
-              : React.createElement('span', { className: 'atf-viewer-empty' }, '（当前 runsRoot 无可发起 run——需 train.sh 或 IterationConfig 在场）'),
-            React.createElement('button', { className: 'atf-pill', title: '关闭', onClick: function() { store.setTrain(null) } }, '×')),
-          runId
-            ? React.createElement('div', { className: 'atf-train-body' },
-                React.createElement('div', { className: 'atf-train-facts' },
-                  React.createElement('span', null, 'train.sh：' + (run.launch.train_sh ? '在场 ✓' : '缺席（需先走 prepare 链）')),
-                  React.createElement('span', null, 'prelaunch 报告：' + (run.launch.prelaunch_report ? '在场 ✓' : '缺席（链内按 SKILL.md:84 生成）')),
-                  React.createElement('span', null, '配置快照：' + (run.launch.config_snapshot ? '已确认 ✓' : '未确认（确认卡后落盘）'))),
-                React.createElement('div', { className: 'atf-train-mode' },
-                  React.createElement('label', null,
-                    React.createElement('input', {
-                      type: 'radio', name: 'atf-train-mode', checked: mode === 'dry_run',
-                      onChange: function() { store.setTrain({ runId: runId, mode: 'dry_run' }) },
-                    }), 'DRY_RUN 验收（缺省——确认卡→DRY_RUN 校验→账本核验后止步，不开真训）'),
-                  React.createElement('label', null,
-                    React.createElement('input', {
-                      type: 'radio', name: 'atf-train-mode', checked: mode === 'real',
-                      onChange: function() { store.setTrain({ runId: runId, mode: 'real' }) },
-                    }), '真实训练（须 owner 单独书面点头；单卡 ≤180min 授权轴）')),
-                React.createElement('div', { className: 'atf-train-summary' },
-                  React.createElement('div', { className: 'atf-train-sum-head' },
-                    React.createElement('span', null, 'IterationConfig 摘要（四件套：含义＋值＋来源标注＋可改）'),
-                    React.createElement('span', { className: 'atf-viewer-empty' }, '改法：消息/卡面回复如「lr 改 2e-4」')),
-                  summary.map(function(row) {
-                    return React.createElement('div', { key: row.key, className: 'atf-train-row' },
-                      React.createElement('span', { className: 'atf-train-key', title: row.meaning }, row.key),
-                      React.createElement('span', { className: 'atf-train-val' }, row.value),
-                      React.createElement('span', {
-                        className: 'atf-train-src' + (row.source === 'default' ? ' atf-train-src-warn' : ''),
-                      }, row.source === 'iteration_config' ? '来自 IterationConfig' : row.source === 'config_snapshot' ? '来自登记快照' : '缺省/KB 未校准 ⚠'),
-                      React.createElement('span', { className: 'atf-train-mean', title: row.meaning }, row.meaning.split('｜')[0]))
-                  }),
-                  // 批次 R H1-1：TokenBudget 三要素区（同屏三行＋关系校验红字——与确认卡面
-                  // 同一渲染/校验单源（server buildLaunchSurface token_budget）；violations 非空
-                  // 即关系不成立（确认卡侧禁确认），此处只读呈现供发起前核对。
-                  budget ? React.createElement('div', { className: 'atf-train-budget' },
-                    React.createElement('div', { className: 'atf-train-sum-head' },
-                      React.createElement('span', null, 'TokenBudget 三要素（预算可编辑；cutoff/推理窗口只读——预算须 ≤ 两者，训练/推理两栈独立取值）')),
-                    budget.rows.map(function(line, i) {
-                      return React.createElement('div', { key: 'budget-' + i, className: 'atf-train-row' },
-                        React.createElement('span', { className: 'atf-train-mean' }, line))
-                    }),
-                    budget.violations.map(function(v, i) {
-                      return React.createElement('div', { key: 'budget-viol-' + i, className: 'atf-train-budget-viol' }, '⚠ ' + v)
-                    }),
-                    // b5 像素对复用补丁：视觉像素对区（TokenBudget 三行之后——两行＋来源标注＋
-                    // agent 推荐行；服务端 renderPixelPairRows 单源组行，violations＝min<max
-                    // 关系警示只提示不阻塞；改值走 chat「像素上限改 1605632」既有别名通道）。
-                    budget.pixel_pair && budget.pixel_pair.rows.length > 0 ? React.createElement('div', { className: 'atf-train-pixels' },
-                      React.createElement('div', { className: 'atf-train-sum-head' },
-                        React.createElement('span', null, '视觉像素对（最小/最大像素可改——构造/训练/推理同一对值）')),
-                      budget.pixel_pair.rows.map(function(line, i) {
-                        return React.createElement('div', { key: 'pixel-' + i, className: 'atf-train-row' },
-                          React.createElement('span', { className: 'atf-train-mean' }, line))
-                      }),
-                      budget.pixel_pair.violations.map(function(v, i) {
-                        return React.createElement('div', { key: 'pixel-viol-' + i, className: 'atf-train-budget-viol' }, '⚠ ' + v)
-                      }))
-                      : null)
-                    : null),
-                React.createElement('div', { className: 'atf-train-actions' },
-                  React.createElement('button', { className: 'atf-pill atf-train-send', onClick: sendMsg }, '生成发起消息（进 chat 正道链）'),
-                  React.createElement('span', { className: 'atf-viewer-empty' }, '消息进 chat 后走确认卡批准/驳回（M2 内嵌通道）；批准≠放行真训——真训另有闸。')))
-            : null))
     }
 
     // ── 批㊶-M M-4：悬浮任务卡（portal 会话区右上角；turnTail 卡下线迁移至此——
@@ -2501,9 +2129,6 @@ window.__ModuleLoader__.load({
           !bound
             ? React.createElement('div', { className: 'atf-bp-actions' },
                 React.createElement('button', {
-                  className: 'atf-bp-act', onClick: function() { store.setTrain({ runId: null, mode: 'dry_run' }); close() },
-                }, '新建实验'),
-                React.createElement('button', {
                   className: 'atf-bp-act', onClick: function() { previewOnly(null) },
                 }, '查看全部实验（只读）'))
             : React.createElement('div', { className: 'atf-bp-actions' },
@@ -2636,11 +2261,11 @@ window.__ModuleLoader__.load({
     }
 
     // 批B2 §五：快捷胶囊按绑定状态启用——run 相关（查状态/继续上次/对比两轮）未绑定时
-    // disabled＋「先选择实验」，点击弹选择面板（不发工具调用）；「新建实验/发起训练/badcase
+    // disabled＋「先选择实验」，点击弹选择面板（不发工具调用）；「新建训练/badcase
     // 可视化」始终可用。已绑定：继续上次胶囊文案带 title（「继续训练：<单据短名> N类」——取
     // title 首段短名，防止超长）。
     // D34：「走完闭环」胶囊——决策闭环默认指令（与 snapshot.js CLOSURE_MESSAGE 同语义
-    // 双份——client 半裸服务不打包无法 require，trainLaunchMessage 先例；atfUi.test.ts 双钉）。
+    // 双份——client 半裸服务不打包无法 require；atfUi.test.ts 双钉）。
     // 封存步（事实日志＋锚点快照落盘）在默认步骤集内——闭环默认含封存，不再依赖用户点名。
     var CLOSURE_MESSAGE = [
       '把本轮实验走完决策闭环：',
@@ -2656,9 +2281,6 @@ window.__ModuleLoader__.load({
       { label: '继续上次', msg: '继续上次的训练任务', runRelated: true, continueLabel: true },
       { label: '对比两轮', msg: '对比最近两轮训练的指标', runRelated: true },
       { label: '走完闭环', msg: CLOSURE_MESSAGE },
-      // H5：联合训练入口——绑定态开字段选择对话框（JointTrainDialog）；未绑定沿 B2 胶囊
-      // 纪律弹选择面板（runRelated 语义复用，不发工具调用）。
-      { label: '联合训练', runRelated: true, joint: true },
     ]
     function DockPillsRow() {
       var b = useBinding()
@@ -2678,8 +2300,6 @@ window.__ModuleLoader__.load({
             onClick: function() {
               // 未绑定点击 run 相关胶囊＝弹选择面板（§五——不发起工具调用）
               if (pill.runRelated === true && !bound) { store.setBindingPanel(true); return }
-              // H5：联合训练胶囊＝开字段选择对话框（绑定态；不发起工具调用——消息由对话框生成）
-              if (pill.joint === true) { store.setJoint({ openedAt: Date.now() }); return }
               // 输入面＝contenteditable 富输入（DSH 壳无 textarea）——execCommand 插入保 React 状态同步
               var input = document.querySelector('textarea') || document.querySelector('[contenteditable="true"]')
               if (input) {
@@ -2692,11 +2312,7 @@ window.__ModuleLoader__.load({
         React.createElement('button', {
           className: 'atf-pill', title: '内嵌打开 badcase 可视化',
           onClick: function() { store.setViewer({ runId: null }) },
-        }, 'badcase 可视化'),
-        React.createElement('button', {
-          className: 'atf-pill', title: '发起训练（IterationConfig 摘要→确认卡→正道链）',
-          onClick: function() { store.setTrain({ runId: null, mode: 'dry_run' }) },
-        }, '发起训练'))
+        }, 'badcase 可视化'))
     }
 
     // 批㊳ M3-2：ATF 品牌位组件（文字标——owner 终验可调；mark 位收宿主 {size} 呈现请求，
@@ -3191,36 +2807,6 @@ window.__ModuleLoader__.load({
             '.atf-viewer-select{font-size:12px;padding:2px 6px;border-radius:6px;}',
             '.atf-viewer-empty{color:var(--dsw-alias-label-tertiary,#64748b);font-size:12px;}',
             '.atf-viewer-iframe{flex:1;border:0;width:100%;}',
-            // 批㉛段2：发起训练对话框
-            '.atf-train-frame{width:min(880px,94vw);}',
-            '.atf-train-body{flex:1;display:flex;flex-direction:column;gap:8px;padding:10px 12px;overflow:hidden;font-size:12px;}',
-            '.atf-train-facts{display:flex;gap:14px;flex-wrap:wrap;color:var(--dsh-text-secondary,#64748b);}',
-            '.atf-train-mode{display:flex;flex-direction:column;gap:4px;}',
-            '.atf-train-mode label{display:flex;gap:6px;align-items:center;cursor:pointer;}',
-            '.atf-train-summary{flex:1;overflow:auto;border:1px solid rgba(128,128,128,.2);border-radius:8px;padding:6px 8px;}',
-            '.atf-train-sum-head{display:flex;justify-content:space-between;align-items:baseline;font-weight:600;padding:2px 0 6px;}',
-            '.atf-train-row{display:grid;grid-template-columns:minmax(150px,auto) minmax(90px,auto) minmax(120px,auto) 1fr;gap:8px;padding:3px 0;border-bottom:1px dashed rgba(128,128,128,.15);}',
-            '.atf-train-key{font-family:monospace;font-size:11px;}',
-            '.atf-train-val{font-weight:600;}',
-            '.atf-train-src{color:var(--dsw-alias-brand-primary,#1d4ed8);font-size:11px;}',
-            '.atf-train-src-warn{color:var(--dsw-alias-state-warn-label,#b45309);}',
-            '.atf-train-mean{color:var(--dsh-text-secondary,#64748b);font-size:11px;}',
-            // 批次 R H1-1：TokenBudget 三要素区（relation violations 红字——DSH 静态红 token，亮暗主题同源）
-            '.atf-train-budget{margin-top:8px;padding-top:6px;border-top:1px solid rgba(128,128,128,.25);}',
-            '.atf-train-budget .atf-train-row{grid-template-columns:1fr;}',
-            '.atf-train-budget-viol{color:var(--dsw-static-red-500,#dc2626);font-size:12px;font-weight:600;padding:2px 0;}',
-            // b5 像素对复用补丁：视觉像素对区（TokenBudget 区内——单列行同三要素，虚线上边分区）
-            '.atf-train-pixels{margin-top:6px;padding-top:6px;border-top:1px dashed rgba(128,128,128,.2);}',
-            '.atf-train-pixels .atf-train-row{grid-template-columns:1fr;}',
-            '.atf-train-actions{display:flex;gap:10px;align-items:center;}',
-            // E8：联合训练对话框（单 run 槽位呈现——seed/倍率/基座族＋槽位清单）
-            '.atf-joint-frame{width:min(920px,96vw);}',
-            '.atf-joint-target{display:flex;gap:14px;flex-wrap:wrap;align-items:center;}',
-            '.atf-joint-target label{display:flex;gap:6px;align-items:center;}',
-            '.atf-joint-slots{display:flex;flex-direction:column;gap:4px;border:1px solid rgba(128,128,128,.2);border-radius:8px;padding:8px;}',
-            '.atf-joint-slots-head{display:flex;gap:8px;align-items:baseline;}',
-            '.atf-joint-slot{display:flex;gap:14px;align-items:baseline;padding:2px 0;border-bottom:1px dashed rgba(128,128,128,.12);}',
-            '.atf-joint-err{color:var(--dsw-static-red-500);}',
             // 批㊶-M M-4：段状态跃迁呼吸（一次性动画——animation 属性由内联 pulseStyle 触发一次）
             '@keyframes atf-card-pulse{0%{transform:scale(1)}50%{transform:scale(1.06)}100%{transform:scale(1)}}',
             '.atf-train-send{background:var(--dsw-alias-brand-primary,#1d4ed8);color:#fff;}',
@@ -3624,10 +3210,7 @@ window.__ModuleLoader__.load({
               React.createElement(LostWorkspacesBanner),
               // 批B2 §五：胶囊行组件化（DockPillsRow——绑定状态驱动禁用/文案）
               React.createElement(DockPillsRow),
-              React.createElement(ViewerOverlay),
-              React.createElement(TrainDialog),
-              // H5：联合训练字段编辑/导入对话框（与 TrainDialog 同槽并存——互斥由各自 store 键保证）
-              React.createElement(JointTrainDialog))
+              React.createElement(ViewerOverlay))
               // 批㊶Q增补一：MonitorPanel 卸离 dock——pane body（MonitorBody）唯一挂载；
               // dock 遗留挂载曾是 fixed 全高条假 pane 的载体（遮挡根因，见 MonitorBody 注）
               // D11-1：SettingsPanel 卸离 dock——训练配置迁原生设置页（settings.section）
