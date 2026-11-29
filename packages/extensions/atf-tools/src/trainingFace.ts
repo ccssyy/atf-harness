@@ -435,6 +435,8 @@ export const launchConfirmSectionsOf = (runDir: string, trainSh: string): Launch
   } else {
     lines.push("-（构造产物目录缺席）");
   }
+  // 启动脚本命令行里的参数值（与方案确认值对账同一个提取器）——种子与量化两项从这里取
+  const trainShValues = extractTrainShValues(readFileSync(trainSh, "utf8"));
   // ② 训练参数：卡数与卡位入表——确认训练方案时必须看到「占多少卡/占哪几张卡」
   let paramTable = "";
   const configPath = iterationConfigCandidates(runDir).find((candidate) => existsSync(candidate));
@@ -451,11 +453,12 @@ export const launchConfirmSectionsOf = (runDir: string, trainSh: string): Launch
         ["nproc_per_node(卡数)", nproc],
         ["visible_devices(卡位)", visibleDevices],
       ];
-      // DeepSpeed 档位与量化方式：训练配置里有哪项出哪项（取法同下面的键——training 段优先，再顶层）
-      const setupKeys: Array<[string, string]> = [
-        ["deepspeed", "deepspeed(DeepSpeed 档位)"],
-        ["quantization_bit", "quantization_bit(量化位数)"],
-        ["quantization_method", "quantization_method(量化方式)"],
+      // DeepSpeed 档位与量化方式：训练配置里有哪项出哪项（training 段优先，再顶层）。量化两项是
+      // 生成器的缺省值——不进配置、只写进启动脚本的命令行，配置里没有时取脚本里的
+      const setupKeys: Array<[string, string, unknown]> = [
+        ["deepspeed", "deepspeed(DeepSpeed 档位)", training["deepspeed"] ?? config["deepspeed"]],
+        ["quantization_bit", "quantization_bit(量化位数)", training["quantization_bit"] ?? config["quantization_bit"] ?? trainShValues["quantization_bit"]],
+        ["quantization_method", "quantization_method(量化方式)", training["quantization_method"] ?? config["quantization_method"] ?? trainShValues["quantization_method"]],
       ];
       const keys = ["learning_rate", "num_train_epochs", "per_device_train_batch_size",
         "gradient_accumulation_steps", "global_batch_size", "optim", "lora_rank", "lora_alpha",
@@ -465,8 +468,8 @@ export const launchConfirmSectionsOf = (runDir: string, trainSh: string): Launch
           .filter(([, v]) => v !== undefined)
           .map(([label, v]) => `| ${label} | ${String(v)} |`),
         ...setupKeys
-          .filter(([key]) => training[key] !== undefined || config[key] !== undefined)
-          .map(([key, label]) => `| ${label} | ${String(training[key] ?? config[key] ?? "")} |`),
+          .filter(([, , value]) => value !== undefined)
+          .map(([, label, value]) => `| ${label} | ${String(value)} |`),
         ...keys
           .filter((key) => training[key] !== undefined || config[key] !== undefined)
           .map((key) => `| ${key} | ${String(training[key] ?? config[key] ?? "")} |`),
@@ -494,7 +497,7 @@ export const launchConfirmSectionsOf = (runDir: string, trainSh: string): Launch
   }
   // 随机种子分两行、各说各的：数据装配用的那个在倍率账里，训练器用的那个是启动脚本传给它的
   // --seed——两个数可以不一样（真机上装配是 0、训练是 42），不能只报其中一个
-  const trainSeed = extractTrainShValues(readFileSync(trainSh, "utf8"))["seed"];
+  const trainSeed = trainShValues["seed"];
   const seedLines = [
     oversampleNote !== null ? `- 数据装配随机种子：${String(oversampleNote.seed)}` : null,
     trainSeed !== undefined ? `- 训练随机种子：${trainSeed}` : null,
@@ -1535,12 +1538,10 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
         const uncleared = await clearPortResidue(port, occupant, "清理后端口仍被占用——保留现场停手，请手动处理");
         if (uncleared !== null) return asToolValue(uncleared);
       }
-      // tmux 常驻＋tee 日志＋tail 进料
+      // tmux 常驻＋tee 日志＋tail 进料。建目录放得早：mkdirForce 是发出去就返回的，紧挨启动才调
+      // 的话 tee 可能赶在目录建好之前写日志
       const logPath = join(cfg.logDir, "train-stdout.log");
       mkdirForce(cfg.logDir);
-      // 批㊶-E-H 项 7a（P28）：启动轮转——旧 train-stdout.log 归档为带启动时间戳副本，
-      // 当前日志只含本次尝试（tee -a 在新文件上追加；历史保留可追溯）
-      const rotated = rotateTrainLog(logPath);
       // 批㊶Q增补三 段1③：生成面审计注释（幂等——生效账本路径写入脚本尾注释，便于事后审计）
       // 批甲-BUILD T3（D4=A）：写失败 fail-open 语义保留，但出启动日志告警（含账本路径与失败原因）
       const ledgerAudit = appendLedgerAuditComment(args.train_sh, process.env);
@@ -1554,7 +1555,8 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
       // 探测被命名域拒绝（前缀未设）＝存在性不可判——launch 域存量语义不变（闸不误伤）。
       // 会话名与作用域基名在端口预检处已取（sessionBase／sessionName）。
       let relaunchConfirmed = false;
-      if (probeSession(sessionBase).present) {
+      const sameTaskSession = probeSession(sessionBase);
+      if (sameTaskSession.present) {
         // 无人值守档：没有人可问——不终止在跑的训练，也不启动，把下一步交回模型
         if (unattendedLaunch) {
           return asToolValue({
@@ -1579,9 +1581,24 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
         }
         relaunchConfirmed = true;
       }
-      // 登记放行记录（确认之后、启动紧前面——对账、排队、双启闸任何一道拒绝都不在账本里
-      // 留下放行记录；放在清旧会话之前，写不成就连旧会话也不动）。内核训练脚本的放行闸
-      // 查的就是这本账。「谁决定的」只取确认环节的结果，模型传不进来。
+      // 清旧会话：用户在重复启动请示里同意了清理重启；或会话存在性不可判（命名域拒绝）时，
+      // 沿存量做法先杀同名会话，免得 new-session 撞重名
+      if (relaunchConfirmed || sameTaskSession.refused !== null) {
+        try { execSync(tmuxCommand(`kill-session -t ${sessionName} 2>/dev/null`)); } catch { /* 无旧会话 */ }
+      }
+      // 旧会话是经重复启动请示同意后清掉的：它里面的训练占着的主端口要确认真的让出来了——
+      // 还占着就是脱离会话的残留，按残留清；清不掉不启动
+      if (relaunchConfirmed) {
+        const residue = await probePortOccupant(port);
+        if (residue !== null) {
+          const uncleared = await clearPortResidue(port, residue, "旧会话已清理，但主端口仍被占用——训练未启动、未登记放行记录，请手动处理后重试");
+          if (uncleared !== null) return asToolValue(uncleared);
+        }
+      }
+      // 登记放行记录（确认之后、启动紧前面——对账、排队、双启闸、清端口任何一道拒绝都不在账本里
+      // 留下放行记录）。内核训练脚本的放行闸查的就是这本账。「谁决定的」只取确认环节的结果，
+      // 模型传不进来。清旧会话排在它前面（用户已在请示里同意清理），所以放行写不成时旧会话
+      // 已经清了、新的没起来。
       const release = await recordTrainingRelease({
         runDir, trainShAbs: args.train_sh, kernelDir: cfg.kernelDir, decidedBy: launchConfirm.decidedBy, env: process.env,
       });
@@ -1599,16 +1616,10 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
       }
       // 首次放行时间（launch-kpi.json 的 first_launch_at——首写固定，重复启动不覆盖；写失败不阻塞启动）
       recordFirstLaunchAt(runDir, new Date().toISOString());
-      try { execSync(tmuxCommand(`kill-session -t ${sessionName} 2>/dev/null`)); } catch { /* 无旧会话 */ }
-      // 旧会话是经重复启动请示同意后清掉的：它里面的训练占着的主端口要确认真的让出来了——
-      // 还占着就是脱离会话的残留，按残留清；清不掉不启动（此时放行记录已登记，回执如实说）
-      if (relaunchConfirmed) {
-        const residue = await probePortOccupant(port);
-        if (residue !== null) {
-          const uncleared = await clearPortResidue(port, residue, "旧会话已清理、放行记录已登记，但主端口仍被占用——训练未启动，请手动处理后重试");
-          if (uncleared !== null) return asToolValue(uncleared);
-        }
-      }
+      // 批㊶-E-H 项 7a（P28）：启动轮转——旧 train-stdout.log 归档为带启动时间戳副本，
+      // 当前日志只含本次尝试（tee -a 在新文件上追加；历史保留可追溯）。紧挨着启动做：
+      // 在此之前任何一道拒绝（重复启动请示未通过等）都不能动在跑训练的日志
+      const rotated = rotateTrainLog(logPath);
       // D50：spawn 面两件——started.at（completion.started 数据源）＋tmux 尾声真退出码捕获
       // （tee 管道下 $?＝tee 的；PIPESTATUS[0] 才是 train.sh 的）→ training/exit.code
       // （同步环 completion.json 的权威 exit_code 源；`\$` 经外层 sh 转义直达 tmux 内层 bash）。
