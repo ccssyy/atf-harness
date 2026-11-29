@@ -1,6 +1,6 @@
 /**
  * RunInputs/v1 prompt 决策的落账与读回（D163/W3 读写同源；ci-bl-1103 起补读侧——
- * prompt 决策 run 级一次，多类联合训练逐类 register 不重复弹卡）。
+ * prompt 决策 run 级一次，多类单据逐类 register 不重复弹卡）。
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -37,7 +37,7 @@ export const writeInputsPromptChoice = (
 };
 
 /** B-去重(ci-bl-1103)：prompt 决策 run 级一次——已落账 resolved_via 的 run 不再弹卡。
- * 多类联合训练逐类 register 成功时每类都会进 prompt 确认块,而 owner 裁定 prompt
+ * 多类单据逐类 register 成功时每类都会进 prompt 确认块,而 owner 裁定 prompt
  * 全局一套(含评估),重复弹卡会被用户当成「每个单据都要再确认一次训练 prompt」。 */
 export const readInputsPromptResolvedVia = (runDir: string): string | null => {
   try {

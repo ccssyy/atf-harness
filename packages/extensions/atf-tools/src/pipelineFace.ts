@@ -43,7 +43,7 @@
  * ADR-0005 run 布局呈现预期值 join(runDir,"training") 并标注来源（段产出后以落盘
  * 终值为准）。
  * E8b·H1（内核 b13 准入闸槽位化对齐）：register 段说明与错误回流改新口径——同一
- * run 可继续登记其它单据（无需 --rerun，多类联合训练共用一个 run）；同单据本段
+ * run 可继续登记其它单据（无需 --rerun，多类单据共用一个 run）；同单据本段
  * 重复登记为幂等跳过 register_already_done_skip（ok 零产物不覆写，非错误）；
  * walkthrough_run_dir_not_empty 收缩为「非空但缺合法 run.json」兜底，错误回流
  * 指引（kernelErrorFace）改指补齐 run.json，不引导换 run（换 run 会落成 ADR-0017
@@ -821,7 +821,7 @@ export const resolveGroupingFace = async (input: {
   /** 本次是否已有「用户在字段清单卡上确认过」的记录（D-f 的判据）。
    *  缺省 undefined＝按未确认处理（宁可多问一次，不把 agent 自拟当用户决定）。 */
   fieldChoiceConfirmed?: boolean;
-  /** 单据类型（ci-bl-1103 per-doc 化）：多类联合训练每类字段分组各自落账/出卡,
+  /** 单据类型（ci-bl-1103 per-doc 化）：多类单据每类字段分组各自落账/出卡,
    *  卡 id 与 header 带类名（用户辨识）;缺席=单类形态（兼容）。 */
   docType?: string;
   /** 用户明确要求的组数（agent 理解用户原话后显式传入；工具不从自由文本猜）。
@@ -2652,7 +2652,7 @@ export const buildPipelineTool = (
       `把单据目录本身（路径末尾正好是 <doc_type>）当批根传入，内核会拼成 …/awb/awb 并报目录不可解析——` +
       `此时应改传它的父目录。本工具在 register 段拼参前就按此口径校验：批根下若无 <doc_type> 子目录，` +
       `当场拒绝并列出批根实际子目录（不把错误留到内核侧变成一句「路径不可解析」）。` +
-      `register 段准入口径（一个 run 可承载多类单据）：同一 run 可继续登记其它单据（多类联合训练共用一个 run，` +
+      `register 段准入口径（一个 run 可承载多类单据）：同一 run 可继续登记其它单据（多类单据共用一个 run，` +
       `无需换 run-id——逐类带各自 doc_type 调 register 即可）；同单据本段重复登记为幂等跳过` +
       `（register_already_done_skip——成功态、零产物、已确认产物不覆写，可直接继续下一段）。` +
       `base_model_path 仅 training_prep 段必填（本地模型目录绝对路径，含 config.json；模型家族名（如 qwen3_vl）不可当路径用——` +

@@ -123,7 +123,7 @@ export function buildMonitorSnapshot(runs, gpu, gpuAll) {
       // 批㊶-P P-2：训练探针（additive——{level,reason,since}，无告警 null；schema v2 续）
       probe: run.probe ?? null,
       // E8：单据槽位面（additive——server scanRunDirAt doc_slots 透传；空数组＝无槽位。
-      //  原先在网页上按类呈现它的联合训练对话框已去掉、待重新设计——client 无盘读取面，
+      //  原先在网页上按类呈现它的发起训练对话框已去掉、待重新设计——client 无盘读取面，
       //  槽位事实只经本投影下发）
       doc_slots: Array.isArray(run.doc_slots) ? run.doc_slots : [],
       training: {

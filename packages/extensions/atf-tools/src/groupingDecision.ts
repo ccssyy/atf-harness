@@ -56,7 +56,7 @@ export interface GroupingDecisionRecord {
 /** 落点：`<run>/runtime/webui/grouping-choice.json`（v3；v2 存量树 webui/ 同名同址）。
  *  与 config-snapshot.json／pending-confirm.json 同一解析口径（resolveRunSubdir "webui"）。 */
 export const groupingDecisionPathOf = (runDir: string, doc?: string): string =>
-  // ci-bl-1103 per-doc 化:多类联合训练每类字段分组各自落账互不覆盖;doc 缺席=
+  // ci-bl-1103 per-doc 化:多类单据每类字段分组各自落账互不覆盖;doc 缺席=
   // 单类/存量形态(run 级单份,读侧回落兼容)。
   join(resolveRunSubdir(runDir, "webui"),
     doc !== undefined && doc !== "" ? `grouping-choice.${doc}.json` : GROUPING_DECISION_FILE);
