@@ -27,6 +27,7 @@ import { readTrainShBatchParams, patchTrainShForOom, maybeAutoOomFallback, oomFa
 import { resolveLaunchSessionName, tmuxSocketFlag, trainingSessionBase } from "@atf/dsh-atf-core";
 import { injectMonitorGlobal } from "../../packages/extensions/atf-ui/src/server.js";
 import { buildRunTrainingTool } from "../../packages/extensions/atf-tools/src/trainingFace.js";
+import { writeStubKernel } from "../fixtures/trainingLaunchStub.js";
 import { STAGE_REGISTRY_ORDER } from "../../src/core/generated/stageOrder.js";
 
 /** atf-training 预设已移出模板：走 bundle 层 `- insert:` 声明（profile 层新增不加载）。 */
@@ -589,8 +590,13 @@ describe("批㊶-Q 段3 OOM 自动降档重发（纯函数＋编排护栏）", (
 // ------------------------------------------------- 批㊶Q增补一 danger 卡收窄（裁定 1 乙）
 
 
-/** 审批结果可控的 ctx 桩（tierCtx 的 request 恒 allowed-once——本组需要 rejected 形态）。 */
-const tierCtxOutcome = (axes: { preset: string | null; sandbox: string }, outcome: string, recorded: { approvals: string[] }) => ({
+/** 启动确认卡应答可控的 ctx 桩（tierCtx 的 request 恒 allowed-once——本组需要暂停形态）。
+ *  审批请求照记（recorded.approvals）——启动确认改走确认卡后，这里应当恒为空。 */
+const tierCtxConfirm = (
+  axes: { preset: string | null; sandbox: string },
+  answer: string,
+  recorded: { approvals: string[]; cards: Array<{ question: string; detail: string }> },
+) => ({
   get: (service: string) => {
     if (service === "permissionPresets") {
       return {
@@ -606,17 +612,25 @@ const tierCtxOutcome = (axes: { preset: string | null; sandbox: string }, outcom
       };
     }
     if (service === "approval") {
-      return { request: async (req: { reason: string }) => { recorded.approvals.push(req.reason); return outcome; } };
+      return { request: async (req: { reason: string }) => { recorded.approvals.push(req.reason); return "allowed-once"; } };
+    }
+    if (service === "userQuestions") {
+      return {
+        ask: async ({ questions }: { questions: ReadonlyArray<{ id: string; question?: string; detail?: string }> }) => {
+          recorded.cards.push({ question: String(questions[0]?.question ?? ""), detail: String(questions[0]?.detail ?? "") });
+          return { answers: questions.map((question) => ({ id: question.id, selected: [answer], custom: "" })) };
+        },
+      };
     }
     return undefined;
   },
 });
 
-/** 自动驾驶两轴 / 人工两轴（danger 卡阻塞回归的两侧）。 */
+/** 自动驾驶两轴 / 人工两轴（启动确认卡阻塞回归的两侧）。 */
 const AUTOPILOT_AXES = { preset: "atf-training", sandbox: "danger-full-access" } as const;
 const MANUAL_AXES = { preset: "standard", sandbox: "danger-full-access" } as const;
 
-describe("批㊶Q增补一 danger 卡任何档位阻塞（owner 裁定 1 乙——真实 GPU 训练启动确认永远人工审批）", () => {
+describe("批㊶Q增补一 启动确认卡在有人值守的任何档阻塞（原 danger 审批卡——2026-11-29 起由确认卡承载）", () => {
   /** start 前置夹具：DRY_RUN 过（ADMISSION=pass）＋prelaunch 报告在场＋冷端口＋
    *  批㊶R前置 防线③ 模型夹具（run-q iteration-config 指向本地假模型目录）。 */
   const seedStart = (root: string): { trainSh: string } => {
@@ -634,45 +648,48 @@ describe("批㊶Q增补一 danger 卡任何档位阻塞（owner 裁定 1 乙—�
     return { trainSh };
   };
 
-  it("全自动档 start：danger 卡仍阻塞——审批恰一次（理由含真实 GPU 训练启动确认），拒绝即结构化拒绝，无 train_auto 通报", async () => {
+  it("全自动档 start：启动确认卡仍阻塞——确认卡恰一次（正文含真实 GPU 训练启动的三句话），选暂停即结构化拒绝，无审批请求、无 train_auto 通报", async () => {
     const root = tempRoot("kQz1-auto-");
     const { trainSh } = seedStart(root);
-    const recorded = { approvals: [] as string[] };
-    const tool = buildRunTrainingTool(tierCtxOutcome(AUTOPILOT_AXES, "rejected", recorded), { runsRoot: root, logDir: join(root, "logs"), ctx: {} as never });
+    const recorded = { approvals: [] as string[], cards: [] as Array<{ question: string; detail: string }> };
+    const tool = buildRunTrainingTool(tierCtxConfirm(AUTOPILOT_AXES, "暂停，我要改参数", recorded), { runsRoot: root, logDir: join(root, "logs"), kernelDir: writeStubKernel(root).kernelDir, ctx: {} as never });
     const result = (await (tool as unknown as DshToolLike).execute(
       { action: "start", train_sh: trainSh, run_id: "run-q" },
       sessionExec,
     )) as Record<string, unknown>;
-    // danger 卡任何档位阻塞：审批调用恰一次；拒绝即不开训
-    expect(recorded.approvals).toHaveLength(1);
-    expect(recorded.approvals[0]).toContain("将要执行：启动真实 GPU 训练");
-    expect(result).toMatchObject({ error: "approval_denied", outcome: "rejected" });
+    // 启动确认卡任何有人值守档都阻塞：确认卡恰一次、零审批请求；暂停即不开训
+    expect(recorded.cards).toHaveLength(1);
+    expect(recorded.cards[0]?.detail).toContain("将要执行：启动真实 GPU 训练");
+    expect(recorded.approvals).toHaveLength(0);
+    expect(result).toMatchObject({ started: false, error: "launch_not_confirmed", outcome: "paused" });
     // 不再转通报（train_auto 通报块已随裁定 1 乙移除）
     expect(existsSync(join(root, "run-q", "webui", "alerts.json"))).toBe(false);
   });
 
-  it("手动档 start 全链不变：同样 danger 卡一次审批＋拒绝即停（与全自动档同语义）", async () => {
+  it("手动档 start 全链不变：同样一张确认卡＋暂停即停（与全自动档同语义）", async () => {
     const root = tempRoot("kQz1-manual-");
     const { trainSh } = seedStart(root);
-    const recorded = { approvals: [] as string[] };
-    const tool = buildRunTrainingTool(tierCtxOutcome(MANUAL_AXES, "rejected", recorded), { runsRoot: root, logDir: join(root, "logs"), ctx: {} as never });
+    const recorded = { approvals: [] as string[], cards: [] as Array<{ question: string; detail: string }> };
+    const tool = buildRunTrainingTool(tierCtxConfirm(MANUAL_AXES, "暂停，我要改参数", recorded), { runsRoot: root, logDir: join(root, "logs"), kernelDir: writeStubKernel(root).kernelDir, ctx: {} as never });
     const result = (await (tool as unknown as DshToolLike).execute(
       { action: "start", train_sh: trainSh, run_id: "run-q" },
       sessionExec,
     )) as Record<string, unknown>;
-    expect(recorded.approvals).toHaveLength(1);
-    expect(recorded.approvals[0]).toContain("将要执行：启动真实 GPU 训练");
-    expect(result).toMatchObject({ error: "approval_denied", outcome: "rejected" });
+    expect(recorded.cards).toHaveLength(1);
+    expect(recorded.cards[0]?.detail).toContain("将要执行：启动真实 GPU 训练");
+    expect(recorded.approvals).toHaveLength(0);
+    expect(result).toMatchObject({ started: false, error: "launch_not_confirmed", outcome: "paused" });
   });
 
   it("源码锚：GPU 琥珀卡免再确认分支在位（自动驾驶通报化语义保持）＋train_auto 放行通报块已移除", () => {
     const src = readFileSync(join(repoRoot, "packages", "extensions", "atf-tools", "src", "trainingFace.ts"), "utf8");
-    // 琥珀卡：全自动档免再确认（窗口命中即启动）保持 Q 批语义
-    expect(src).toContain("if (!autoTierStart)");
+    // 琥珀卡：训练自动驾驶与无人值守档免再确认（窗口命中即启动）保持 Q 批语义
+    expect(src).toContain("if (!autoTierStart && !unattendedLaunch)");
     // 裁定 1 乙：train_auto「训练自动放行（免审批）」通报块不再存在
     expect(src).not.toContain("训练自动放行");
-    // danger 卡无条件审批（任何档位）——注释行以「本 danger 卡永远保留人工审批」声明
-    expect(src).toContain("本 danger 卡永远保留人工审批");
+    // 启动确认卡在有人值守的两个档永远保留人工确认（原 danger 审批卡退役）——注释行如实声明
+    expect(src).toContain("有人值守的两个档永远保留人工确认");
+    expect(src).not.toContain("本 danger 卡永远保留人工审批");
     expect(src).toContain("atf_run_training 不进 chainTools");
   });
 });

@@ -63,6 +63,12 @@
     ]
    },
    {
+    "file": "packages/extensions/atf-core/src/trainingRelease.ts",
+    "triggers": [
+     "execFile"
+    ]
+   },
+   {
     "file": "packages/extensions/atf-tools/src/pipelineFace.ts",
     "triggers": [
      "execFile"

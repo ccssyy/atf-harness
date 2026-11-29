@@ -1,23 +1,6 @@
 
 
 
-/** A10 放行凭据稳定语义键（内核 generate_train_launch._release_subject_sha 同构单源）。
- * ＝sha256(canonicalJson({action, run_id, config_core}))：config_core 剥 generated.at
- * 时钟面——字节 sha 对重生成 config 必漂移（发现 13 三弹卡根因）。 */
-const releaseSubjectShaOf = async (configBytes: Buffer): Promise<string> => {
-  const { canonicalDigestHex } = await import("@atf/dsh-atf-core");
-  const config = JSON.parse(configBytes.toString("utf8")) as Record<string, unknown>;
-  const core = JSON.parse(JSON.stringify(config)) as Record<string, unknown>;
-  if (core["generated"] !== null && typeof core["generated"] === "object") {
-    delete (core["generated"] as Record<string, unknown>)["at"];
-  }
-  const output = (core["output"] ?? {}) as Record<string, unknown>;
-  return canonicalDigestHex({
-    action: "training_release",
-    run_id: typeof output["run_name"] === "string" ? output["run_name"] : "",
-    config_core: core,
-  });
-};
 /**
  * 工作区工具面（批 3「创作执行面」§一/§二/§三，DDL 关键路径）——
  * 把既有工作区能力（T0 写 / 受控执行 / skills 读 / G5 后受控启动）包成模型面工具。
@@ -70,7 +53,7 @@ import { startLossIngest } from "@atf/dsh-atf-core";
 import { recordFirstLaunchAt } from "@atf/dsh-atf-core";
 import {
 } from "@atf/dsh-atf-core";
-import { safeScratchPath } from "@atf/dsh-atf-core";
+import { releaseSubjectShaOf, safeScratchPath } from "@atf/dsh-atf-core";
 import {
   KERNEL_ERROR_FACE_CODES,
   kernelErrorEnvelopeCode,

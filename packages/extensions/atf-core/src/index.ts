@@ -289,6 +289,15 @@ export {
   renderTrainingPromptPreviewBlock,
 } from "./trainingPromptPreview.js";
 
+export {
+  iterationConfigCandidates,
+  recordTrainingRelease,
+  releaseSubjectShaOf,
+  type TrainingReleaseDecider,
+  type TrainingReleaseFailure,
+  type TrainingReleaseOutcome,
+} from "./trainingRelease.js";
+
 // ── 清源补齐（2026-11-23）──────────────────────────────────────────
 // 原 src/core/workspace 的 34 个副本已删除，正本全部在此。以下为
 // 整体转出，保证消费方按符号名取用时无遗漏（G2 具名导出曾漏多个）。

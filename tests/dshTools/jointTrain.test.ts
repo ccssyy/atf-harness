@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildJointTrainTool, applyJointOversample, JOINT_OVERSAMPLE_NOTE_FILENAME } from "../../packages/extensions/atf-tools/src/jointTrainFace.js";
+import { writeStubKernel } from "../fixtures/trainingLaunchStub.js";
 import { buildJointTrainMessage, jointSpecIssues, normalizeJointFieldSpec } from "../../packages/extensions/atf-ui/src/jointTrainState.js";
 import { listDocSlots } from "../../packages/extensions/atf-ui/src/docSlots.js";
 
@@ -63,7 +64,7 @@ const makeCtx = () => {
 
 const buildTool = (root: string, ctx: ReturnType<typeof makeCtx>["ctx"], opts: { pipelineCommand?: string } = {}): Tool =>
   buildJointTrainTool(ctx, {
-    runsRoot: root, logDir: root,
+    runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir,
     pipelineCommand: opts.pipelineCommand ?? `node ${MOCK_PIPELINE}`, pipelineTimeoutMs: 30_000,
     registryWorkspaces: [],
   }) as unknown as Tool;
@@ -110,8 +111,8 @@ const seedAssembleArtifacts = (runDir: string, classes: ReadonlyArray<{ doc: str
     rows,
   }, null, 1)}\n`);
   mkdirSync(join(runDir, "launch"), { recursive: true });
-  // DRY_RUN 过关形态＋prelaunch 在场——训练段推进到 base_model 复核（无 iteration-config
-  // 即 model_path_missing 结构化拒——该载荷带 run_id/train_sh，训练直调被证面）
+  // DRY_RUN 过关形态＋prelaunch 在场——训练段推进到训练配置在场检查（无 iteration-config
+  // 即 iteration_config_missing 结构化拒——该载荷带 run_id/train_sh，训练直调被证面）
   writeFileSync(join(runDir, "launch", "train.sh"), "#!/bin/bash\necho 'SHA=pass ADMISSION=pass'\n");
   writeFileSync(join(runDir, "launch", "prelaunch.md"), "# prelaunch\n");
 };
@@ -185,11 +186,11 @@ describe("E8——atf_joint_train 单 run 槽位联合训练（schema 面＋卡�
     expect(argv[argv.indexOf("--stage") + 1]).toBe("training_prep");
     expect(argv).not.toContain("--doc-type");
     expect(argv).not.toContain("--base-model-family");
-    // 训练直调被证（推进到 base_model 复核：无 iteration-config → model_path_missing
+    // 训练直调被证（推进到训练配置在场检查：无 iteration-config → iteration_config_missing
     // 结构化拒——载荷带 run_id/train_sh 双键，证明内部调用收到了联合参数）
     expect(result["started"]).toBe(false);
     const training = result["training"] as Record<string, unknown>;
-    expect(training["error"]).toBe("model_path_missing");
+    expect(training["error"]).toBe("iteration_config_missing");
     expect(training["run_id"]).toBe("n1-run");
     expect(String(training["train_sh"])).toBe(join(runDir, "launch", "train.sh"));
     // 整链恰一张训练启动确认卡（内部段审批与训练 danger 卡由本卡承接——不另出卡）

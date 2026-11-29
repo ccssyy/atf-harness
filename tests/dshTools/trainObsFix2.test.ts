@@ -20,6 +20,7 @@ import { buildEvalTools, buildRunTrainingTool } from "../../packages/extensions/
 import { BridgeManager } from "../../packages/extensions/atf-tools/src/mcpToolFace.js";
 import { evalOrchSessionBase, resolveLaunchSessionName, trainingSessionBase } from "@atf/dsh-atf-core";
 import { tmuxTestOk } from "../fixtures/tmuxTestSocket.js";
+import { launchConfirmCtx, writeStubKernel } from "../fixtures/trainingLaunchStub.js";
 
 process.env["ATF_GPU_POLL_MS"] = "0";
 process.env["ATF_TRAIN_STARTUP_PROBE_MS"] = "3000";
@@ -96,7 +97,7 @@ describe("批㊶-TRAIN-OBS-FIX2 T1：atf_run_training 成功路径绑定", () =>
     const root = tempRoot();
     const trainSh = writeLongRunningTrainSh(root);
     const bind = bindSpy();
-    const tool = buildRunTrainingTool(approvalCtx("allowed-once"), { runsRoot: root, logDir: root, ctx: approvalCtx("allowed-once"), bindRun: bind.bindRun }) as unknown as Tool;
+    const tool = buildRunTrainingTool(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx(), bindRun: bind.bindRun }) as unknown as Tool;
     try {
       const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
       expect(result.started).toBe(true);
@@ -109,7 +110,7 @@ describe("批㊶-TRAIN-OBS-FIX2 T1：atf_run_training 成功路径绑定", () =>
   it("fail-open：bindRun 拒绝 → started:true 不受扰（容错沿 appendBinding 语义，不阻塞主流程）", async () => {
     const root = tempRoot();
     const trainSh = writeLongRunningTrainSh(root, 39_042);
-    const tool = buildRunTrainingTool(approvalCtx("allowed-once"), { runsRoot: root, logDir: root, ctx: approvalCtx("allowed-once"), bindRun: async () => { throw new Error("账本盘满"); } }) as unknown as Tool;
+    const tool = buildRunTrainingTool(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx(), bindRun: async () => { throw new Error("账本盘满"); } }) as unknown as Tool;
     try {
       const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
       expect(result.started).toBe(true);
@@ -121,7 +122,7 @@ describe("批㊶-TRAIN-OBS-FIX2 T1：atf_run_training 成功路径绑定", () =>
   it("缺省装配（bindRun 缺席）→ 启动成功零绑定调用（测试/无桥形态零回归）", async () => {
     const root = tempRoot();
     const trainSh = writeLongRunningTrainSh(root, 39_043);
-    const tool = buildRunTrainingTool(approvalCtx("allowed-once"), { runsRoot: root, logDir: root, ctx: approvalCtx("allowed-once") }) as unknown as Tool;
+    const tool = buildRunTrainingTool(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx() }) as unknown as Tool;
     try {
       const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
       expect(result.started).toBe(true);
@@ -141,7 +142,7 @@ describe("批㊶-TRAIN-OBS-FIX2 T1：atf_run_training 成功路径绑定", () =>
     mkdirSync(join(root, "r1", "prep"), { recursive: true });
     writeFileSync(join(root, "r1", "prep", "iteration-config.json"), `${JSON.stringify({ base_model: { path: modelDir } }, null, 1)}\n`);
     const bind = bindSpy();
-    const tool = buildRunTrainingTool(approvalCtx("allowed-once"), { runsRoot: root, logDir: root, ctx: approvalCtx("allowed-once"), bindRun: bind.bindRun }) as unknown as Tool;
+    const tool = buildRunTrainingTool(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx(), bindRun: bind.bindRun }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
     expect(result.started).toBe(false);
     expect(bind.calls).toEqual([]);
@@ -150,7 +151,7 @@ describe("批㊶-TRAIN-OBS-FIX2 T1：atf_run_training 成功路径绑定", () =>
   it("status 查询 → 不触发内核侧绑定（bridge bind 只在 start 产生路径；N-5 harness 侧绑定原样）", async () => {
     const root = tempRoot();
     const bind = bindSpy();
-    const tool = buildRunTrainingTool(noApproval, { runsRoot: root, logDir: root, ctx: noApproval, bindRun: bind.bindRun }) as unknown as Tool;
+    const tool = buildRunTrainingTool(noApproval, { runsRoot: root, logDir: root, kernelDir: "/tmp/x", ctx: noApproval, bindRun: bind.bindRun }) as unknown as Tool;
     const result = await tool.execute({ action: "status", train_sh: join(root, "train.sh"), run_id: "r1" }, fakeExec);
     expect(result.action).toBe("status");
     expect(bind.calls).toEqual([]);

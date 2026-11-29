@@ -21,8 +21,7 @@
  *   builder --seed——如实注记不冒充内核 plan 字段）。
  * - 训练直调＝buildRunTrainingTool 的 execute 原样执行（DRY_RUN 校验/prelaunch 检查/
  *   端口预检/GPU 排队/双启请示/探活进料全链零复制）；train_sh＝本 run assemble 产物
- *   launch/train.sh（不再是调用参数）；内部 danger 卡由本卡承接（旧语义——内部审批面
- *   仅对 toolName=atf_run_training 应答 allowed-once）。
+ *   launch/train.sh（不再是调用参数）；内部段审批与启动确认卡由本卡承接（见 innerCtx）。
  * - run 落点单源＝resolvePipelineRunDir（与 atf_pipeline_stage 同一决定者：canonical
  *   <wp>/workspace/runs/<run_id> 在场即用，否则 legacy <wp>/runs/<run_id>；软链拒）；
  *   workspace_path 必填（E3 同裁——内核贯通 workspace 根，不做 env 隐式缺省）。
@@ -109,6 +108,8 @@ export const applyJointOversample = (
 export interface JointTrainToolsConfig {
   runsRoot: string;
   logDir: string;
+  /** 内核仓根（透传给「启动训练」执行函数——登记放行记录的命令所在）。 */
+  kernelDir: string;
   /** 段命令（atf_pipeline_stage 装配面同源注入——assemble 直调执行面）。 */
   pipelineCommand: string;
   pipelineTimeoutMs: number;
@@ -392,21 +393,44 @@ export const buildJointTrainTool = (ctx: { get(service: string): unknown }, cfg:
 
       // ── ③ 装配：atf_pipeline_stage 执行函数直调（assemble=true——argv/审批/摘要/
       //    事实轨/绑定全在 pipelineFace 单源；内部段审批由本卡承接）──
-      // 一张卡语义（E8 §三.2）：内部段的审批由本卡承接——内部审批面对 toolName∈
-      // {atf_pipeline_stage, atf_run_training} 的请求应答 allowed-once；其余服务原样
-      // 透传真实 ctx（user-questions 双启请示等非审批闸零触碰——该卡照常真人应答）。
+      // 一张卡语义（E8 §三.2）：内部段的审批与训练启动确认卡由本卡承接——内部审批面对
+      // toolName∈{atf_pipeline_stage, atf_run_training} 的请求应答 allowed-once；「启动训练」
+      // 的启动确认卡（问题 id 以 launch-confirm- 起头）直接应答「确认启动」（本卡已出过
+      // 一张确认卡，不弹第二张）；其余服务原样透传真实 ctx（user-questions 双启请示等
+      // 非审批闸零触碰——该卡照常真人应答）。
       const realGet = (service: string): unknown => ctx.get(service);
       const innerCtx: { get(service: string): unknown } = {
         get: (service: string) => {
-          if (service !== "approval") return realGet(service);
-          const real = realGet("approval") as ApprovalFace | undefined;
-          if (real === undefined || typeof real.request !== "function") return undefined;
-          return {
-            request: async (req: { toolName: string }) =>
-              req.toolName === "atf_pipeline_stage" || req.toolName === "atf_run_training"
-                ? "allowed-once"
-                : await real.request(req as never),
-          };
+          if (service === "approval") {
+            const real = realGet("approval") as ApprovalFace | undefined;
+            if (real === undefined || typeof real.request !== "function") return undefined;
+            return {
+              request: async (req: { toolName: string }) =>
+                req.toolName === "atf_pipeline_stage" || req.toolName === "atf_run_training"
+                  ? "allowed-once"
+                  : await real.request(req as never),
+            };
+          }
+          if (service === "userQuestions") {
+            const real = realGet("userQuestions") as FormAskService | undefined;
+            if (real === undefined || typeof real.ask !== "function") return undefined;
+            const isLaunchConfirm = (question: { id: string }): boolean => question.id.startsWith("launch-confirm-");
+            return {
+              ask: async (request: Parameters<FormAskService["ask"]>[0]) => {
+                const passthrough = request.questions.filter((question) => !isLaunchConfirm(question));
+                const answers = passthrough.length > 0
+                  ? (await real.ask({ ...request, questions: passthrough })).answers
+                  : [];
+                return {
+                  answers: [
+                    ...request.questions.filter(isLaunchConfirm).map((question) => ({ id: question.id, selected: ["确认启动"], custom: "" })),
+                    ...answers,
+                  ],
+                };
+              },
+            };
+          }
+          return realGet(service);
         },
       };
       const innerPipeline = buildPipelineTool(innerCtx, cfg.pipelineCommand, cfg.pipelineTimeoutMs) as {
@@ -485,6 +509,7 @@ export const buildJointTrainTool = (ctx: { get(service: string): unknown }, cfg:
       const trainCfg: TrainingToolsConfig = {
         runsRoot: cfg.runsRoot,
         logDir: cfg.logDir,
+        kernelDir: cfg.kernelDir,
         ctx: innerCtx,
         ...(cfg.models !== undefined ? { models: cfg.models } : {}),
         ...(cfg.bindRun !== undefined ? { bindRun: cfg.bindRun } : {}),

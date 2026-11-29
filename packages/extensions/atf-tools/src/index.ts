@@ -257,12 +257,12 @@ export async function apply(ctx: any, config: AtfToolsConfig): Promise<void> {
   // 两档只改呈现：非完全授权弹选项卡、完全授权一行汇报＋落 analysis/attachments-report.md）
   ctx.tools.register(buildAttachmentsTool(ctx, { kernelDir: config.kernelDir, timeoutMs: 120_000 }));
   console.log("[atf-tools] atf_attachments_assembly 已挂载");
-  const trainCfg: TrainingToolsConfig = { runsRoot: config.runsRoot, logDir: config.logDir, ctx, models: { root: modelInventory.root, names: modelInventory.models }, bindRun: (runId) => manager.bindRun(runId) };
+  const trainCfg: TrainingToolsConfig = { runsRoot: config.runsRoot, logDir: config.logDir, kernelDir: config.kernelDir, ctx, models: { root: modelInventory.root, names: modelInventory.models }, bindRun: (runId) => manager.bindRun(runId) };
   ctx.tools.register(buildRunTrainingTool(ctx, trainCfg));
   // E8（第二批重写）：单 run 槽位联合训练入口（唯一训练入口的多类面——槽位装配经
   // atf_pipeline_stage 执行函数直调〔assemble=true〕，训练直调 atf_run_training 执行函数，
   // 不出现 A/B 入口）。pipelineCommand 与段工具同源注入（零第二套段调用面）。
-  ctx.tools.register(buildJointTrainTool(ctx, { runsRoot: config.runsRoot, logDir: config.logDir, pipelineCommand, pipelineTimeoutMs: config.pipelineTimeoutMs, models: { root: modelInventory.root, names: modelInventory.models }, bindRun: (runId) => manager.bindRun(runId) }));
+  ctx.tools.register(buildJointTrainTool(ctx, { runsRoot: config.runsRoot, logDir: config.logDir, kernelDir: config.kernelDir, pipelineCommand, pipelineTimeoutMs: config.pipelineTimeoutMs, models: { root: modelInventory.root, names: modelInventory.models }, bindRun: (runId) => manager.bindRun(runId) }));
   for (const tool of buildEvalTools(ctx, { runsRoot: config.runsRoot, logDir: config.logDir, kernelDir: config.kernelDir, bindRun: (runId) => manager.bindRun(runId) })) ctx.tools.register(tool);
   ctx.tools.register(buildPublishModelTool(ctx, { runsRoot: config.runsRoot }));
   ctx.tools.register(buildRecordsQueryTool(ctx, { runsRoot: config.runsRoot, currentRunWorkspace: () => process.env["ATF_BASH_RUN_WORKSPACE"] ?? null }));

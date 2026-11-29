@@ -2,8 +2,9 @@
  * P0 最小版（work/20261126-p0-minimal）对抗用例——高危修复三条＋两处顺手小改。
  *
  * 覆盖面（用例名以条款号起头，对应任务书 M-C1 至 M-C10）：
- *   M-C1/M-C6 审批前不执行模型指定脚本（atf_run_training 直调＋atf_joint_train 直调两入口）；
- *   M-C2      审批同意后 DRY_RUN 校验不过＝不启动＋回执改法；
+ *   M-C1/M-C6 确认前不执行模型指定脚本（atf_run_training 直调＋atf_joint_train 直调两入口；
+ *             2026-11-29 起启动训练的确认走确认卡，原宿主审批卡退役）；
+ *   M-C2      确认启动后 DRY_RUN 校验不过＝不启动＋回执改法；
  *   M-C3/M-C4 确认卡通道故障不放行／正常路径（atf_launch_execute）；
  *   M-C5/M-C9 预检缺省桥命令＝atfCommand 成文命令串（单源 mcpInvocation）；
  *   M-C8      train_sh 路径校验（相对拒；run 树外拒）；
@@ -20,6 +21,7 @@ import { runBootPreflight } from "../../src/core/workspace/bootPreflight.js";
 import { mcpInvocation } from "../../src/mcp/atfCommand.js";
 import { resolveLaunchSessionName, trainingSessionBase, TOOL_DEFINITIONS, rpcMethodFor } from "@atf/dsh-atf-core";
 import { tmuxTestOk } from "../fixtures/tmuxTestSocket.js";
+import { launchConfirmCtx, writeStubKernel } from "../fixtures/trainingLaunchStub.js";
 
 // 批㊶-K：GPU 排队编排直启旁路（测试不等待真实 GPU 窗口——与 trainingFace.test.ts 同款）
 process.env["ATF_GPU_POLL_MS"] = "0";
@@ -77,48 +79,47 @@ const seedModelFixture = (root: string): void => {
   );
 };
 
-const approvalCtx = (onAsk: () => void, outcome = "allowed-once") => ({
-  get: (service: string) => (service === "approval" ? { request: async () => { onAsk(); return outcome; } } : undefined),
-});
+/** 有人值守：对启动确认卡应答「确认启动」的 ctx（onAsk 在应答时回调——取当时的现场）。 */
+const confirmCtx = (onAsk: () => void) => launchConfirmCtx({ onAsk });
 
 describe("P0 最小版——训练启动（审批前不执行；校验挪审批后；路径校验）", () => {
-  it("M-C1 审批应答前标记文件不存在", async () => {
+  it("M-C1 确认应答前标记文件不存在", async () => {
     const root = tempRoot();
     const { trainSh, marker } = writeMarkerTrainSh(root);
     seedModelFixture(root);
     let markerAtApproval: boolean | null = null;
-    const ctx = approvalCtx(() => { markerAtApproval = existsSync(marker); });
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, ctx }) as unknown as Tool;
+    const ctx = confirmCtx(() => { markerAtApproval = existsSync(marker); });
+    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
     expect(result["started"]).toBe(false);   // 脚本无 ADMISSION=pass——审批后的校验不过＝不启动
-    expect(markerAtApproval).toBe(false);    // 审批应答时脚本从未被执行（SEC-1）
+    expect(markerAtApproval).toBe(false);    // 确认应答时脚本从未被执行（SEC-1）
   });
 
-  it("M-C6 校验挪到审批后：审批应答前执行计数为零，审批后恰一次且带 DRY_RUN=1", async () => {
+  it("M-C6 校验挪到确认后：确认应答前执行计数为零，确认后恰一次且带 DRY_RUN=1", async () => {
     const root = tempRoot();
     const { trainSh, log } = writeCountingTrainSh(root, true);
     seedModelFixture(root);
     let runsAtApproval: number | null = null;
-    const ctx = approvalCtx(() => {
+    const ctx = confirmCtx(() => {
       runsAtApproval = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((line) => line !== "").length : 0;
     });
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, ctx }) as unknown as Tool;
+    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
     expect(result["started"]).toBe(false);
-    expect(runsAtApproval).toBe(0);  // 审批应答前零次执行
-    // 审批后恰一次执行，且该遍带 DRY_RUN=1（日志恰一行 "1"）
+    expect(runsAtApproval).toBe(0);  // 确认应答前零次执行
+    // 确认后恰一次执行，且该遍带 DRY_RUN=1（日志恰一行 "1"）
     expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["1"]);
   });
 
-  it("M-C2 审批同意后 DRY_RUN 校验不过＝不启动，回执说明原因并给两条改法", async () => {
+  it("M-C2 确认启动后 DRY_RUN 校验不过＝不启动，回执说明原因并给两条改法", async () => {
     const root = tempRoot();
     const { trainSh } = writeMarkerTrainSh(root, { dryFail: true });
     seedModelFixture(root);
     let approvals = 0;
-    const ctx = approvalCtx(() => { approvals += 1; });
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, ctx }) as unknown as Tool;
+    const ctx = confirmCtx(() => { approvals += 1; });
+    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
-    expect(approvals).toBe(1);               // 校验发生在审批之后（审批先消耗）
+    expect(approvals).toBe(1);               // 校验发生在确认之后（确认卡先出）
     expect(result["started"]).toBe(false);   // 校验不过＝不启动
     const text = `${String(result["error"] ?? "")}${String(result["reason"] ?? "")}${String(result["note"] ?? "")}`;
     expect(text).toContain("未启动");
@@ -132,15 +133,15 @@ describe("P0 最小版——训练启动（审批前不执行；校验挪审批�
     const root = tempRoot();
     seedModelFixture(root);
     let approvals = 0;
-    const ctx = approvalCtx(() => { approvals += 1; });
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, ctx }) as unknown as Tool;
+    const ctx = confirmCtx(() => { approvals += 1; });
+    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: "train.sh", run_id: "r1" }, fakeExec);
     expect(result["started"]).toBe(false);
     const text = `${String(result["error"] ?? "")}${String(result["note"] ?? "")}`;
     expect(text).toContain("绝对路径");
     expect(text).toContain("run 树");
     expect(text).toContain("改法");
-    expect(approvals).toBe(0); // 路径校验在审批之前——零审批消耗
+    expect(approvals).toBe(0); // 路径校验在确认之前——零确认消耗
   });
 
   it("M-C8 run 树外绝对路径被拒且不执行脚本", async () => {
@@ -150,8 +151,8 @@ describe("P0 最小版——训练启动（审批前不执行；校验挪审批�
     const marker = join(outside, "outside-marker.txt");
     writeFileSync(outsideSh, `#!/bin/bash\necho executed > '${marker}'\nexit 0\n`);
     seedModelFixture(root);
-    const ctx = approvalCtx(() => undefined);
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, ctx }) as unknown as Tool;
+    const ctx = confirmCtx(() => undefined);
+    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: outsideSh, run_id: "r1" }, fakeExec);
     expect(result["started"]).toBe(false);
     expect(existsSync(marker)).toBe(false); // 未执行（审批前不碰模型指定的脚本）
@@ -170,12 +171,12 @@ describe("P0 最小版——训练启动（审批前不执行；校验挪审批�
     symlinkSync(outsideSh, linkSh);
     seedModelFixture(root);
     let approvals = 0;
-    const ctx = approvalCtx(() => { approvals += 1; });
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, ctx }) as unknown as Tool;
+    const ctx = confirmCtx(() => { approvals += 1; });
+    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: linkSh, run_id: "r1" }, fakeExec);
     expect(result["started"]).toBe(false);
     expect(result["error"]).toBe("run_tree_escape"); // 字面路径在树内、真实路径在树外——按真实路径拒
-    expect(approvals).toBe(0); // 路径校验在审批之前——零审批消耗
+    expect(approvals).toBe(0); // 路径校验在确认之前——零确认消耗
   });
 });
 
@@ -320,7 +321,7 @@ describe("P0 最小版——联合训练入口（同一执行体）", () => {
 
   const buildJointTool = (root: string, ctx: { get(service: string): unknown }): Tool =>
     buildJointTrainTool(ctx, {
-      runsRoot: root, logDir: root,
+      runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir,
       pipelineCommand: `node ${MOCK_PIPELINE}`, pipelineTimeoutMs: 30_000,
       registryWorkspaces: [],
     }) as unknown as Tool;

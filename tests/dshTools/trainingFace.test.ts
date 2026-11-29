@@ -32,6 +32,7 @@ import { tmuxTestOk } from "../fixtures/tmuxTestSocket.js";
 // D112 训练互斥守卫：真训练在跑时本文件杀伤面 describe 逐用例 skip（探测式训练锁，
 // 语义见 tests/fixtures/trainingLock.ts 头注——B7 缺陷⑪收口）
 import { guardTrainingLock } from "../fixtures/trainingLock.js";
+import { launchConfirmCtx, writeStubKernel } from "../fixtures/trainingLaunchStub.js";
 
 const repoRoot = "/data/sam/ATF-Harness";
 // 批㊶-K：GPU 排队编排直启旁路（测试不等待真实 GPU 窗口）
@@ -49,7 +50,6 @@ afterEach(() => {
 });
 
 const noApproval = { get: () => undefined };
-const approvalCtx = (outcome: string) => ({ get: (s: string) => (s === "approval" ? { request: async () => outcome } : undefined) });
 const fakeExec = { callId: "t" };
 type Tool = { name: string; execute: (args: unknown, exec: unknown) => Promise<Record<string, unknown>> };
 
@@ -107,38 +107,37 @@ const holdPort = (port: number): Promise<net.Server> =>
 
 describe("atf_run_training（danger 必确认＋DRY_RUN 校验门＋status 枚举）", () => {
   beforeEach((ctx) => guardTrainingLock(ctx));
-  it("start：无审批服务 → 结构化拒绝（danger fail-closed，不启动）", async () => {
+  it("start：无提问服务（确认卡通道缺席）→ 结构化拒绝（fail-closed，不启动）", async () => {
     const root = tempRoot();
     const trainSh = writeMockTrainSh(root);
-    const tool = buildRunTrainingTool(noApproval, { runsRoot: root, logDir: root, ctx: noApproval }) as unknown as Tool;
+    const tool = buildRunTrainingTool(noApproval, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: noApproval }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
-    expect(result).toMatchObject({ error: "approval_denied", outcome: "unavailable" });
+    expect(result).toMatchObject({ started: false, error: "launch_not_confirmed", outcome: "unavailable" });
     expect(tmuxAbsent(launchName())).toBe(true);
   });
 
-  it("start：审批放行 + DRY_RUN 失败 → 如实拒启动（校验门；P0 起校验在审批之后——审批先被消耗），不进 tmux", async () => {
+  it("start：确认启动 + DRY_RUN 失败 → 如实拒启动（校验门；P0 起校验在确认之后——确认卡先出），不进 tmux", async () => {
     const root = tempRoot();
     const trainSh = writeMockTrainSh(root, false);
     let approvals = 0;
-    const countingCtx = { get: (s: string) => (s === "approval" ? { request: async () => { approvals += 1; return "allowed-once"; } } : undefined) };
-    const tool = buildRunTrainingTool(countingCtx, { runsRoot: root, logDir: root, ctx: countingCtx }) as unknown as Tool;
+    const countingCtx = launchConfirmCtx({ onAsk: () => { approvals += 1; } });
+    const tool = buildRunTrainingTool(countingCtx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: countingCtx }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
-    expect(approvals).toBe(1); // 校验发生在审批之后（owner 2026-11-24：审批前不执行模型指定脚本）
+    expect(approvals).toBe(1); // 校验发生在确认之后（owner 2026-11-24：确认前不执行模型指定脚本）
     expect(result.started).toBe(false);
     expect(String(result.dry_stdout_head)).toContain("admission broken");
   });
 
-  it("start：prelaunch 报告缺失 → prelaunch_report_missing 拒绝（prepare SKILL.md:84 确认制；不进审批不进 tmux）", async () => {
+  it("start：prelaunch 报告缺失 → prelaunch_report_missing 拒绝（prepare SKILL.md:84 确认制；不进确认不进 tmux）", async () => {
     const root = tempRoot();
     const trainSh = writeMockTrainSh(root, true);
     rmSync(join(root, "prelaunch-report.md"));
     let calls = 0;
-    const ctx = { get: (s: string) => (s === "approval" ? { request: async () => { calls += 1; return "allowed-once"; } } : undefined) };
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, ctx }) as unknown as Tool;
+    const ctx = launchConfirmCtx({ onAsk: () => { calls += 1; } });
+    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
     expect(result.started).toBe(false);
     expect(result.error).toBe("prelaunch_report_missing");
-    expect(String(result.note)).toContain("atf_launch_execute");
     expect(calls).toBe(0);
     expect(tmuxAbsent(launchName())).toBe(true);
   });
@@ -146,10 +145,10 @@ describe("atf_run_training（danger 必确认＋DRY_RUN 校验门＋status 枚�
   it("start：prelaunch 报告在场（显式路径或 train.sh 同目录 prelaunch*）→ 通过在场检查继续后续链", async () => {
     const root = tempRoot();
     const trainSh = writeLongRunningTrainSh(root); // 夹具自带 prelaunch-report.md（在场）；长驻供探活 feed_ok
-    const tool = buildRunTrainingTool(approvalCtx("allowed-once"), { runsRoot: root, logDir: root, ctx: approvalCtx("allowed-once") }) as unknown as Tool;
+    const tool = buildRunTrainingTool(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx() }) as unknown as Tool;
     try {
       const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
-      expect(result.started).toBe(true); // 在场检查过后走完端口预检＋danger 放行＋探活
+      expect(result.started).toBe(true); // 在场检查过后走完端口预检＋确认卡确认＋登记放行＋探活
       expect(String(result.note)).toContain("探活");
     } finally {
       tmuxTestOk(`kill-session -t ${launchName()}`);
@@ -164,10 +163,10 @@ describe("atf_run_training（danger 必确认＋DRY_RUN 校验门＋status 枚�
     expect(findPrelaunchReport(root)).toContain("prelaunch-report.md");
   });
 
-  it("start：审批放行 + DRY_RUN 过 → tmux 常驻启动＋返回启动凭据（mock 秒退脚本）", async () => {
+  it("start：确认启动 + DRY_RUN 过 → tmux 常驻启动＋返回启动凭据（mock 秒退脚本）", async () => {
     const root = tempRoot();
     const trainSh = writeLongRunningTrainSh(root);
-    const tool = buildRunTrainingTool(approvalCtx("allowed-once"), { runsRoot: root, logDir: root, ctx: approvalCtx("allowed-once") }) as unknown as Tool;
+    const tool = buildRunTrainingTool(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx() }) as unknown as Tool;
     try {
       const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
       expect(result.started).toBe(true);
@@ -183,7 +182,7 @@ describe("atf_run_training（danger 必确认＋DRY_RUN 校验门＋status 枚�
   it("start：秒退脚本 → 探活判 dead → started:false＋startup_failed（段2 终结 started:true 假成功——VERIFY 3 构造）", async () => {
     const root = tempRoot();
     const trainSh = writeMockTrainSh(root, true); // 秒退（exit 0 但进程退出）
-    const tool = buildRunTrainingTool(approvalCtx("allowed-once"), { runsRoot: root, logDir: root, ctx: approvalCtx("allowed-once") }) as unknown as Tool;
+    const tool = buildRunTrainingTool(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx() }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
     expect(result.started).toBe(false);
     expect(result.error).toBe("startup_failed");
@@ -192,11 +191,13 @@ describe("atf_run_training（danger 必确认＋DRY_RUN 校验门＋status 枚�
 
   // —— 批㊶-P1 S3：同 run_id 双启串行闸（防御纵深——请示是一等工具，不静默双启不静默清场）——
 
-  /** userQuestions 假件（form 卡应答——selected 逐条 key=value，与 confirmFace 同回传面）。 */
+  /** userQuestions 假件（form 卡应答——selected 逐条 key=value，与 confirmFace 同回传面）。
+   *  启动确认卡（问题 id 以 launch-confirm- 起头）固定应答「确认启动」；其余问题（双启请示）按 answer() 应答。 */
   const askCtx = (answer: () => string | { code: string }, withApproval = true) => ({
     get: (s: string) => {
       if (s === "userQuestions") {
         return { ask: async ({ questions }: { questions: ReadonlyArray<{ id: string }> }) => {
+          if (questions[0]?.id.startsWith("launch-confirm-")) return { answers: [{ id: questions[0].id, selected: ["确认启动"] }] };
           const a = answer();
           if (typeof a !== "string") throw Object.assign(new Error("ask cancelled"), { code: a.code });
           return { answers: [{ id: questions[0]?.id ?? "", selected: [a] }] };
@@ -207,17 +208,17 @@ describe("atf_run_training（danger 必确认＋DRY_RUN 校验门＋status 枚�
   });
   const seedLiveSession = (): void => { tmuxTestOk(`new-session -d -s ${launchName()} "sleep 120"`); };
 
-  it("start：同 run_id 会话已在场＋请示通道缺失 → double_launch_not_confirmed fail-closed（不清场不双启）", async () => {
+  it("start：同 run_id 会话已在场＋请示卡应答失败 → double_launch_not_confirmed fail-closed（不清场不双启）", async () => {
     const root = tempRoot();
     const trainSh = writeLongRunningTrainSh(root);
     seedLiveSession();
     try {
-      // approval 在而 userQuestions 缺——请示不可用即拒绝（fail-closed，不静默重启）
-      const tool = buildRunTrainingTool(approvalCtx("allowed-once"), { runsRoot: root, logDir: root, ctx: approvalCtx("allowed-once") }) as unknown as Tool;
+      // 确认卡与双启请示走同一条提问通道——通道缺席在确认卡处就被拦；这里让请示卡应答失败
+      const tool = buildRunTrainingTool(askCtx(() => ({ code: "ASK_BROKEN" })), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: askCtx(() => ({ code: "ASK_BROKEN" })) }) as unknown as Tool;
       const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
       expect(result.started).toBe(false);
       expect(result.error).toBe("double_launch_not_confirmed");
-      expect(result.outcome).toBe("user_questions_unavailable");
+      expect(result.outcome).toBe("ask_failed");
       expect(result.tmux).toBe(launchName());
       // 旧会话原样在场（未 kill——不静默清场）
       expect(tmuxAbsent(launchName())).toBe(false);
@@ -232,7 +233,7 @@ describe("atf_run_training（danger 必确认＋DRY_RUN 校验门＋status 枚�
     seedLiveSession();
     try {
       const ctx = askCtx(() => "proceed=no");
-      const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, ctx }) as unknown as Tool;
+      const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
       const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
       expect(result.started).toBe(false);
       expect(result.error).toBe("double_launch_not_confirmed");
@@ -249,7 +250,7 @@ describe("atf_run_training（danger 必确认＋DRY_RUN 校验门＋status 枚�
     seedLiveSession();
     try {
       const ctx = askCtx(() => ({ code: "ASK_CANCELLED" }));
-      const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, ctx }) as unknown as Tool;
+      const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
       const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
       expect(result.started).toBe(false);
       expect(result.outcome).toBe("cancelled");
@@ -265,7 +266,7 @@ describe("atf_run_training（danger 必确认＋DRY_RUN 校验门＋status 枚�
     seedLiveSession();
     try {
       const ctx = askCtx(() => "proceed=yes");
-      const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, ctx }) as unknown as Tool;
+      const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
       const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
       expect(result.started).toBe(true); // 请示放行→kill 旧→新会话探活 feed_ok
       expect(result.tmux).toBe(launchName());
@@ -282,9 +283,9 @@ describe("atf_run_training（danger 必确认＋DRY_RUN 校验门＋status 枚�
     seedRunModelFixture(root, "r2");
     // 两工具实例各自 logDir（tee 目标/轮转互不干扰）；start 链前置跑一遍非 DRY_RUN 夹具
     // （≈20s/次）——两会话寿命各≈20s，串行二连发会等首会话自然消亡，故并发起停。
-    const ctx = approvalCtx("allowed-once");
-    const tool1 = buildRunTrainingTool(ctx, { runsRoot: root, logDir: join(root, "logs-r1"), ctx }) as unknown as Tool;
-    const tool2 = buildRunTrainingTool(ctx, { runsRoot: root, logDir: join(root, "logs-r2"), ctx }) as unknown as Tool;
+    const ctx = launchConfirmCtx();
+    const tool1 = buildRunTrainingTool(ctx, { runsRoot: root, logDir: join(root, "logs-r1"), kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
+    const tool2 = buildRunTrainingTool(ctx, { runsRoot: root, logDir: join(root, "logs-r2"), kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
     try {
       const [r1, r2] = await Promise.all([
         tool1.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec),
@@ -318,7 +319,7 @@ describe("atf_run_training（danger 必确认＋DRY_RUN 校验门＋status 枚�
     const ckpt = join(root, "r1", "training", "checkpoint-30");
     mkdirSync(ckpt, { recursive: true });
     writeFileSync(join(ckpt, "adapter_model.safetensors"), "x");
-    const tool = buildRunTrainingTool(noApproval, { runsRoot: root, logDir: root, ctx: noApproval }) as unknown as Tool;
+    const tool = buildRunTrainingTool(noApproval, { runsRoot: root, logDir: root, kernelDir: "/tmp/x", ctx: noApproval }) as unknown as Tool;
     const result = await tool.execute({ action: "status", train_sh: join(root, "x.sh"), run_id: "r1" }, fakeExec);
     expect(result.ckpts as string[]).toEqual(["checkpoint-30"]);
     expect(String(result.latest_ckpt)).toContain("checkpoint-30");
@@ -342,7 +343,7 @@ describe("atf_run_training（danger 必确认＋DRY_RUN 校验门＋status 枚�
       JSON.stringify({ mode: "stage", run_id: "r-task", stage: "style_split", stages: { "style_split:pl": "ok" }, exit_code: 0 }), "utf8");
     mkdirSync(join(runDir, "launch"), { recursive: true });
     writeFileSync(join(runDir, "launch", "train.sh"), "#!/bin/bash\n");
-    const tool = buildRunTrainingTool(noApproval, { runsRoot: root, logDir: root, ctx: noApproval }) as unknown as Tool & { output: { render: (args: unknown, value: unknown) => Array<{ type: string; text: string }> } };
+    const tool = buildRunTrainingTool(noApproval, { runsRoot: root, logDir: root, kernelDir: "/tmp/x", ctx: noApproval }) as unknown as Tool & { output: { render: (args: unknown, value: unknown) => Array<{ type: string; text: string }> } };
     const result = await tool.execute({ action: "status", train_sh: join(root, "x.sh"), run_id: "r-task" }, fakeExec);
     const segments = result.segments as Array<{ key: string; status: string }>;
     // D264/ADR-0021：段灯全生命周期＝管线 9 段+snapshot+训练后 4 段（training_run/
@@ -852,25 +853,25 @@ describe("批⑳dot3 修复 3——训练启动端口预检（撞前知道）", 
     expect(foreign).toContain("非训练进程，不自动清理");
   });
 
-  it("start：端口被非训练进程占用 → fail-closed 结构化拒绝（不进审批、不进 tmux）", async () => {
+  it("start：端口被非训练进程占用 → fail-closed 结构化拒绝（不进确认、不进 tmux）", async () => {
     const root = tempRoot();
     const trainSh = writeMockTrainSh(root, true, 39313);
     const srv = await holdPort(39313);
     try {
       let approvalCalls = 0;
-      const countingCtx = { get: (s: string) => (s === "approval" ? { request: async () => { approvalCalls += 1; return "allowed-once"; } } : undefined) };
-      const tool = buildRunTrainingTool(countingCtx, { runsRoot: root, logDir: root, ctx: countingCtx }) as unknown as Tool;
+      const countingCtx = launchConfirmCtx({ onAsk: () => { approvalCalls += 1; } });
+      const tool = buildRunTrainingTool(countingCtx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: countingCtx }) as unknown as Tool;
       const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
       expect(result.error).toBe("port_occupied_non_residue");
       expect(result.port).toBe(39313);
-      expect(approvalCalls).toBe(0); // 根因上卡面前不消耗审批
+      expect(approvalCalls).toBe(0); // 根因上卡面前不消耗确认
       expect(tmuxAbsent(launchName())).toBe(true);
     } finally {
       srv.close();
     }
   });
 
-  it("start：端口被疑似残留占用 → danger 卡呈现根因 → [确认清理并重试] → 清理后成功启动（全链）", async () => {
+  it("start：端口被疑似残留占用 → 确认卡上呈现根因 → [确认清理并重试] → 清理后成功启动（全链）", async () => {
     const root = tempRoot();
     const trainSh = writeLongRunningTrainSh(root, 39314);
     // 残留态占用者：脚本文件名含 torchrun（cmdline 特征命中 TRAINING_RESIDUE_PATTERN）
@@ -882,8 +883,11 @@ describe("批⑳dot3 修复 3——训练启动端口预检（撞前知道）", 
     await new Promise((r) => setTimeout(r, 600)); // 等 stub 绑定
     try {
       expect((await probePortOccupant(39314))?.residueLike).toBe(true);
-      const tool = buildRunTrainingTool(approvalCtx("allowed-once"), { runsRoot: root, logDir: root, ctx: approvalCtx("allowed-once") }) as unknown as Tool;
+      let cardDetail = "";
+      const ctx = launchConfirmCtx({ onAsk: (questions) => { cardDetail = String(questions[0]?.detail ?? ""); } });
+      const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
       const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
+      expect(cardDetail).toContain("[确认清理并重试]"); // 端口冲突附注续在确认卡正文后面
       expect(result.started).toBe(true); // 清理后长驻夹具过探活（批㊶Q增补三 段2）
       await Promise.race([stubExited, new Promise((r) => setTimeout(r, 2000))]);
       expect(stub.exitCode !== null || stub.signalCode !== null).toBe(true); // 占用者已被清理
@@ -1059,31 +1063,34 @@ describe("批㊶Q增补三 段2——启动探活 probeTrainingStartup（注入�
 
 describe("批㊶R前置——防线③ start 面复核接线（审批前秒拒＋清单回流）", () => {
   beforeEach((ctx) => guardTrainingLock(ctx));
-  it("qwen3_vl 家族名误填 → started:false＋model_path_missing＋models 清单（不进审批不进 tmux）", async () => {
+  it("qwen3_vl 家族名误填 → started:false＋model_path_missing＋models 清单（不进确认不进 tmux）", async () => {
     const root = tempRoot();
     const trainSh = writeMockTrainSh(root, true);
     // 覆写夹具：base_model.path 改为家族名（防线③靶形）
     writeFileSync(join(root, "r1", "prep", "iteration-config.json"), `${JSON.stringify({ base_model: { path: "qwen3_vl" }, training: {} }, null, 1)}\n`);
     let approvalCalls = 0;
-    const countingCtx = { get: (s: string) => (s === "approval" ? { request: async () => { approvalCalls += 1; return "allowed-once"; } } : undefined) };
-    const tool = buildRunTrainingTool(countingCtx, { runsRoot: root, logDir: root, ctx: countingCtx }) as unknown as Tool;
+    const countingCtx = launchConfirmCtx({ onAsk: () => { approvalCalls += 1; } });
+    const tool = buildRunTrainingTool(countingCtx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: countingCtx }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
     expect(result.started).toBe(false);
     expect(result.error).toBe("model_path_missing");
     expect(result.model_path).toBe("qwen3_vl");
     expect(Array.isArray(result.models)).toBe(true);
     expect(String(result.note)).toContain("不进训练进程");
-    expect(approvalCalls).toBe(0); // 拦截先于审批——不消耗 danger 卡
+    expect(approvalCalls).toBe(0); // 拦截先于确认——不消耗确认卡
   });
-  it("iteration-config 缺席 → started:false＋model_path_missing（不猜测缺省模型）", async () => {
+  it("iteration-config 缺席 → started:false＋iteration_config_missing（不猜测缺省模型；确认之前就拒）", async () => {
     const root = tempRoot();
     const trainSh = writeMockTrainSh(root, true);
     rmSync(join(root, "r1", "prep"), { recursive: true, force: true });
-    const tool = buildRunTrainingTool(approvalCtx("allowed-once"), { runsRoot: root, logDir: root, ctx: approvalCtx("allowed-once") }) as unknown as Tool;
+    let asks = 0;
+    const ctx = launchConfirmCtx({ onAsk: () => { asks += 1; } });
+    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
     const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
     expect(result.started).toBe(false);
-    expect(result.error).toBe("model_path_missing");
-    expect((result as Record<string, unknown>).reason).toBe("iteration_config_missing");
+    expect(result.error).toBe("iteration_config_missing");
+    expect(String(result.note)).toContain("没找到训练配置");
+    expect(asks).toBe(0);
   });
 });
 

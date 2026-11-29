@@ -41,6 +41,7 @@ import {
 } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 import { evalOrchSessionBase, resolveLaunchSessionName } from "@atf/dsh-atf-core";
 import { tmuxTestOk } from "../fixtures/tmuxTestSocket.js";
+import { launchConfirmCtx, writeStubKernel } from "../fixtures/trainingLaunchStub.js";
 
 const repoRoot = "/data/sam/ATF-Harness";
 // 批㊶-K 同款：GPU 排队编排直启旁路（测试不等待真实 GPU 窗口）
@@ -377,7 +378,7 @@ describe("工具 run_id 缺省解析与绑定", () => {
     const tools = [
       ...(buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot: "/tmp/x", logDir: "/tmp/x", kernelDir: "/tmp/x" }) as Tool[]),
       buildPublishModelTool(ctx, { runsRoot: "/tmp/x" }) as Tool,
-      buildRunTrainingTool(ctx, { runsRoot: "/tmp/x", logDir: "/tmp/x", ctx }) as Tool,
+      buildRunTrainingTool(ctx, { runsRoot: "/tmp/x", logDir: "/tmp/x", kernelDir: "/tmp/x", ctx }) as Tool,
     ];
     const byName = (name: string): Tool => tools.find((t) => t.name === name) as Tool;
     for (const name of ["atf_evaluate", "atf_analyze_badcases", "atf_publish_model"]) {
@@ -636,8 +637,8 @@ if [ "\${DRY_RUN:-0}" = "1" ]; then exit 0; fi
 sleep 20
 `);
     writeFileSync(join(root, "prelaunch-report.md"), "# 训练前报告\n");
-    const ctx = { get: (s: string) => (s === "approval" ? { request: async () => "allowed-once" } : undefined) };
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, ctx }) as unknown as Tool;
+    const ctx = launchConfirmCtx(); // 有人值守：确认卡上确认启动
+    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
     const { trainingSessionBase } = await import("@atf/dsh-atf-core");
     const launchName = resolveLaunchSessionName(trainingSessionBase(RUN_ID));
     try {

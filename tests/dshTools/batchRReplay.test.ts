@@ -42,7 +42,8 @@ describe("批㊶R前置 VERIFY 工具面真机重演（真件×真根；现场�
     process.env["ATF_MODEL_ROOT"] = MODEL_ROOT;
     let approvalCalls = 0;
     const ctx = { get: (s: string) => (s === "approval" ? { request: async () => { approvalCalls += 1; return "allowed-once"; } } : undefined) };
-    const tool = buildRunTrainingTool(ctx, { runsRoot: REPLAY_RUNS, logDir: join(REPLAY_RUNS, "..", "logs"), ctx }) as unknown as {
+    // 本锚在模型复核处即拒（model_path_missing），到不了登记放行——内核仓根只满足必填
+    const tool = buildRunTrainingTool(ctx, { runsRoot: REPLAY_RUNS, logDir: join(REPLAY_RUNS, "..", "logs"), kernelDir: join(tmpdir(), "atf-kernel-unused"), ctx }) as unknown as {
       execute: (args: Record<string, unknown>, exec: unknown) => Promise<Record<string, unknown>>;
     };
     const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: REPLAY_ID }, { callId: "verify1" });
