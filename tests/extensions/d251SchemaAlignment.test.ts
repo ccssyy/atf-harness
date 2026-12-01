@@ -7,10 +7,14 @@ import { TOOL_DEFINITIONS } from "@atf/dsh-atf-core";
  * 但 toolDefinition schema 此前未列 workspace_path——模型侧 strict 校验拒绝传
  * schema 外参数 → 报错要求带参数、schema 不让带的死循环（agent 烧 13 分钟无解）。
  *
- * 围栏语义：fail-closed 校验要求的参数，必须在模型可见 schema 的 required 与
- * properties 中同时在场——两处不一致即红（对应 harness 纪律「凡双处一致必配
- * diff=0 断言」）。1108 验收报告预警的「Face 工具 schema vs 桥接/内核不对账」
- * 由此测试钉住 resolve 这一最痛实例。
+ * 围栏语义：fail-closed 校验要求的参数，必须在 **harness 校验表**（toolDefinition 的
+ * parameters——宿主 defineTool 与 checkSchema 两道校验都按它）的 required 与 properties
+ * 中同时在场（对应 harness 纪律「凡双处一致必配 diff=0 断言」）。
+ *
+ * 2026-12-01 更正：本围栏原先写的是「模型可见 schema」。MCP 切换（2026-11-22，harness
+ * 634031d8）起模型看到的是内核 tools/list 的 inputSchema，不再是这份定义；围栏没跟着搬，
+ * 同一事故第三次发生（真模型 30 次调用全败）。「模型看到的表＝校验用的表」那一段由
+ * tests/guards/bridgeToolSchemaParity.test.ts 负责，逐节点对账。
  */
 
 const resolveTool = TOOL_DEFINITIONS.find((t) => t.name === "atf_label_qc_resolve");

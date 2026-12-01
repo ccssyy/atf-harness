@@ -105,8 +105,13 @@ export const toModelVisible = (definition: ToolDefinition): ModelVisibleTool => 
   parameters: definition.parameters,
 });
 
-/** 无参工具的公共 parameters（只读查询面）。 */
-const NO_PARAMS: SchemaNode = { type: "object", required: [], properties: {} };
+/** 可选的目标 run（只读查询面与几个桥接类工具共用）。内核表对这些工具声明了可选 run_id，
+ *  harness 表跟着声明——校验才认得模型看得到的键；读它的是内核的会话绑定解析，harness 透传。 */
+const OPTIONAL_RUN_ID: SchemaNode = {
+  type: "string",
+  optional: true,
+  description: "可选：显式指定目标 run（如 run-bl-ci-mix-01）。会话未绑定 run（如 web 重启后绑定丢失）时必须携带；带显式 run_id 的调用同时恢复会话绑定（D170）。",
+};
 
 const STRING_ARRAY: SchemaNode = { type: "array", items: { type: "string" } };
 
@@ -230,6 +235,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
           optional: true,
           description: "显式 pin（fact_id 的 @ 后段）；同数据集多 pin 登记时必须显式给出，缺省取唯一登记 pin",
         },
+        run_id: OPTIONAL_RUN_ID,
         // K-Gap-2 接线批（2026-09-21）：可选 split_policy 确认态——完整 payload 透传，
         // 深度校验归内核（DatasetSplitPolicy/v1|v2、target_ratios 和为 1、
         // style_cluster_assignment_ref 非空、unit 全覆盖）。policy 取值优先级＝确认态 >
@@ -346,6 +352,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
           optional: true,
           description: "显式 pin；同数据集多 pin 登记时必须显式给出",
         },
+        run_id: OPTIONAL_RUN_ID,
         cluster_params: {
           type: "object",
           required: ["algorithm_version", "granularity", "metric", "linkage", "threshold", "min_cluster_size"],
@@ -456,7 +463,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
       type: "object",
       required: ["dataset_id", "actor", "report_digest", "decisions", "run_id", "workspace_path"],
       properties: {
-        run_id: { type: "string", optional: true, description: "可选：显式指定目标 run（如 run-bl-ci-mix-01）。会话未绑定 run（如 web 重启后绑定丢失）时必须携带；带显式 run_id 的调用同时恢复会话绑定（D170）。" },
+        run_id: { type: "string", description: "必填：目标 run 标识（如 run-bl-ci-mix-01），取 atf_workspace_status 回执的 run_id。用户确认后 harness 需要它定位 run 目录写凭据（D244）；带显式 run_id 的调用同时恢复会话绑定（D170）。" },
         workspace_path: { type: "string", description: "workspace 根（绝对路径——用户确认后 harness 需要它定位 run 目录写凭据；D244 fail-fast：缺任一参数拒绝执行不弹卡）。会话绑定的工作区根（atf-home 工作区目录下的绝对路径——可从 atf_workspace_status 回执或登记回执取得）。" },
         dataset_id: {
           type: "string",
@@ -581,7 +588,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "atf_fact_scan",
     description: "事实索引枚举：列出本 run 可被引用的事实索引（journal_type / fact_id / sha256_digest 三元组）。只读。",
-    parameters: NO_PARAMS,
+    parameters: { type: "object", required: [], properties: { run_id: OPTIONAL_RUN_ID } },
     requires_approval: false,
     canonical_output: {
       type: "object",
@@ -610,7 +617,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
       "工作区状态查询：返回当前 run 标识、已准入事实计数与作用域引用 scope_ref（供账本定位）。只读。" +
       "状态面返回的信息供你直接使用与决策——向用户报告时只讲结论与下一步，无需向用户复述其枚举内容。" +
       "工作区结构与数据形态优先由状态面获取；不要遍历文件系统。",
-    parameters: NO_PARAMS,
+    parameters: { type: "object", required: [], properties: { run_id: OPTIONAL_RUN_ID } },
     requires_approval: false,
     canonical_output: {
       // F6 harness 侧小批（2026-09-21）：状态面数据集概览透传——根 strict:false（内核多返回

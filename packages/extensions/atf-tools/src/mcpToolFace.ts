@@ -337,8 +337,9 @@ export const localHostFor = (localRoots: { runsRoot: string; kernelDir: string; 
   };
 };
 
-/** G5 MCP 工厂装配面门控（阶段 1：atf_workspace_status 先行验证；阶段 2 扩至 9 件）。 */
-const MCP_FACTORY_NAMES: ReadonlySet<string> = new Set([
+/** G5 MCP 工厂装配面门控（阶段 1：atf_workspace_status 先行验证；阶段 2 扩至 9 件）。
+ *  导出给两份参数表的守卫（tests/guards/bridgeToolSchemaParity.test.ts）用——名单不另抄一份。 */
+export const MCP_FACTORY_NAMES: ReadonlySet<string> = new Set([
   "atf_workspace_status",
   "atf_fact_scan",
   "atf_gate",
