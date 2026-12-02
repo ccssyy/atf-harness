@@ -25,8 +25,8 @@ import { spawn, execFile, execSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as net from "node:net";
 import { homedir, userInfo } from "node:os";
-import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, renameSync, statSync, copyFileSync as copyFileSyncBuiltin } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync, rmSync, writeFileSync, mkdirSync, appendFileSync, renameSync, statSync, copyFileSync as copyFileSyncBuiltin } from "node:fs";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { buildMonitorSnapshot, formatTaskCard } from "../../atf-ui/src/snapshot.js";
 import { scanRunDir } from "../../atf-ui/src/server.js";
@@ -69,7 +69,7 @@ import { scanLocalModels } from "@atf/dsh-atf-core";
 import { humanizeKernelError, scanKernelErrorFace } from "@atf/dsh-atf-core";
 // E9a·H2-H5：评估面走 docSlots 唯一路径表（ADR-0017 决定 10/12——禁再自拼槽位路径）
 import { listDocSlots } from "../../atf-ui/src/docSlots.js";
-import { queryNvidiaSmiAll } from "@atf/dsh-atf-core";
+import { excerptTrainingLog, queryGpuComputeApps, queryNvidiaSmiAll, readTrainingLaunchFacts, sliceTrainingLog, writeTrainingLaunchFacts, type TrainingLaunchFacts } from "@atf/dsh-atf-core";
 import { buildEvalOrchArgs } from "./evalOrchArgs.js";
 
 // ── 批㊶Q增补三 段2：start 探活（终结 started:true 假成功）──
@@ -210,28 +210,84 @@ export const canonicalRunRootsOf = (cfg?: { canonicalRoots?: readonly string[] }
  *  （legacy 树零新增）。 */
 // D271:训练完成 watcher（轮已闭场景的 wake——1109-6 实锚:agent 训完前结束轮次,
 // status 轮询侧 wake 永不触发;watcher 挂 launch 生命周期,不依赖轮存活）。
-export const registerCompletionWake = (runDir: string, exec: unknown, intervalMs = 60_000, maxMinutes = 150): (() => void) => {
-const agent = (exec as { agent?: { followup(msg: unknown): void } }).agent;
-if (!agent) return () => {};
-let tries = 0;
-const timer = setInterval(() => {
-  tries += 1;
-  let done = false;
-  try {
-    done = readTrainingCompletion(runDir)?.status === "ok";
-  } catch { done = false; }
-  if (done) {
-    clearInterval(timer);
-    agent.followup({
-      role: "user",
-      content: [{ type: "text", text: "训练已完成（完成文件落盘）。请继续走评估流程：出评估决策卡（环境档案/TP/轮次），确认后评估→badcase 分析→迭代建议自动推进。" }],
-      source: { kind: "atf-training-complete-watcher" },
-    });
-  } else if (tries * intervalMs >= maxMinutes * 60_000) {
-    clearInterval(timer);
-  }
-}, intervalMs);
-return () => clearInterval(timer);
+export const registerCompletionWake = (
+  runDir: string,
+  exec: unknown,
+  intervalMs = 60_000,
+  maxMinutes = 150,
+  isSessionAlive?: () => boolean,
+): (() => void) => {
+  const agent = (exec as { agent?: { followup(msg: unknown): unknown } }).agent;
+  if (!agent) return () => {};
+  const launchIso = readTrainingLaunchFacts(runDir)?.launched_at ?? readTrainingStartedAt(runDir);
+  const launchedAtMs = launchIso !== null ? Date.parse(launchIso) : Number.NaN;
+  const hasLaunchAnchor = Number.isFinite(launchedAtMs);
+  // 取不到本次启动时刻（旧任务/无锚夹具）时只按完成记录判，不看退出码文件。
+  const isAfterLaunch = (finished: string | null): boolean => {
+    if (!hasLaunchAnchor) return true;
+    if (finished === null) return false;
+    const finishedMs = Date.parse(finished);
+    return Number.isFinite(finishedMs) && finishedMs > launchedAtMs;
+  };
+  let tries = 0;
+  const timer = setInterval(() => {
+    tries += 1;
+    const safeFollowup = (msg: unknown): void => {
+      clearInterval(timer);
+      try {
+        const res = agent.followup(msg) as { catch?: (fn: () => void) => void } | undefined;
+        if (typeof res?.catch === "function") {
+          res.catch(() => {
+            console.warn(`看门表：发起会话已不在，停止唤醒（run=${basename(runDir)}）`);
+          });
+        }
+      } catch {
+        console.warn(`看门表：发起会话已不在，停止唤醒（run=${basename(runDir)}）`);
+      }
+    };
+    let completion: ReturnType<typeof readTrainingCompletion> = null;
+    try {
+      completion = readTrainingCompletion(runDir);
+    } catch {
+      completion = null;
+    }
+    if (completion?.status === "ok" && isAfterLaunch(completion.finished)) {
+      safeFollowup({
+        role: "user",
+        content: [{ type: "text", text: "训练已完成（完成文件落盘）。请继续走评估流程：出评估决策卡（环境档案/TP/轮次），确认后评估→badcase 分析→迭代建议自动推进。" }],
+        source: { kind: "atf-training-complete-watcher" },
+      });
+      return;
+    }
+    let alive = false;
+    if (isSessionAlive !== undefined) {
+      try {
+        alive = isSessionAlive();
+      } catch {
+        // 探测异常按活着处理，宁可不叫也不误叫
+        alive = true;
+      }
+    }
+    if (!alive) {
+      const failedByCompletion = completion?.status === "failed" && isAfterLaunch(completion.finished);
+      const exitCodeFile = hasLaunchAnchor ? readTrainingExitCode(runDir) : null;
+      const failedByExitCode = exitCodeFile !== null && exitCodeFile !== 0;
+      if (failedByCompletion || failedByExitCode) {
+        const code = (failedByCompletion ? completion?.exit_code : null) ?? exitCodeFile;
+        const codeText = code !== null ? String(code) : "未知";
+        safeFollowup({
+          role: "user",
+          content: [{ type: "text", text: `训练已退出（退出码 ${codeText}）。用「启动训练」的 diagnose 动作取失败诊断材料：读日志里的报错、启动命令与参数，给出原因和调整意见。` }],
+          source: { kind: "atf-training-failed-watcher" },
+        });
+        return;
+      }
+    }
+    if (tries * intervalMs >= maxMinutes * 60_000) {
+      clearInterval(timer);
+    }
+  }, intervalMs);
+  return () => clearInterval(timer);
 };
 
 
@@ -1074,6 +1130,10 @@ export interface TrainingStatusValue {
   loss_points?: number;
   ckpts?: string[];
   latest_ckpt?: string;
+  started_at?: string | null;
+  exit_code?: number | null;
+  completion_status?: "ok" | "failed" | null;
+  diagnose_hint?: string;
 }
 
 /** 任务卡卡面文本（chat 卡单点——批㉑三段任务卡入口）：status 结果渲染八段 checklist。
@@ -1097,7 +1157,9 @@ export function renderTaskCardText(value: TrainingStatusValue): string | null {
         ? "已结束（训练段 done 且 loss 序列在场；进程已退出）"
         : hasCkpts
           ? "已停止（有 checkpoint 产物但 tmux 会话不在场——崩溃或手动终止，查 training 日志尾部定位）"
-          : "未启动（无 checkpoint 产物，训练尚未运行过）";
+          : value.started_at !== undefined && value.started_at !== null && value.started_at !== ""
+            ? `起过、已退出（${value.exit_code !== undefined && value.exit_code !== null ? `退出码 ${String(value.exit_code)}` : "退出码未落"}${value.completion_status ? `；完成记录：${value.completion_status}` : ""}）——用「启动训练」的 diagnose 动作取失败诊断材料`
+            : "未启动（无 checkpoint 产物，训练尚未运行过）";
   return [
     `训练任务卡 — run ${value.run_id ?? "?"}`,
     formatTaskCard({ segments: segs }),
@@ -1107,7 +1169,239 @@ export function renderTaskCardText(value: TrainingStatusValue): string | null {
   ].join("\n");
 }
 
-/** atf_run_training（action: start/status）——启动确认卡必确认（有人值守；无人值守档由 agent 决定并记账）。
+
+// ── 训练失败诊断辅助（启动脚本解析、基线对账、日志文件匹配、虚拟环境版本只读读取）──
+
+const DIAGNOSE_FRAMEWORK_PACKAGES = ["torch", "deepspeed", "transformers", "peft", "llamafactory", "bitsandbytes"] as const;
+
+/** 从 train.sh 提取 CUDA_VISIBLE_DEVICES 卡位列表（支持引号与 ${CUDA_VISIBLE_DEVICES:-...} 形态）。 */
+const extractVisibleDevices = (trainShText: string): string[] | null => {
+  const m = /^[ \t]*(?:export[ \t]+)?CUDA_VISIBLE_DEVICES=(?:"([^"]*)"|'([^']*)'|([^\s#]+))/m.exec(trainShText);
+  if (m === null) return null;
+  let raw = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+  const fallbackMatch = /^\$\{CUDA_VISIBLE_DEVICES:-([^}]*)\}$/.exec(raw);
+  if (fallbackMatch !== null) raw = (fallbackMatch[1] ?? "").trim();
+  const devices = raw.split(",").map((item) => item.trim()).filter(Boolean);
+  return devices.length > 0 ? devices : null;
+};
+
+/** 从 train.sh 提取虚拟环境路径（source <路径>/bin/activate 或 . <路径>/bin/activate）。 */
+const extractTrainEnv = (trainShText: string): string | null => {
+  const m = /(?:^|[;\n])[ \t]*(?:source|\.)[ \t]+["']?([^\s"']+)\/bin\/activate["']?/m.exec(trainShText);
+  return m !== null && m[1] ? m[1] : null;
+};
+
+/** 从 train.sh 提取 TRAIN_CMD=( ... ) 原文段（按引号外括号配对）。 */
+const extractTrainCmdBlock = (trainShText: string): string | null => {
+  const startMatch = /TRAIN_CMD=\(/.exec(trainShText);
+  if (startMatch === null) return null;
+  const start = startMatch.index;
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  for (let i = start + "TRAIN_CMD=".length; i < trainShText.length; i += 1) {
+    const ch = trainShText[i] as string;
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < trainShText.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return trainShText.slice(start, i + 1);
+    }
+  }
+  return null;
+};
+
+/** 从 train.sh 提取宽容形态的 --key value（兼容带单引号和不带引号的脚本写法）。 */
+const extractLooseFlagValue = (trainShText: string, flag: string): string | undefined => {
+  const re = new RegExp(`(?:'--${flag}'|--${flag})\\s*,?\\s*\\\\?\\s*\\n?\\s*(?:'([^']*)'|"([^"]*)"|([^\\s'"\\\\)]+))`);
+  const m = re.exec(trainShText);
+  if (m === null) return undefined;
+  return m[1] ?? m[2] ?? m[3];
+};
+
+const parseTrainShForDiagnose = (trainShPath: string, trainShText: string): Record<string, unknown> => {
+  const values = extractTrainShValues(trainShText);
+  const rawNproc = values["nproc_per_node"];
+  const nprocNum = rawNproc !== undefined ? Number(rawNproc) : Number.NaN;
+  const rawDeepspeed = values["deepspeed"] ?? extractLooseFlagValue(trainShText, "deepspeed");
+  const deepspeed = rawDeepspeed !== undefined && rawDeepspeed.trim() !== ""
+    ? basename(rawDeepspeed.trim()).replace(/\.json$/i, "")
+    : null;
+  const rawQuantBit = values["quantization_bit"] ?? extractLooseFlagValue(trainShText, "quantization_bit");
+  const quantBitNum = rawQuantBit !== undefined ? Number(rawQuantBit) : Number.NaN;
+  const rawQuantMethod = values["quantization_method"] ?? extractLooseFlagValue(trainShText, "quantization_method");
+  return {
+    train_sh: trainShPath,
+    nproc_per_node: Number.isFinite(nprocNum) ? nprocNum : null,
+    visible_devices: extractVisibleDevices(trainShText),
+    master_port: extractMasterPort(trainShText),
+    deepspeed,
+    quantization_bit: rawQuantBit !== undefined ? (Number.isFinite(quantBitNum) ? quantBitNum : rawQuantBit) : null,
+    quantization_method: rawQuantMethod !== undefined && rawQuantMethod.trim() !== "" ? rawQuantMethod.trim() : null,
+    train_env: extractTrainEnv(trainShText),
+    command_block: extractTrainCmdBlock(trainShText),
+  };
+};
+
+/** 方案确认值对账基线（config-snapshot.confirmed 优先，降级到 iteration-config training 段拍平）。 */
+const confirmedBaselineOf = (snapDir: string): Record<string, string> | null => {
+  const snapPath = resolveRunFile(snapDir, "webui/config-snapshot.json");
+  try {
+    if (existsSync(snapPath)) {
+      const parsed = JSON.parse(readFileSync(snapPath, "utf8")) as { confirmed?: Record<string, string> };
+      if (parsed.confirmed !== undefined && parsed.confirmed !== null) return parsed.confirmed;
+    }
+  } catch { /* 降级 iteration-config */ }
+  for (const candidate of iterationConfigCandidates(snapDir)) {
+    try {
+      if (!existsSync(candidate)) continue;
+      const iter = JSON.parse(readFileSync(candidate, "utf8")) as { training?: Record<string, unknown> };
+      if (iter.training === undefined || iter.training === null) continue;
+      const flat: Record<string, string> = {};
+      for (const [key, value] of Object.entries(iter.training)) {
+        if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") flat[key] = String(value);
+      }
+      return Object.keys(flat).length > 0 ? flat : null;
+    } catch { /* 下一候选 */ }
+  }
+  return null;
+};
+
+/** PATH 上第一个 python3 的前缀目录（真实路径的上两级——软链指向 python3.10 时也对）。
+ *  只读软链、不起进程；找不到给 null。真实的启动脚本不激活虚拟环境，框架版本从这里读。 */
+const systemPythonPrefixOf = (pathEnv: string): string | null => {
+  for (const dir of pathEnv.split(delimiter)) {
+    if (dir === "") continue;
+    const candidate = join(dir, "python3");
+    if (!existsSync(candidate)) continue;
+    const real = realpathSync(candidate);
+    if (!basename(real).startsWith("python")) continue;
+    return dirname(dirname(real));
+  }
+  return null;
+};
+
+/** 纯读 site-packages 里的 dist-info/METADATA（训练脚本指定的虚拟环境，或 PATH 上 python3 的前缀），不起任何子进程。 */
+const readVenvFrameworkVersions = (trainEnv: string | null): { versions: Record<string, string | null>; versions_note: string } => {
+  const versions: Record<string, string | null> = {};
+  for (const pkg of DIAGNOSE_FRAMEWORK_PACKAGES) versions[pkg] = null;
+  const root = trainEnv ?? systemPythonPrefixOf(process.env.PATH ?? "");
+  if (root === null) return { versions, versions_note: "训练脚本没有指定虚拟环境，PATH 上也找不到 python3，未取版本" };
+  const versionsNote = trainEnv === null
+    ? `训练脚本没有指定虚拟环境（用系统环境）——取自 PATH 上 python3 的 ${join(root, "lib")}`
+    : `取自训练脚本指定的虚拟环境 ${trainEnv}`;
+  const libDir = join(root, "lib");
+  try {
+    if (existsSync(libDir)) {
+      const pyDirs = readdirSync(libDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && entry.name.startsWith("python"))
+        .map((entry) => entry.name)
+        .sort();
+      for (const pyDir of pyDirs) {
+        const sitePackages = join(libDir, pyDir, "site-packages");
+        if (!existsSync(sitePackages)) continue;
+        const entries = readdirSync(sitePackages, { withFileTypes: true });
+        for (const pkg of DIAGNOSE_FRAMEWORK_PACKAGES) {
+          if (versions[pkg] !== null) continue;
+          const prefix = `${pkg.toLowerCase()}-`;
+          const altPrefix = `${pkg.toLowerCase().replaceAll("-", "_")}-`;
+          const hit = entries.find((entry) => {
+            if (!entry.isDirectory()) return false;
+            const lower = entry.name.toLowerCase();
+            return lower.endsWith(".dist-info") && (lower.startsWith(prefix) || lower.startsWith(altPrefix));
+          });
+          if (hit === undefined) continue;
+          const metaPath = join(sitePackages, hit.name, "METADATA");
+          if (!existsSync(metaPath)) continue;
+          const meta = readFileSync(metaPath, "utf8");
+          const ver = /^Version:\s*(.+)$/m.exec(meta);
+          if (ver !== null && ver[1]) versions[pkg] = ver[1].trim();
+        }
+      }
+    }
+  } catch { /* 目录不可读按 null 如实返回 */ }
+  return { versions, versions_note: versionsNote };
+};
+
+const ROTATED_LOG_RE = /^train-stdout\.(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(?:\.(\d{3}))?\.log$/;
+
+/** 按启动时刻在 logDir 里找本次训练对应的日志文件（轮转副本按本地时间解析）。 */
+const locateTrainingLog = (
+  logDir: string,
+  launchFacts: TrainingLaunchFacts | null,
+  startedAt: string | null,
+): { path: string | null; howFound: string | null; note: string | null } => {
+  const anchorIso = launchFacts?.launched_at ?? startedAt;
+  const anchorSource = launchFacts?.launched_at ? "launch" : "started.at";
+  const anchorMs = anchorIso !== null ? Date.parse(anchorIso) : Number.NaN;
+
+  let dirEntries: string[] = [];
+  try {
+    if (existsSync(logDir)) dirEntries = readdirSync(logDir).sort();
+  } catch {
+    dirEntries = [];
+  }
+
+  if (Number.isFinite(anchorMs)) {
+    const candidates: Array<{ name: string; tsMs: number }> = [];
+    for (const name of dirEntries) {
+      const m = ROTATED_LOG_RE.exec(name);
+      if (m === null) continue;
+      // rotateTrainLog 用本地时间字段拼文件名，这里必须按本地时间还原，不能按 UTC 解析
+      const tsMs = new Date(
+        Number(m[1]),
+        Number(m[2]) - 1,
+        Number(m[3]),
+        Number(m[4]),
+        Number(m[5]),
+        Number(m[6]),
+        m[7] !== undefined ? Number(m[7]) : 0,
+      ).getTime();
+      if (tsMs > anchorMs) candidates.push({ name, tsMs });
+    }
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => a.tsMs - b.tsMs);
+      const best = candidates[0]!;
+      return {
+        path: join(logDir, best.name),
+        howFound: anchorSource === "launch" ? "launch 时刻匹配到副本" : "started.at 时刻匹配到副本",
+        note: null,
+      };
+    }
+    const currentPath = join(logDir, "train-stdout.log");
+    if (existsSync(currentPath)) {
+      let timeNote: string | null = null;
+      try {
+        if (statSync(currentPath).mtimeMs < anchorMs) {
+          timeNote = "日志文件的修改时间早于本次启动，可能不是本次的日志";
+        }
+      } catch { /* mtime 不可读不额外猜 */ }
+      return { path: currentPath, howFound: "当前日志文件", note: timeNote };
+    }
+  }
+
+  const listing = dirEntries.length > 0
+    ? `目录现有文件：${dirEntries.slice(0, 10).join("、")}`
+    : "日志目录为空或不存在";
+  return { path: null, howFound: null, note: `没有找到日志（${listing}）` };
+};
+
+const parseLogRangeArg = (raw: string): { from: number; to: number } | null => {
+  const m = /^\s*(\d+)\s*-\s*(\d+)\s*$/.exec(raw);
+  if (m === null) return null;
+  return { from: Number(m[1]), to: Number(m[2]) };
+};
+
+/** atf_run_training（action: start/status/diagnose）——启动确认卡必确认（有人值守；无人值守档由 agent 决定并记账）。
  *  B3 起带终态回流（D5）。 */
 export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg: TrainingToolsConfig): ReturnType<typeof defineTool> =>
   instrumentTrainOutcome(defineTool({
@@ -1118,10 +1412,13 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
         ? `本机可用模型清单（ATF_MODEL_ROOT=${cfg.models.root}）：${cfg.models.names.length > 0 ? cfg.models.names.join("、") : "（空）"}——iteration-config 的 base_model.path 必须是这些本地目录的绝对路径，禁止填 HF 家族名/仓库 id（如 qwen3_vl）。`
         : ""),
     parameters: {
-      action: { type: "string", required: true, enum: ["start", "status"], description: "start=放行后启动训练；status=查询状态与 ckpt" },
-      train_sh: { type: "string", required: true, description: "train.sh 绝对路径（须已通过 DRY_RUN 校验）" },
+      action: { type: "string", required: true, enum: ["start", "status", "diagnose"], description: "start=放行后启动训练；status=查询状态与 ckpt；diagnose=只读取失败诊断材料（日志、启动命令、参数、显卡）" },
+      train_sh: { type: "string", description: "start 必填：train.sh 绝对路径（须已通过 DRY_RUN 校验）；status 与 diagnose 不需要" },
       run_id: { type: "string", required: true, description: "新实验标识；创建成功后自动绑定本会话（监控数据/ckpt 归属）" },
       prelaunch_report: { type: "string", description: "build_prelaunch_report.py 产物路径（缺省自动扫 train.sh 同目录 prelaunch*——两处皆无即拒绝启动）" },
+      log_range: { type: "string", description: 'diagnose 可选：按行区间再取日志，形态 "起行-止行"，行号从 1 起' },
+      log_grep: { type: "string", description: "diagnose 可选：按关键词再取日志里命中的行，字面匹配" },
+      log_bytes: { type: "number", description: "diagnose 可选：尾部字节数，缺省 8192，封顶 65536" },
     },
     output: {
       // 声明面（保守）：additionalProperties 开放、零 required、只声明跨全部 return
@@ -1145,8 +1442,8 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
         type: "object",
         additionalProperties: true,
         properties: {
-          started: { type: "boolean", description: "start 路径：true＝训练进程已启动（探活确认/进程存活）；false＝启动被拒或失败" },
-          action: { type: "string", description: "status 路径回显（\"status\"）" },
+          started: { type: "boolean", description: "start 路径：true＝训练进程已启动（探活确认/进程存活）；false＝启动被拒或失败；diagnose 路径：是否起过训练" },
+          action: { type: "string", description: "status/diagnose 路径回显（\"status\" 或 \"diagnose\"）" },
           run_id: { type: "string", description: "run 标识（回显）" },
           running: { type: "boolean", description: "status 路径：训练 tmux 会话是否在场" },
           tmux: { type: "string", description: "训练 tmux 会话名（启动与状态查询路径）" },
@@ -1215,7 +1512,16 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
               feed_seen: { type: "boolean", description: "是否已见进料行（SHA/ADMISSION）" },
             },
           },
-          log: { type: "string", description: "训练 stdout 日志路径（start 成功路径）" },
+          log: { oneOf: [{ type: "string" }, { type: "object", additionalProperties: true }], description: "start 成功路径＝训练 stdout 日志路径；diagnose 路径＝日志截取/切片结果" },
+          started_at: { oneOf: [{ type: "string" }, { type: "null" }], description: "status 路径：最近一次启动时刻（ISO；未起过为 null）" },
+          completion_status: { oneOf: [{ type: "string" }, { type: "null" }], description: "status 路径：完成记录状态（ok/failed/null）" },
+          diagnose_hint: { type: "string", description: "status 与 startup_failed 路径：指向 action=diagnose 取失败诊断材料的指引" },
+          log_error_section: { oneOf: [{ type: "object", additionalProperties: true }, { type: "null" }], description: "startup_failed 路径：日志报错段摘要（无报错行时为 null）" },
+          facts: { type: "object", additionalProperties: true, description: "diagnose 路径：启动时间、退出码、完成状态、loss 点数、checkpoint、会话与卡位事实" },
+          launch_command: { oneOf: [{ type: "object", additionalProperties: true }, { type: "null" }], description: "diagnose 路径：实际执行的启动脚本解析结果（脚本不在为 null）" },
+          params: { type: "object", additionalProperties: true, description: "diagnose 路径：生效训练参数与透传对账结果" },
+          environment: { type: "object", additionalProperties: true, description: "diagnose 路径：显卡现状、绑卡与虚拟环境框架版本" },
+          files: { type: "object", additionalProperties: true, description: "diagnose 路径：相关产物与日志文件路径表" },
           release: {
             type: "object",
             additionalProperties: true,
@@ -1253,13 +1559,18 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
       },
     },
     presentCall: function(args: { action: string; run_id: string }) {
+      const label = args.action === "status"
+        ? "训练状态查询"
+        : args.action === "diagnose"
+          ? "取训练失败诊断材料"
+          : "训练执行";
       return {
         card: "generic" as const,
-        title: args.action === "status" ? `训练状态查询 — ${args.run_id}` : `训练执行 — ${args.run_id}`,
+        title: `${label} — ${args.run_id}`,
         kind: "other" as const,
-      }
+      };
     },
-    async execute(args: { action: string; train_sh: string; run_id: string; prelaunch_report?: string }, exec: { agent?: unknown; callId?: string; signal?: unknown }) {
+    async execute(args: { action: string; train_sh?: string; run_id: string; prelaunch_report?: string; log_range?: string; log_grep?: string; log_bytes?: number }, exec: { agent?: unknown; callId?: string; signal?: unknown }) {
       // 批㊶Q增补三 段3：run 目录双形态解析（存量平铺＋新桶 runs/<工作区>/<run_id>——单源 resolveRunDir）
       const runDir = resolveRunDir(cfg.runsRoot, args.run_id, { canonicalRoots: canonicalRunRootsOf(cfg) });
       if (args.action === "status") {
@@ -1302,9 +1613,19 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
         if (sessionId !== undefined) appendBinding(runDir, sessionId);
         // 批㊶-S1 段 1/2：闭环推荐层事实核对块（确定性事实；推荐语 agent 指引面承载）
         const readiness = collectEvalReadiness(resolveRunDir(cfg.runsRoot, args.run_id, { canonicalRoots: canonicalRunRootsOf(cfg) }));
+        const startedAt = readTrainingStartedAt(runDir);
+        const exitCode = readTrainingExitCode(runDir);
+        const completionStatus = readTrainingCompletion(runDir)?.status ?? null;
+        const diagnoseHint = startedAt !== null && !running
+          ? `训练起过、进程已退出（${exitCode !== null ? `退出码 ${String(exitCode)}` : "退出码未落"}）——用 atf_run_training 的 action=diagnose 取失败诊断材料再判断原因`
+          : undefined;
         return asToolValue({
           action: "status", running, run_id: args.run_id, segments, ckpts, loss_points: points,
           tmux: sessionName,
+          started_at: startedAt,
+          exit_code: exitCode,
+          completion_status: completionStatus,
+          ...(diagnoseHint !== undefined ? { diagnose_hint: diagnoseHint } : {}),
           ...(probe.refused !== null ? { tmux_probe: probe.refused } : {}),
           ...(ckpts.length > 0 ? { latest_ckpt: `runs/${args.run_id}/training/${ckpts[ckpts.length - 1]}` } : {}),
           next_steps: {
@@ -1320,10 +1641,188 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
           },
         });
       }
+      if (args.action === "diagnose") {
+        // 只读诊断：不写任何文件、不登记绑定、不挂看门表
+        const startedAt = readTrainingStartedAt(runDir);
+        if (startedAt === null) {
+          return asToolValue({
+            action: "diagnose",
+            run_id: args.run_id,
+            started: false,
+            note: "这个任务还没起过训练。改法：① 先走训练准备（带装配）生成启动件，再用 action=start 启动；② 确认 run_id 是否正确",
+          });
+        }
+        const launchFacts = readTrainingLaunchFacts(runDir);
+        const sessionBase = trainingSessionBase(args.run_id);
+        const probe: SessionProbe = probeSession(sessionBase);
+        const running = probe.present;
+        const ckptDir = join(runDir, "training");
+        const ckpts = existsSync(ckptDir)
+          ? readdirSync(ckptDir, { withFileTypes: true }).filter((d) => d.isDirectory() && d.name.startsWith("checkpoint-")).map((d) => d.name)
+          : [];
+        const lossPath = join(ckptDir, "loss-series.json");
+        let points = 0;
+        try {
+          if (existsSync(lossPath)) points = (JSON.parse(readFileSync(lossPath, "utf8")) as unknown[]).length;
+        } catch { points = 0; }
+        const exitCode = readTrainingExitCode(runDir);
+        const completionStatus = readTrainingCompletion(runDir)?.status ?? null;
+
+        // 日志查找：优先按 launch.json 记下的日志目录（不在则回落 cfg.logDir）按时刻匹配
+        const logDir = launchFacts?.log_dir && existsSync(launchFacts.log_dir) ? launchFacts.log_dir : cfg.logDir;
+        const locatedLog = locateTrainingLog(logDir, launchFacts, startedAt);
+        let logPayload: Record<string, unknown>;
+        if (locatedLog.path === null) {
+          logPayload = {
+            path: null,
+            how_found: null,
+            total_lines: 0,
+            total_bytes: 0,
+            mode: null,
+            note: locatedLog.note,
+          };
+        } else {
+          const logText = readFileSync(locatedLog.path, "utf8");
+          const rangeParsed = typeof args.log_range === "string" && args.log_range.trim() !== ""
+            ? parseLogRangeArg(args.log_range)
+            : null;
+          const hasGrep = typeof args.log_grep === "string" && args.log_grep !== "";
+          const hasBytes = typeof args.log_bytes === "number" && Number.isFinite(args.log_bytes) && args.log_bytes > 0;
+          const rangeInvalid = typeof args.log_range === "string" && args.log_range.trim() !== "" && rangeParsed === null;
+          const logResult = rangeParsed !== null
+            ? sliceTrainingLog(logText, { range: rangeParsed })
+            : hasGrep
+              ? sliceTrainingLog(logText, { grep: args.log_grep })
+              : hasBytes
+                ? sliceTrainingLog(logText, { tailBytes: args.log_bytes })
+                : excerptTrainingLog(logText);
+          const noteParts: string[] = [];
+          if (locatedLog.note !== null) noteParts.push(locatedLog.note);
+          if (rangeInvalid) noteParts.push(`log_range 格式无效（"${args.log_range}"，应为 "起行-止行"），已改用默认截取`);
+          if (logResult.total_lines === 0) noteParts.push("日志文件为空");
+          if ("note" in logResult && typeof logResult.note === "string" && logResult.note !== "") noteParts.push(logResult.note);
+          logPayload = {
+            path: locatedLog.path,
+            how_found: locatedLog.howFound,
+            ...logResult,
+            note: noteParts.length > 0 ? noteParts.join("；") : null,
+          };
+        }
+
+        // 启动脚本定位与解析：显式 train_sh > launch.json.train_sh > runDir/launch/train.sh
+        const defaultTrainSh = join(runDir, "launch", "train.sh");
+        let resolvedTrainSh: string | null = null;
+        if (typeof args.train_sh === "string" && args.train_sh.trim() !== "") {
+          resolvedTrainSh = existsSync(args.train_sh.trim()) ? args.train_sh.trim() : null;
+        } else if (launchFacts?.train_sh && existsSync(launchFacts.train_sh)) {
+          resolvedTrainSh = launchFacts.train_sh;
+        } else if (existsSync(defaultTrainSh)) {
+          resolvedTrainSh = defaultTrainSh;
+        }
+        let trainShText: string | null = null;
+        let launchCommand: Record<string, unknown> | null = null;
+        if (resolvedTrainSh !== null) {
+          try {
+            trainShText = readFileSync(resolvedTrainSh, "utf8");
+            launchCommand = parseTrainShForDiagnose(resolvedTrainSh, trainShText);
+          } catch {
+            trainShText = null;
+            launchCommand = null;
+          }
+        }
+
+        // 参数与对账
+        const configPath = iterationConfigCandidates(runDir).find((candidate) => existsSync(candidate)) ?? null;
+        let topLevelKeys: string[] = [];
+        let trainingSection: unknown = null;
+        if (configPath !== null) {
+          try {
+            const parsed = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+              topLevelKeys = Object.keys(parsed);
+              trainingSection = parsed["training"] ?? null;
+            }
+          } catch { /* 配置不可读如实置空 */ }
+        }
+        const baseline = confirmedBaselineOf(runDir);
+        const reconcileResult = baseline !== null && trainShText !== null
+          ? (() => {
+              const r = reconcileConfirmedWithTrainSh(baseline, trainShText);
+              return { status: r.ok ? "ok" : "mismatch", mismatches: r.mismatches, extracted: r.extracted };
+            })()
+          : { status: "skipped_no_baseline", mismatches: [], extracted: {} };
+
+        // 显卡与虚拟环境框架版本（框架版本只读 dist-info/METADATA，不起子进程）
+        const [gpuCards, gpuApps] = await Promise.all([queryNvidiaSmiAll(), queryGpuComputeApps()]);
+        const trainEnv = typeof launchCommand?.["train_env"] === "string" ? (launchCommand["train_env"] as string) : null;
+        const { versions, versions_note } = readVenvFrameworkVersions(trainEnv);
+        const boundDevices = (launchCommand?.["visible_devices"] as string[] | null | undefined)
+          ?? launchFacts?.visible_devices
+          ?? null;
+
+        const manifestPath = join(runDir, "launch", "launch_manifest.json");
+        const exitCodePath = join(runDir, "training", "exit.code");
+        const completionPath = join(runDir, "training", "completion.json");
+        const launchFactsPath = join(runDir, "training", "launch.json");
+        const prelaunchPath = resolvedTrainSh !== null
+          ? findPrelaunchReport(dirname(resolvedTrainSh))
+          : findPrelaunchReport(join(runDir, "launch"));
+
+        return asToolValue({
+          action: "diagnose",
+          run_id: args.run_id,
+          started: true,
+          facts: {
+            started_at: startedAt,
+            exit_code: exitCode,
+            completion_status: completionStatus,
+            loss_points: points,
+            ckpts,
+            running,
+            launched_at: launchFacts?.launched_at ?? null,
+            session_name: launchFacts?.session_name ?? null,
+            session_id: launchFacts?.session_id ?? null,
+            visible_devices: launchFacts?.visible_devices ?? null,
+            master_port: launchFacts?.master_port ?? null,
+          },
+          log: logPayload,
+          launch_command: launchCommand,
+          params: {
+            config_path: configPath,
+            top_level_keys: topLevelKeys,
+            training: trainingSection,
+            reconcile: reconcileResult,
+          },
+          environment: {
+            gpu_cards: gpuCards,
+            gpu_apps: gpuApps,
+            bound_devices: boundDevices,
+            versions,
+            versions_note,
+          },
+          files: {
+            train_sh: resolvedTrainSh,
+            iteration_config: configPath,
+            launch_manifest: existsSync(manifestPath) ? manifestPath : null,
+            prelaunch_report: prelaunchPath,
+            log: locatedLog.path,
+            exit_code: existsSync(exitCodePath) ? exitCodePath : null,
+            completion: existsSync(completionPath) ? completionPath : null,
+            launch_facts: existsSync(launchFactsPath) ? launchFactsPath : null,
+          },
+        });
+      }
       // —— start：路径校验 → 启动前报告在场 → 训练配置在场 → 模型复核 → 端口预检 → 启动确认卡 → DRY_RUN 校验
       //    → 方案确认值对账 → 显卡排队 → 双启请示 → 登记放行记录 → 启动 ——
       // 路径校验（审批前四项检查之首）：train_sh 必须绝对路径，且位于 run 树（runsRoot）或本
       // run 目录内（run_tree_escape）；相对路径一律拒（cwd 不可依赖）。确认前不执行模型指定的脚本。
+      if (typeof args.train_sh !== "string" || args.train_sh.trim() === "") {
+        return asToolValue({
+          started: false,
+          error: "train_sh_missing",
+          note: "启动训练缺启动脚本路径。改法：① 用训练准备那一步装配产出的 launch/train.sh 的绝对路径重推；② 重新走 training_prep 段（带装配）生成 train.sh 再用回执里的绝对路径重推",
+        });
+      }
       if (!isAbsolute(args.train_sh)) {
         return asToolValue({
           started: false, error: "run_tree_escape", train_sh: args.train_sh,
@@ -1425,9 +1924,10 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
       // DRY_RUN 校验（带 DRY_RUN=1 的一遍）——owner 2026-11-24 裁定：审批前不执行模型指定
       // 的脚本（如今由确认卡承载）；校验在确认通过之后、启动紧前面，不过＝不启动＋指路
       // （不写任何启动产物）。
+      const dryTrainSh = args.train_sh;
       const dry = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
         const dryEnv = { ...process.env, DRY_RUN: "1" } as Record<string, string>;
-        execFile("bash", [args.train_sh], { timeout: 60_000, env: dryEnv, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+        execFile("bash", [dryTrainSh], { timeout: 60_000, env: dryEnv, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
           const raw = error === null ? 0 : (error as NodeJS.ErrnoException & { code?: number | string }).code;
           resolve({ code: typeof raw === "number" ? raw : null, stdout: String(stdout) });
         });
@@ -1448,29 +1948,9 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
       // 首跑 nproc 确认 8 生成 1 被静默丢弃的回归锚）。对账基线＝config-snapshot.confirmed
       // ＞iteration-config training 段；两处皆缺＝无对账对象（存量 run 重跑兼容——账本
       // 闸门仍在 train.sh 内），跳过对账并在结果如实标注 reconcile: "skipped_no_baseline"。
-      const confirmedBaseline: Record<string, string> | null = (() => {
-        const snapDir = resolveRunDir(cfg.runsRoot, args.run_id, { canonicalRoots: canonicalRunRootsOf(cfg) });
-        const snapPath = resolveRunFile(snapDir, "webui/config-snapshot.json");
-        try {
-          if (existsSync(snapPath)) {
-            const parsed = JSON.parse(readFileSync(snapPath, "utf8")) as { confirmed?: Record<string, string> };
-            if (parsed.confirmed !== undefined && parsed.confirmed !== null) return parsed.confirmed;
-          }
-        } catch { /* 降级 iteration-config */ }
-        for (const candidate of iterationConfigCandidates(snapDir)) {
-          try {
-            if (!existsSync(candidate)) continue;
-            const iter = JSON.parse(readFileSync(candidate, "utf8")) as { training?: Record<string, unknown> };
-            if (iter.training === undefined || iter.training === null) continue;
-            const flat: Record<string, string> = {};
-            for (const [key, value] of Object.entries(iter.training)) {
-              if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") flat[key] = String(value);
-            }
-            return Object.keys(flat).length > 0 ? flat : null;
-          } catch { /* 下一候选 */ }
-        }
-        return null;
-      })();
+      const confirmedBaseline = confirmedBaselineOf(
+        resolveRunDir(cfg.runsRoot, args.run_id, { canonicalRoots: canonicalRunRootsOf(cfg) }),
+      );
       let reconcileSkipped = false;
       let requiredCards = 1;
       let reconcile: ReturnType<typeof reconcileConfirmedWithTrainSh> | null = null;
@@ -1623,9 +2103,32 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
       // D50：spawn 面两件——started.at（completion.started 数据源）＋tmux 尾声真退出码捕获
       // （tee 管道下 $?＝tee 的；PIPESTATUS[0] 才是 train.sh 的）→ training/exit.code
       // （同步环 completion.json 的权威 exit_code 源；`\$` 经外层 sh 转义直达 tmux 内层 bash）。
-      writeTrainingStartedAt(runDir);
+      const launchedAt = new Date().toISOString();
+      // 同任务失败后重跑时清理上一次尝试残留的 exit.code，避免看门表与状态查询误读旧退出码
+      const prevExitCodePath = join(runDir, "training", "exit.code");
+      if (existsSync(prevExitCodePath)) {
+        try {
+          rmSync(prevExitCodePath, { force: true });
+        } catch (err) {
+          console.warn(`[atf_run_training] 清理旧 exit.code 失败（${prevExitCodePath}）: ${String(err)}`);
+        }
+      }
+      writeTrainingStartedAt(runDir, launchedAt);
+      let trainShRawForFacts = "";
+      try { trainShRawForFacts = readFileSync(args.train_sh, "utf8"); } catch { /* 启动脚本在前面已核，读失败按空串 */ }
+      writeTrainingLaunchFacts(runDir, {
+        schema_version: "TrainingLaunchFacts/v1",
+        run_id: args.run_id,
+        launched_at: launchedAt,
+        session_name: sessionName,
+        session_id: sessionIdOf(exec) ?? null,
+        log_dir: cfg.logDir,
+        train_sh: args.train_sh,
+        visible_devices: extractVisibleDevices(trainShRawForFacts),
+        master_port: port,
+      });
       const exitCodeFile = join(runDir, "training", "exit.code").replaceAll("'", "'\\''");
-      execSync(tmuxCommand(`new-session -d -s ${sessionName} "${ledgerPrefix}bash ${args.train_sh} 2>&1 | tee -a ${logPath}; ec=\\\$\\\{PIPESTATUS[0]\\\}; printf %s \\\$ec > '${exitCodeFile}'"`));
+      execSync(tmuxCommand(`new-session -d -s ${sessionName} "${ledgerPrefix}bash ${args.train_sh} 2>&1 | tee -a ${logPath}; ec=\\\${PIPESTATUS[0]}; printf %s \\\$ec > '${exitCodeFile}'"`));
       // 批㊶Q增补三 段2：启动探活（窗口内 tail train-stdout——终止特征/进程退出 → started:false
       // ＋exit＋stderr 摘要；SHA/ADMISSION 进料确认＋进程存活 → started:true；窗口耗尽仍存活
       // → started:true 但 note 如实标注未见进料。终结 started:true 假成功——cr_r2 三连败实锚）。
@@ -1660,6 +2163,19 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
           const gpuRows = kernelFaceHit.code.startsWith("gpu_capacity_insufficient") ? await gpuFreeRowsForErrorFace() : undefined;
           startupNote = humanizeKernelError(kernelFaceHit.code, { gpuFreeRows: gpuRows }) ?? startupNote;
         }
+        let logErrorSection: Record<string, unknown> | null = null;
+        try {
+          if (existsSync(logPath)) {
+            const fullLog = readFileSync(logPath, "utf8");
+            // wholeLimitBytes=0 强制提取报错段，避免短崩溃日志走 whole 模式导致报错段为空
+            const excerpt = excerptTrainingLog(fullLog, { wholeLimitBytes: 0 });
+            if (excerpt.mode === "excerpt" && excerpt.error_section !== undefined) {
+              logErrorSection = excerpt.error_section as unknown as Record<string, unknown>;
+            }
+          }
+        } catch {
+          logErrorSection = null;
+        }
         return asToolValue({
           started: false,
           error: "startup_failed",
@@ -1668,6 +2184,8 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
           run_id: args.run_id,
           train_sh: args.train_sh,
           log_tail: probe.tail.slice(-800),
+          log_error_section: logErrorSection,
+          diagnose_hint: "用 atf_run_training 的 action=diagnose 取失败诊断材料（完整日志、启动命令、参数）",
           note: startupNote,
         });
       }
@@ -1701,7 +2219,11 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
         ? "探活已确认进料（SHA=pass/ADMISSION=pass 且进程存活）"
         : `探活窗口（${String(resolveStartupProbeMs(process.env))}ms）内未见进料行但进程存活（llamafactory 启动中）——status 跟进确认`;
 
-      registerCompletionWake(runDir, exec);
+      // 探测被命名域拒绝（refused !== null）时会话存亡未知，按活着处理：宁可不叫也不误报失败
+      registerCompletionWake(runDir, exec, 60_000, 150, () => {
+        const p = probeSession(sessionBase);
+        return p.present || p.refused !== null;
+      });
       return asToolValue({
         started: true,
         tmux: sessionName,
@@ -2853,6 +3375,17 @@ const trainUserSummaryOf = (receipt: Record<string, unknown>, ok: boolean, actio
       next: "训练完成或失败时会自动通知你;也可以随时问进度",
     };
   }
+  if (action === "diagnose") {
+    return {
+      conclusion: receipt["started"] === false
+        ? `该任务尚未启动过训练（${runId || "本 run"}）`
+        : `训练失败诊断材料已读取（${runId || "本 run"}）`,
+      stage: "只读诊断查询已完成",
+      next: receipt["started"] === false
+        ? "先走训练准备生成启动件，再发起训练启动"
+        : "结合回执里的报错日志、启动命令、训练参数与显卡状态判断原因",
+    };
+  }
   return {
     conclusion: `训练状态已查询（${runId || "本 run"}）`,
     stage: "八段任务卡已随回执呈现",
@@ -2884,7 +3417,7 @@ const instrumentTrainOutcome = <T>(tool: T): T => {
     const payload = receipt as Record<string, unknown>;
     const rawAction = (args as { action?: unknown } | null | undefined)?.action;
     const action = typeof rawAction === "string" ? rawAction : undefined;
-    const ok = !receiptIsFailure(payload);
+    const ok = action === "diagnose" ? payload["error"] === undefined : !receiptIsFailure(payload);
     const decorated = decorateOutcome(
       payload, sessionIdOf(exec) ?? null, TRAIN_TOOL_NAME, ok, trainUserSummaryOf(payload, ok, action),
     );
@@ -2911,7 +3444,13 @@ const instrumentTrainOutcome = <T>(tool: T): T => {
     let terminalNotice: UserSummary | null = null;
     if (action === "status" && ok) {
       const statusValue = payload as unknown as TrainingStatusValue;
-      if (trainTerminalNoticeOf(statusValue) !== null) {
+      // 失败事实在场时不判「已完成」：训练崩了（或根本没起过）时前面的段都是 done，只按「有段完成
+      // 且进程不在」会把失败说成完成，并把 agent 叫去走评估。失败由看门表的失败分支与回执里的
+      // diagnose_hint 承载，这里不重复叫。
+      const failedFacts = statusValue.completion_status === "failed"
+        || (typeof statusValue.exit_code === "number" && statusValue.exit_code !== 0)
+        || (statusValue.started_at != null && (statusValue.loss_points ?? 0) === 0 && !(Array.isArray(statusValue.ckpts) && statusValue.ckpts.length > 0));
+      if (!failedFacts && trainTerminalNoticeOf(statusValue) !== null) {
         const runKey = `${sessionIdOf(exec) ?? "anon"}:${statusValue.run_id ?? ""}`;
         if (!trainTerminalNotified.has(runKey)) {
           trainTerminalNotified.add(runKey);

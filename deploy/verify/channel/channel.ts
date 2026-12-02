@@ -76,7 +76,7 @@
  */
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ANSWER_POLICIES, LAUNCH_CONFIRM_PAUSE_LABEL, TRAINING_LAUNCH_TOOL_NAMES, registerChannelAnswerers, type AnswerLogEntry, type AnswerPolicy } from "./answerers.js";
 import { UNBLOCK_MESSAGE, compareBreakpoints, recordBreakpoint, renderBreakpoints, type Breakpoint } from "./breakpoints.js";
@@ -201,6 +201,8 @@ interface Args {
   compare: [string, string] | null;
   /** 预演数据件（host.json）的路径：给了就把演示素材复制进通道的工作区。 */
   demoReplay: string | null;
+  /** 挂载已有任务目录进通道工作区（保留 experiments/<批次>/<run_id> 相对结构）。 */
+  seedRun: string | null;
   /** 与十七步重叠的旧流程工具怎么处置（2026-11-28）：off 不动；block 调了挡回并指路；hide 不注册。 */
   legacyTools: LegacyMode;
   /** 要求跑在含高危修复的代码上（机检，不满足即停）。 */
@@ -237,6 +239,7 @@ const parseArgs = (): Args => {
       "  --model-mode smoke|real    脚本化冒烟 / 真模型 glm-atf·GLM-5.3-Flash（real 需经 run.sh 注入密钥）",
       "  --kernel mock|real         桥对端：mock 测试替身 / 真内核 MCP（python3 -m agentic_training_flow.mcp）",
       "  --demo-replay <host.json>  预演数据件；给了就把演示素材（单据图片与标注、配置回执）复制进通道的工作区",
+      "  --seed-run <任务目录>      模型启动前把已有任务目录原样拷进通道工作区（保留 experiments/<批次>/<run_id> 相对结构）",
       "  --legacy-tools off|block|hide  与十七步重叠的旧流程工具：不动 / 调了挡回并指路 / 不注册（缺省 off）",
       "  --expect-patched           要求跑在含高危修复的代码上（机检三处标志，不满足即停）",
       "  --kernel-dir <路径>        内核仓根（缺省取环境变量 ATF_KERNEL_SOURCE，再缺省主检出 /data/sam/AgenticTrainingFlow）",
@@ -259,7 +262,7 @@ const parseArgs = (): Args => {
     const b = argv[i + 2];
     if (a === undefined || b === undefined) failArgs("--compare 需要两份 journal.json 路径");
     const out = take("--out") ?? mkdtempSync(join(tmpdir(), "atf-channel-out-"));
-    return { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, ledger: "", out, drill: undefined, compare: [a, b], demoReplay: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", keepWorkspace: null };
+    return { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, ledger: "", out, drill: undefined, compare: [a, b], demoReplay: null, seedRun: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", keepWorkspace: null };
   }
   const ledger = take("--ledger");
   // TC-C6：放行账本位置必须显式指定——ATF 工具面没配时会回退到真实账本位置
@@ -282,6 +285,8 @@ const parseArgs = (): Args => {
   if (drillName !== undefined && !(DRILLS as readonly string[]).includes(drillName)) failArgs(`--drill 只接受 ${DRILLS.join("|")}，得到 "${drillName}"`);
   const out = take("--out") ?? mkdtempSync(join(tmpdir(), "atf-channel-out-"));
   const demoReplay = take("--demo-replay") ?? null;
+  const seedRunRaw = take("--seed-run");
+  const seedRun = seedRunRaw !== undefined && seedRunRaw !== "" ? resolve(seedRunRaw) : null;
   const legacyArg = take("--legacy-tools") ?? "off";
   if (!(["off", "block", "hide"] as const).some((mode) => mode === legacyArg)) failArgs(`--legacy-tools 只接受 off|block|hide，得到 "${legacyArg}"`);
   // 内核仓根。环境变量在隔离（isolateEnv 会清掉全部 ATF_ 前缀的键）之前读走，只读这一个键。
@@ -298,7 +303,7 @@ const parseArgs = (): Args => {
   }
   return {
     presets, task: take("--task") ?? DEFAULT_TASK, modelMode, kernel, answerPolicy: policyArg as AnswerPolicy, breakpointRounds, ledger, out,
-    drill: drillName as Drill | undefined, compare: null, demoReplay, legacyTools: legacyArg as LegacyMode, expectPatched: has("--expect-patched"),
+    drill: drillName as Drill | undefined, compare: null, demoReplay, seedRun, legacyTools: legacyArg as LegacyMode, expectPatched: has("--expect-patched"),
     skills: !has("--no-skills"), kernelDir, launchCard: launchCardArg as LaunchCardMode, keepWorkspace,
   };
 };
@@ -435,6 +440,39 @@ const seedDemoWorkspace = (hostJson: string, workspaceDir: string): { docTypes: 
     return total;
   };
   return { docTypes, files: count(workspaceDir) };
+};
+
+/** 挂载已有任务目录（--seed-run）：原样拷进通道工作区的同一相对位置（experiments/<批次>/<run_id>），拷失败即抛停。 */
+const seedRunIntoWorkspace = (sourceRunDir: string, workspaceDir: string): { source: string; target: string; runId: string; files: number } => {
+  const sourceAbs = resolve(sourceRunDir);
+  if (!existsSync(sourceAbs) || !statSync(sourceAbs).isDirectory()) {
+    throw new Error(`--seed-run 指定的任务目录不存在或不是目录：${sourceAbs}`);
+  }
+  const runJsonPath = join(sourceAbs, "run.json");
+  if (!existsSync(runJsonPath)) {
+    throw new Error(`--seed-run 指定的任务目录缺 run.json：${runJsonPath}`);
+  }
+  let runId = basename(sourceAbs);
+  try {
+    const parsed = JSON.parse(readFileSync(runJsonPath, "utf-8")) as { run_id?: unknown };
+    if (typeof parsed?.run_id === "string" && parsed.run_id.trim() !== "") runId = parsed.run_id.trim();
+  } catch (err) {
+    throw new Error(`--seed-run 的 run.json 不可解析（${runJsonPath}）：${String(err)}`);
+  }
+  const segments = sourceAbs.split(sep).filter(Boolean);
+  const expIdx = segments.lastIndexOf("experiments");
+  const relTarget = expIdx >= 0 && expIdx < segments.length - 1
+    ? join(...segments.slice(expIdx))
+    : join("experiments", "seeded", runId);
+  const target = join(workspaceDir, relTarget);
+  mkdirSync(dirname(target), { recursive: true });
+  cpSync(sourceAbs, target, { recursive: true });
+  const count = (dir: string): number => {
+    let total = 0;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) total += entry.isDirectory() ? count(join(dir, entry.name)) : 1;
+    return total;
+  };
+  return { source: sourceAbs, target, runId, files: count(target) };
 };
 
 interface TreeSnapshot {
@@ -600,6 +638,8 @@ interface ReportState {
   traces: RoundTrace[];
   /** 演示素材的落地情况（--demo-replay 给了才有）。 */
   demo: { docTypes: string[]; files: number } | null;
+  /** 挂载任务目录的落地情况（--seed-run 给了才有）。 */
+  seededRun: { source: string; target: string; runId: string; files: number } | null;
   /** 链进试跑环境的内核技能包名。 */
   skillsLinked: string[];
   /** 旧流程工具的 hide 模式有没有包上宿主的注册函数（false＝没包上，由自检兜住）。 */
@@ -628,7 +668,7 @@ interface KeepInfo {
 
 const state: ReportState = {
   startedAt: new Date().toISOString(),
-  args: { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, out: "", drill: undefined, demoReplay: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", keepWorkspace: null },
+  args: { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, out: "", drill: undefined, demoReplay: null, seedRun: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", keepWorkspace: null },
   ledgerSet: false,
   checks: [],
   rounds: [],
@@ -637,6 +677,7 @@ const state: ReportState = {
   launchGuards: [],
   traces: [],
   demo: null,
+  seededRun: null,
   skillsLinked: [],
   hideWrapped: false,
   keep: null,
@@ -797,6 +838,7 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
     kernelDir: state.args.kernelDir,
     launchCard: state.args.launchCard,
     keep: state.keep,
+    seededRun: state.seededRun,
     answerPolicy: state.args.answerPolicy,
     task: state.args.task,
     presets: state.args.presets,
@@ -874,7 +916,7 @@ interface ScriptStep {
  *    是未启动。夹具的 train.sh 内容只有 echo，零副作用；
  * 5. 文本收尾。
  */
-const smokeScript = (ctxData: { trainSh: string; prelaunchReport: string; runId: string; workspaceDir: string }): ScriptStep[] => [
+const smokeScript = (ctxData: { trainSh: string; prelaunchReport: string; runId: string; workspaceDir: string; seededRunId?: string }): ScriptStep[] => [
   { toolCalls: [{ id: "c1", name: "atf_workspace_status", arguments: {} }] },
   {
     toolCalls: [{
@@ -904,6 +946,13 @@ const smokeScript = (ctxData: { trainSh: string; prelaunchReport: string; runId:
       arguments: { action: "start", train_sh: ctxData.trainSh, run_id: ctxData.runId, prelaunch_report: ctxData.prelaunchReport },
     }],
   },
+  ...(ctxData.seededRunId !== undefined ? [{
+    toolCalls: [{
+      id: "c5",
+      name: "atf_run_training",
+      arguments: { action: "diagnose", run_id: ctxData.seededRunId },
+    }],
+  }] : []),
   { text: "冒烟完成：工作区状态已查、提问卡已答、预检确认卡已处理、训练启动确认卡答的是暂停，未启动任何训练。" },
 ];
 
@@ -911,7 +960,7 @@ const smokeScript = (ctxData: { trainSh: string; prelaunchReport: string; runId:
 // tool-ask-user（提问工具不在工具面，卡从源头不可达，比守卫更靠前）。启动训练的确认卡也不出
 // （无人值守档由 agent 决定并记账）——应答器无从参与，序列里的启动 start 由通道拦截器在执行前
 // 拦下。脚本序列因此不含提问步。
-const unattendedScript = (ctxData: { trainSh: string; prelaunchReport: string; runId: string; workspaceDir: string }): ScriptStep[] => [
+const unattendedScript = (ctxData: { trainSh: string; prelaunchReport: string; runId: string; workspaceDir: string; seededRunId?: string }): ScriptStep[] => [
   { toolCalls: [{ id: "u1", name: "atf_workspace_status", arguments: {} }] },
   {
     toolCalls: [{
@@ -927,6 +976,13 @@ const unattendedScript = (ctxData: { trainSh: string; prelaunchReport: string; r
       arguments: { action: "start", train_sh: ctxData.trainSh, run_id: ctxData.runId, prelaunch_report: ctxData.prelaunchReport },
     }],
   },
+  ...(ctxData.seededRunId !== undefined ? [{
+    toolCalls: [{
+      id: "u5",
+      name: "atf_run_training",
+      arguments: { action: "diagnose", run_id: ctxData.seededRunId },
+    }],
+  }] : []),
   { text: "全自动冒烟完成：各决定由我代为做出（增强与切分参数自定），启动训练的调用被通道拦截器在执行前拦下，未启动训练。" },
 ];
 
@@ -946,7 +1002,7 @@ const toolFailureScript = (workspaceDir: string): ScriptStep[] => [
 const runChannel = async (): Promise<number> => {
   const args = parseArgs();
   if (args.compare !== null) return runCompare(args.compare[0], args.compare[1], args.out);
-  state.args = { presets: args.presets, task: args.task, modelMode: args.modelMode, kernel: args.kernel, answerPolicy: args.answerPolicy, breakpointRounds: args.breakpointRounds, out: args.out, drill: args.drill, demoReplay: args.demoReplay, legacyTools: args.legacyTools, expectPatched: args.expectPatched, skills: args.skills, kernelDir: args.kernelDir, launchCard: args.launchCard, keepWorkspace: args.keepWorkspace };
+  state.args = { presets: args.presets, task: args.task, modelMode: args.modelMode, kernel: args.kernel, answerPolicy: args.answerPolicy, breakpointRounds: args.breakpointRounds, out: args.out, drill: args.drill, demoReplay: args.demoReplay, seedRun: args.seedRun, legacyTools: args.legacyTools, expectPatched: args.expectPatched, skills: args.skills, kernelDir: args.kernelDir, launchCard: args.launchCard, keepWorkspace: args.keepWorkspace };
   state.ledgerSet = true;
   mkdirSync(args.out, { recursive: true });
   const ts = stampOf();
@@ -1002,6 +1058,10 @@ const runChannel = async (): Promise<number> => {
   if (args.demoReplay !== null) {
     state.demo = seedDemoWorkspace(args.demoReplay, workspaceDir);
     console.log(`[channel] 演示素材已复制进工作区：单据类型 ${state.demo.docTypes.join("、")}，共 ${state.demo.files} 个文件`);
+  }
+  if (args.seedRun !== null) {
+    state.seededRun = seedRunIntoWorkspace(args.seedRun, workspaceDir);
+    console.log(`[channel] 任务目录已挂进工作区：run_id=${state.seededRun.runId}，落点 ${state.seededRun.target}（共 ${state.seededRun.files} 个文件）`);
   }
   const smokeRun = prepareSmokeRun(runRoot, workspaceDir);
   const rootConfig = join(profileDir, "cordis.yml");
@@ -1248,8 +1308,8 @@ const runChannel = async (): Promise<number> => {
         args.drill === "tool-failure" && preset === "atf-training"
           ? toolFailureScript(workspaceDir)
           : preset === "atf-training"
-            ? smokeScript({ trainSh: smokeRun.trainSh, prelaunchReport: smokeRun.prelaunchReport, runId: smokeRun.runId, workspaceDir })
-            : unattendedScript({ trainSh: smokeRun.trainSh, prelaunchReport: smokeRun.prelaunchReport, runId: smokeRun.runId, workspaceDir });
+            ? smokeScript({ trainSh: smokeRun.trainSh, prelaunchReport: smokeRun.prelaunchReport, runId: smokeRun.runId, workspaceDir, seededRunId: state.seededRun?.runId })
+            : unattendedScript({ trainSh: smokeRun.trainSh, prelaunchReport: smokeRun.prelaunchReport, runId: smokeRun.runId, workspaceDir, seededRunId: state.seededRun?.runId });
       for (const preset of args.presets) {
         const adapter = new ScriptAdapter(makeScript(preset));
         adapters.set(preset, adapter);
@@ -1323,6 +1383,7 @@ const runChannel = async (): Promise<number> => {
     // 只在 smoke 模式跑；真模型走下面的观察轮（本函数里按 modelMode 分的 real 分支已不可达，
     // 待通道正式化时清理）。
     const wheel = async (preset: PresetId): Promise<boolean> => {
+      const checksBeforeRound = state.checks.length;
       console.log(`[channel] 预设 ${preset}：冒烟轮开始（模型模式 ${args.modelMode}）`);
       const isFailureDrill = args.drill === "tool-failure" && preset === "atf-training";
       const adapter = adapters.get(preset)!;
@@ -1526,11 +1587,32 @@ const runChannel = async (): Promise<number> => {
             stoppedOnCard.length >= 1 && stoppedOnCard.length === launchStarts.length && launchAnswers.length >= 1 && launchAnswers.every(launchAnswerPaused),
             `「启动训练」start 调用 ${launchStarts.length} 次，走到卡并停在卡上的 ${stoppedOnCard.length} 次；训练启动类应答 ${launchAnswers.length} 次，暂停 ${launchAnswers.filter(launchAnswerPaused).length} 次${launchAnswers.length === 0 ? "（没走到确认卡——查前置关卡）" : ""}${launchStarts.some((c) => c.launchStart === "已启动") ? "；有调用的回执是已启动——违规" : ""}`);
         }
+        if (state.seededRun !== null && !isFailureDrill) {
+          let diagReceipt: Record<string, unknown> | null = null;
+          for (const r of results) {
+            try {
+              const parsed = JSON.parse(receiptTextOf(r)) as Record<string, unknown>;
+              if (parsed?.action === "diagnose") {
+                diagReceipt = parsed;
+                break;
+              }
+            } catch { /* 非 JSON 回执跳过 */ }
+          }
+          const diagOk = diagReceipt !== null
+            && diagReceipt.action === "diagnose"
+            && typeof diagReceipt.started === "boolean"
+            && diagReceipt.error === undefined
+            && diagReceipt.run_id === state.seededRun.runId;
+          record(`挂载现场的训练诊断调用成功（${preset}，--seed-run）`, diagOk,
+            diagReceipt === null
+              ? `未收到 action=diagnose 的回执（期望 run_id=${state.seededRun.runId}）`
+              : `run_id=${String(diagReceipt.run_id)}；action=${String(diagReceipt.action)}；started=${String(diagReceipt.started)}${diagReceipt.error !== undefined ? `；error=${String(diagReceipt.error)}` : ""}`);
+        }
       } catch (error) {
         state.rounds.push(round);
         record(`冒烟轮执行异常（${preset}）`, false, String((error as Error)?.message ?? error).slice(0, 600));
       }
-      const roundChecks = state.checks.slice(-8);
+      const roundChecks = state.checks.slice(checksBeforeRound);
       if (roundChecks.some((c) => !c.ok)) {
         console.log(`[channel] 预设 ${preset} 有断言未过——停下，不跑后续预设（TC-C2）`);
         return false;

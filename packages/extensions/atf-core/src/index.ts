@@ -356,3 +356,25 @@ export * from "./workspaceTools.js";
 // ── 从 src/core 迁入（2026-11-23）──
 export * from "./canonicalDigest.js";
 export * from "./confirmRequest.js";
+
+// ── 训练失败诊断（启动事实＋日志截取纯函数）──
+export {
+  TRAINING_LAUNCH_FACTS_REL,
+  readTrainingLaunchFacts,
+  writeTrainingLaunchFacts,
+} from "./trainingLaunchFacts.js";
+export type {
+  TrainingLaunchFacts,
+} from "./trainingLaunchFacts.js";
+export {
+  excerptTrainingLog,
+  sliceTrainingLog,
+} from "./trainingLogExcerpt.js";
+export type {
+  ExcerptTrainingLogOptions,
+  LogExcerpt,
+  LogLine,
+  LogSection,
+  LogSlice,
+  SliceTrainingLogRequest,
+} from "./trainingLogExcerpt.js";
