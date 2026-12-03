@@ -202,7 +202,8 @@ describe("D82 §一.6——非行为面中性化锚（文件级 grep，审计件
     expect(source).toContain("「继续训练：<单据短名> N类」");
     expect(source).toContain("title 首段短名，防止超长");
   });
-  it("trainingFace doc_type 描述去「如 装箱单」、保留中性缺省「单据」语义", () => {
-    expect(trainingSource()).toContain('单据类型名（缺省沿脚本中性缺省「单据」）');
+  it("trainingFace doc_type 参数已退役（单类专用入参）；描述里不再出现「如 装箱单」", () => {
+    expect(trainingSource()).not.toMatch(/doc_type: \{ type: "string"/);
+    expect(trainingSource()).not.toContain("如 装箱单");
   });
 });

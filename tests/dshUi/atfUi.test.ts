@@ -942,19 +942,18 @@ describe("批㉛段3.1 右栏监控面（Loss 历史回退＋评估 KPI＋环境
     expect(parseEvalMetrics(null, "x")).toBeNull();
     expect(parseEvalMetrics("junk", "x")).toBeNull();
   });
-  it("latestEvalMetrics：轮目录取 N 最大者（orch/eval/metrics_summary.json），无轮回退 eval 根", () => {
+  it("latestEvalMetrics：轮目录取 N 最大者（outputs/metrics_summary.json），没有完成轮＝null", () => {
     const root = tempRoot();
     const runDir = join(root, "run-e");
-    mkdirSync(join(runDir, "eval", "3-20261003", "orch", "eval"), { recursive: true });
-    mkdirSync(join(runDir, "eval", "4-20261004", "orch", "eval"), { recursive: true });
-    writeFileSync(join(runDir, "eval", "3-20261003", "orch", "eval", "metrics_summary.json"), JSON.stringify({ model: "old", micro: { f1: 0.1 } }));
-    writeFileSync(join(runDir, "eval", "4-20261004", "orch", "eval", "metrics_summary.json"), JSON.stringify({ model: "new", pages: 10, micro: { f1: 0.26 } }));
+    mkdirSync(join(runDir, "eval", "3-20261003", "outputs"), { recursive: true });
+    mkdirSync(join(runDir, "eval", "4-20261004", "outputs"), { recursive: true });
+    writeFileSync(join(runDir, "eval", "3-20261003", "outputs", "metrics_summary.json"), JSON.stringify({ model: "old", micro: { f1: 0.1 } }));
+    writeFileSync(join(runDir, "eval", "4-20261004", "outputs", "metrics_summary.json"), JSON.stringify({ model: "new", pages: 10, micro: { f1: 0.26 } }));
     expect(latestEvalMetrics(runDir)).toMatchObject({ round: "4-20261004", f1: 0.26 });
-    // 无轮目录：eval 根 metrics_summary 兜底（round=latest）
+    // 没有完成轮＝null
     rmSync(join(runDir, "eval", "3-20261003"), { recursive: true });
     rmSync(join(runDir, "eval", "4-20261004"), { recursive: true });
-    writeFileSync(join(runDir, "eval", "metrics_summary.json"), JSON.stringify({ model: "root-fallback", micro: { f1: 0.2 } }));
-    expect(latestEvalMetrics(runDir)).toMatchObject({ round: "latest", model: "root-fallback" });
+    expect(latestEvalMetrics(runDir)).toBeNull();
   });
   it("buildEnvSurface：IterationConfig 同源（基模型取尾段/数据集键逗连/deepspeed）；缺席如实 —（lane 行随 G3 退役）", () => {
     const env = buildEnvSurface(
@@ -968,9 +967,9 @@ describe("批㉛段3.1 右栏监控面（Loss 历史回退＋评估 KPI＋环境
     const root = tempRoot();
     const runDir = join(root, "run-m31");
     mkdirSync(join(runDir, "training", "checkpoint-10"), { recursive: true });
-    mkdirSync(join(runDir, "eval", "4-20261004", "orch", "eval"), { recursive: true });
+    mkdirSync(join(runDir, "eval", "4-20261004", "outputs"), { recursive: true });
     writeFileSync(join(runDir, "training", "checkpoint-10", "trainer_state.json"), JSON.stringify({ log_history: [{ step: 1, loss: 1.2 }] }));
-    writeFileSync(join(runDir, "eval", "4-20261004", "orch", "eval", "metrics_summary.json"), JSON.stringify({ model: "m", micro: { f1: 0.3, precision: 0.4, recall: 0.5 }, page_exact_rate: 0.1, pages: 9 }));
+    writeFileSync(join(runDir, "eval", "4-20261004", "outputs", "metrics_summary.json"), JSON.stringify({ model: "m", micro: { f1: 0.3, precision: 0.4, recall: 0.5 }, page_exact_rate: 0.1, pages: 9 }));
     const scan = scanRunDir(root, "run-m31");
     expect(scan.metrics).toMatchObject({ round: "4-20261004", f1: 0.3, exact: 0.1 });
     expect(scan.env).toMatchObject({ base_model: "—", deepspeed: "—" });
@@ -990,10 +989,10 @@ describe("批㉛段3.1 右栏监控面（Loss 历史回退＋评估 KPI＋环境
     const root = tempRoot();
     const runDir = join(root, "run-art");
     mkdirSync(join(runDir, "launch"), { recursive: true });
-    mkdirSync(join(runDir, "eval", "4-20261004", "orch", "eval"), { recursive: true });
+    mkdirSync(join(runDir, "eval", "4-20261004", "outputs"), { recursive: true });
     writeFileSync(join(runDir, "launch", "launch_manifest.json"), "{}");
-    writeFileSync(join(runDir, "eval", "4-20261004", "orch", "eval", "metrics_summary.json"), JSON.stringify({ model: "m", micro: {} }));
-    for (const f of ["badcases.jsonl", "raw_predictions.jsonl", "indexes.csv"]) writeFileSync(join(runDir, "eval", f), "x");
+    writeFileSync(join(runDir, "eval", "4-20261004", "outputs", "metrics_summary.json"), JSON.stringify({ model: "m", micro: {} }));
+    for (const f of ["badcases.jsonl", "raw_predictions.jsonl", "indexes.csv"]) writeFileSync(join(runDir, "eval", "4-20261004", "outputs", f), "x");
     const scan = scanRunDir(root, "run-art");
     const rows = buildArtifactsSnapshot([scan]).runs[0]?.artifacts ?? [];
     const names = rows.map((r) => r.name);
@@ -1002,13 +1001,6 @@ describe("批㉛段3.1 右栏监控面（Loss 历史回退＋评估 KPI＋环境
     expect(names).toContain("eval badcases.jsonl");
     expect(names).toContain("eval raw_predictions.jsonl");
     expect(names).toContain("eval indexes.csv");
-    // 无轮目录（metrics.round=latest）→ eval 根兜底行（不带轮名）——根 metrics_summary 在场才入列
-    const snap2 = buildArtifactsSnapshot([{ ...scan, metrics: { round: "latest" } }]);
-    expect((snap2.runs[0]?.artifacts ?? []).map((r) => r.name)).not.toContain("eval metrics_summary");
-    writeFileSync(join(runDir, "eval", "metrics_summary.json"), JSON.stringify({ model: "root", micro: {} }));
-    const scanLate = scanRunDir(root, "run-art");
-    const snap3 = buildArtifactsSnapshot([{ ...scanLate, metrics: { round: "latest" } }]);
-    expect((snap3.runs[0]?.artifacts ?? []).map((r) => r.name)).toContain("eval metrics_summary");
   });
 });
 
@@ -1108,10 +1100,10 @@ describe("批㉝H GPU 多卡聚合（gpu_all 采集解析＋绑卡声明两态�
 });
 
 describe("批㉞H 两轮评估对比（badcases 计数＋轮面扫描组装＋快照下发）", () => {
-  /** 双轮夹具：3-20261003（无口径键＋含 finish=length 截断行）／4-20261004（口径 12800＋全 stop）；1-20260999 无 orch/eval 不入列。 */
+  /** 双轮夹具：3-20261003（无口径键＋含 finish=length 截断行）／4-20261004（口径 12800＋全 stop）；1-20260999 无 outputs 不入列。 */
   const seedCompareRounds = (runDir: string): void => {
     const mk = (round: string, summary: Record<string, unknown>, badcases: string | null) => {
-      const dir = join(runDir, "eval", round, "orch", "eval");
+      const dir = join(runDir, "eval", round, "outputs");
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, "metrics_summary.json"), JSON.stringify(summary));
       if (badcases !== null) writeFileSync(join(dir, "badcases.jsonl"), badcases);
@@ -1139,7 +1131,7 @@ describe("批㉞H 两轮评估对比（badcases 计数＋轮面扫描组装＋�
     const root = tempRoot();
     const runDir = join(root, "run-cmp");
     seedCompareRounds(runDir);
-    const text = readFileSync(join(runDir, "eval", "3-20261003", "orch", "eval", "badcases.jsonl"), "utf8");
+    const text = readFileSync(join(runDir, "eval", "3-20261003", "outputs", "badcases.jsonl"), "utf8");
     expect(parseEvalBadcases(text)).toEqual({
       total: 4,
       finish_reason: { stop: 3, length: 1 },
@@ -1151,18 +1143,18 @@ describe("批㉞H 两轮评估对比（badcases 计数＋轮面扫描组装＋�
     const root = tempRoot();
     const runDir = join(root, "run-cmp");
     seedCompareRounds(runDir);
-    const text = readFileSync(join(runDir, "eval", "4-20261004", "orch", "eval", "badcases.jsonl"), "utf8");
+    const text = readFileSync(join(runDir, "eval", "4-20261004", "outputs", "badcases.jsonl"), "utf8");
     expect(parseEvalBadcases(text)).toEqual({ total: 2, finish_reason: { stop: 2 }, by_field: { container_no: 1, seal_no: 1 } });
     expect(parseEvalBadcases("")).toEqual({ total: 0, finish_reason: {}, by_field: {} });
   });
-  it("scanEvalRounds 对比组装：两轮按 N 升序（口径键轮A null／轮B 12800；fields_f1 轮B 缺键如实短面；无 orch/eval 轮不入列；badcases 缺席轮 null）", async () => {
+  it("scanEvalRounds 对比组装：两轮按 N 升序（口径键轮A null／轮B 12800；fields_f1 轮B 缺键如实短面；无 outputs 轮不入列；badcases 缺席轮 null）", async () => {
     const { scanEvalRounds } = await import("../../packages/extensions/atf-ui/src/server.js");
     const root = tempRoot();
     const runDir = join(root, "run-cmp");
     seedCompareRounds(runDir);
     // 再造一轮有 metrics 无 badcases（缺席面如实 null）
-    mkdirSync(join(runDir, "eval", "5-20261005", "orch", "eval"), { recursive: true });
-    writeFileSync(join(runDir, "eval", "5-20261005", "orch", "eval", "metrics_summary.json"), JSON.stringify({ model: "m5", micro: { f1: 0.5 }, fields: {} }));
+    mkdirSync(join(runDir, "eval", "5-20261005", "outputs"), { recursive: true });
+    writeFileSync(join(runDir, "eval", "5-20261005", "outputs", "metrics_summary.json"), JSON.stringify({ model: "m5", micro: { f1: 0.5 }, fields: {} }));
     const rounds = scanEvalRounds(runDir);
     expect(rounds.map((r) => r.round)).toEqual(["3-20261003", "4-20261004", "5-20261005"]);
     expect(rounds[0]?.metrics).toMatchObject({ f1: 0.465, max_completion_tokens: null });
@@ -1239,8 +1231,8 @@ describe("批㊶-L L-2 segments 补 evaluate 推导", () => {
   it("metrics_summary 在场 → evaluate done；缺席 → pending（false；批㊶-N 段序守卫下前序全成立）", () => {
     const root = tempRoot();
     const runDir = join(root, "run-ev");
-    mkdirSync(join(runDir, "eval"), { recursive: true });
-    writeFileSync(join(runDir, "eval", "metrics_summary.json"), "{}");
+    mkdirSync(join(runDir, "eval", "1-20261013", "outputs"), { recursive: true });
+    writeFileSync(join(runDir, "eval", "1-20261013", "outputs", "metrics_summary.json"), "{}");
     mkdirSync(join(runDir, "training"), { recursive: true });
     writeFileSync(join(runDir, "training", "loss-series.json"), "[]");
     for (const [dir, file] of [["", "registration.json"], ["", "label_qc"], ["webui", "config-snapshot.json"], ["", "contract-candidate.json"], ["", "split"], ["launch", "train.sh"]] as Array<[string, string]>) {
@@ -1255,7 +1247,7 @@ describe("批㊶-L L-2 segments 补 evaluate 推导", () => {
 
 describe("批㊶-M2 段 2 scanRuns 特征过滤（布局规范＋防御）", () => {
   it("有特征收录：webui/ 或 training/ 或 eval/ 或 prep/ 或 launch_manifest.json 任一", () => {
-    for (const rel of ["webui/x.json", "training/loss.json", "eval/metrics_summary.json", "prep/iteration-config.json", "launch_manifest.json"]) {
+    for (const rel of ["webui/x.json", "training/loss.json", "eval/1-20261013/outputs/metrics_summary.json", "prep/iteration-config.json", "launch_manifest.json"]) {
       const root = tempRoot();
       const runDir = join(root, "run-f");
       mkdirSync(join(runDir, rel, ".."), { recursive: true });
@@ -1448,8 +1440,8 @@ describe("批㊶-S3 S-B2——八段卡判据链修复（lit 硬伤/级联抑制
     mkdirSync(join(runDir, "training"), { recursive: true });
     writeFileSync(join(runDir, "training", "adapter_model.safetensors"), "x");
     writeFileSync(join(runDir, "training", "all_results.json"), "{}\n");
-    mkdirSync(join(runDir, "eval", "1-20261013", "orch", "eval"), { recursive: true });
-    writeFileSync(join(runDir, "eval", "1-20261013", "orch", "eval", "metrics_summary.json"), "{}\n");
+    mkdirSync(join(runDir, "eval", "1-20261013", "outputs"), { recursive: true });
+    writeFileSync(join(runDir, "eval", "1-20261013", "outputs", "metrics_summary.json"), "{}\n");
     const scan = scanRunDir(root, "run-tail");
     expect(scan.segments.training).toBe(true);
     expect(scan.segments.evaluate).toBe(true);

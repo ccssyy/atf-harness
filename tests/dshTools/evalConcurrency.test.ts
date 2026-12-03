@@ -76,7 +76,7 @@ open(os.path.join(out, "eval_orchestration.sh"), "w").write(
   "#!/bin/bash\\n"
   + "printf '%s\\\\n' \\"$@\\" > " + out + "/argv-capture.txt\\n"
   + "runner_invocation=\\"--concurrency " + cc + "\\"\\n"
-  + "sleep 2\\nexit 0\\n")
+  + "sleep 60\\n")
 open(os.path.join(out, "eval_plan.json"), "w").write(json.dumps({"schema_version": "EvalOrchestrationPlan/v1", "request_concurrency": int(cc)}))
 print("{}")`);
   writeFileSync(join(dir, "build_service_prelaunch_report.py"), `#!/usr/bin/env python3
@@ -159,8 +159,7 @@ const seedRun = (root: string, opts: { maxNumSeqs?: boolean } = {}): { assets: s
 
 const baseArgs = (root: string, f: { assets: string; serviceConfig: string; ckpt: string }): Record<string, unknown> => ({
   action: "start", run_id: RUN_ID, adapter_path: f.ckpt,
-  eval_assets_dir: f.assets, service_config: f.serviceConfig, env_profile: "a800-local", deploy: join(root, "deploy.local.yaml"),
-  assets_external_confirm: true,
+  service_config: f.serviceConfig, env_profile: "a800-local", deploy: join(root, "deploy.local.yaml"),
 });
 
 const orchName = (): string => resolveLaunchSessionName(evalOrchSessionBase(RUN_ID));
@@ -192,7 +191,7 @@ const probePrelaunchArgv = (root: string): string => latestRoundFile(root, join(
 
 describe("批D17——评估并发参数（缺省 1/传 4 透传/超容量拒/卡面并发行）", () => {
   const evalOf = (runsRoot: string, kernelDir: string, ctx: { get: (s: string) => unknown }): Tool =>
-    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
+    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir, evalLaunchSettleMs: 500 }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
 
   it("缺省不传 → prelaunch 命令含 --concurrency 1（无 recommended/reason）＋orch 脚本/plan 含 1", async () => {
     const root = tempRoot();

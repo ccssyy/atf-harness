@@ -60,6 +60,7 @@ import {
 import { detectAvailableGpuCount, checkTokenBudget } from "@atf/dsh-atf-core";
 import { listRegistryRecords, registeredWorkspaceRoots, resolveDshHome } from "../../../../src/core/workspace/workspaceRegistry.js";
 import { readAlerts } from "@atf/dsh-atf-core";
+import { evalFourSetFilesIn, evalFourSetReadyIn, evalOutputsDirOf } from "@atf/dsh-atf-core";
 
 /** Cordis 插件名。 */
 export const name = "atf-ui";
@@ -171,6 +172,8 @@ export interface RunScan {
   ckpts: string[];
   launch: LaunchSurface;
   metrics: EvalMetricsSurface | null;
+  /** 实际在场的评估产物路径（相对 run 根；来源 evalArtifactRelsOf——网页产物清单与评估报告行的数据源）。 */
+  eval_files: string[];
   env: EnvSurface;
   /** 批㊶-S3 S-B1：评估就绪进度投影面（orch/progress.jsonl 读账——additive，键面白名单）。 */
   eval_progress: EvalProgressFace | null;
@@ -290,8 +293,9 @@ export const parseEvalMetrics = (raw: unknown, round: string): EvalMetricsSurfac
   };
 };
 
-/** 最新评估轮发现：<run>/eval/<N-日期> 取 N 最大者；无轮目录回退 eval 根 metrics_summary.json。 */
-export const latestEvalMetrics = (runDir: string): EvalMetricsSurface | null => {  const evalRoot = join(runDir, "eval");
+/** 最新评估轮指标：<run>/eval/<N-日期> 取 N 最大者，读该轮 outputs/metrics_summary.json；没有完成轮＝null。 */
+export const latestEvalMetrics = (runDir: string): EvalMetricsSurface | null => {
+  const evalRoot = join(runDir, "eval");
   let best: { round: string; n: number } | null = null;
   try {
     for (const entry of readdirSync(evalRoot, { withFileTypes: true })) {
@@ -304,13 +308,8 @@ export const latestEvalMetrics = (runDir: string): EvalMetricsSurface | null => 
   } catch {
     return null;
   }
-  if (best !== null) {
-    const raw = readJsonFile(join(evalRoot, best.round, "orch", "eval", "metrics_summary.json"));
-    const parsed = parseEvalMetrics(raw, best.round);
-    if (parsed !== null) return parsed;
-  }
-  const rootRaw = readJsonFile(join(evalRoot, "metrics_summary.json"));
-  return parseEvalMetrics(rootRaw, "latest");
+  if (best === null) return null;
+  return parseEvalMetrics(readJsonFile(join(evalOutputsDirOf(join(evalRoot, best.round)), "metrics_summary.json")), best.round);
 };
 
 /** 批㉞H：单轮 badcases.jsonl 计数面（纯函数，vitest 直测）——finish_reason 分布
@@ -350,7 +349,7 @@ export interface EvalRoundFace {
   fields_f1: Record<string, number> | null;
 }
 
-/** 逐轮扫描 <run>/eval/<N-日期>/orch/eval/：metrics_summary 在场才入列（按 N 升序——
+/** 逐轮扫描 <run>/eval/<N-日期>/outputs/：metrics_summary 在场才入列（按 N 升序——
  *  对比选择器时间序）；badcases.jsonl 与 fields 缺席如实 null。 */
 export const scanEvalRounds = (runDir: string): EvalRoundFace[] => {
   const evalRoot = join(runDir, "eval");
@@ -366,7 +365,7 @@ export const scanEvalRounds = (runDir: string): EvalRoundFace[] => {
   found.sort((a, b) => a.n - b.n);
   const rounds: EvalRoundFace[] = [];
   for (const { name } of found) {
-    const evalDir = join(evalRoot, name, "orch", "eval");
+    const evalDir = evalOutputsDirOf(join(evalRoot, name));
     const summary = readJsonFile(join(evalDir, "metrics_summary.json"));
     const metrics = parseEvalMetrics(summary, name);
     if (metrics === null) continue;
@@ -603,21 +602,54 @@ const trainerLogOverWindow = (dir: string, liveness: ScanLiveness | undefined): 
   }
 };
 
-/** 批㊶-M 锚兼容：逐轮目录 eval/<round>/metrics_summary.json 扫描（任一轮在场即 true）。
- *  批㊶-S3 S-B2 锚布局补全：产品现役轮产物在 eval/<round>/orch/eval/metrics_summary.json
- *  （scanEvalRounds/evalStatus 同位）——旧锚只认轮根位，真实布局轮的评估段被误判 pending。 */
+/** 评估轮产物锚：任一轮的 outputs/metrics_summary.json 在场即 true（与 scanEvalRounds、评估段灯同位——
+ *  内核编排脚本把评估产物写在该轮的 outputs/ 下）。 */
 const evalRoundAnchored = (runDir: string): boolean => {
   const evalRoot = join(runDir, "eval");
   try {
     for (const entry of readdirSync(evalRoot, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      if (existsSync(join(evalRoot, entry.name, "metrics_summary.json"))) return true;
-      if (existsSync(join(evalRoot, entry.name, "orch", "eval", "metrics_summary.json"))) return true;
+      if (existsSync(join(evalOutputsDirOf(join(evalRoot, entry.name)), "metrics_summary.json"))) return true;
     }
   } catch {
     // eval 根缺失＝无轮产物
   }
   return false;
+};
+
+/** 评估四件套齐的轮在场即 true（checkpoint_eval 段灯锚——逐轮看 outputs/）。 */
+const evalFourSetAnchored = (runDir: string): boolean => {
+  const evalRoot = join(runDir, "eval");
+  try {
+    for (const entry of readdirSync(evalRoot, { withFileTypes: true })) {
+      if (entry.isDirectory() && evalFourSetReadyIn(join(evalRoot, entry.name))) return true;
+    }
+  } catch {
+    // eval 根缺失＝无轮产物
+  }
+  return false;
+};
+
+/** 最新一个四件套齐的评估轮里、实际在场的评估产物路径（相对 run 根、正斜杠；四件套顺序；没有＝空数组）。
+ *  网页产物清单与评估报告行的唯一数据源——网页端不再自己拼路径。 */
+export const evalArtifactRelsOf = (runDir: string): string[] => {
+  const evalRoot = join(runDir, "eval");
+  let best: { dir: string; n: number } | null = null;
+  try {
+    for (const entry of readdirSync(evalRoot, { withFileTypes: true })) {
+      const m = /^(\d+)-(\d{8})$/.exec(entry.name);
+      if (entry.isDirectory() && m !== null) {
+        const dir = join(evalRoot, entry.name);
+        const n = Number(m[1]);
+        if (evalFourSetReadyIn(dir) && (best === null || n > best.n)) best = { dir, n };
+      }
+    }
+  } catch {
+    return [];
+  }
+  if (best === null) return [];
+  const base = relative(runDir, evalOutputsDirOf(best.dir)).split(sep).join("/");
+  return evalFourSetFilesIn(best.dir).map((name) => `${base}/${name}`);
 };
 
 /** 训练活跃终判（批㊶-O O-1 修正；D28 判定序重排；D73 修正——tmux 负证据不再一票否决）：
@@ -708,16 +740,14 @@ export function scanRunDirAt(dir: string, runId: string, liveness?: ScanLiveness
     // D96 独立卡态（不占段灯）：D50 completion.json（status ok）＝训练确定性完成锚；
     // evaluate 评估轮产物锚。
     training: trainingAnchorPresent(dir) || readTrainingCompletion(dir)?.status === "ok",
-    evaluate: has("eval/metrics_summary.json") || evalRoundAnchored(dir),
+    evaluate: evalRoundAnchored(dir),
     // D264/ADR-0021：训练后段锚（段灯全生命周期终态）——
     // training_run done＝D50 completion ok（确定性完成锚，与独立卡同源）；
     // checkpoint_eval done＝eval 四件套齐＋ingest 回灌（编排完成全量判据，与 evalFace 完成监听同口径）；
     // badcase_analysis done＝analysis/<doc>/report/report.md+viewer/viewer.html 全类齐备；
     // iteration_proposal done＝analysis/iteration-recommendations.md 在场。
     training_run: readTrainingCompletion(dir)?.status === "ok",
-    checkpoint_eval:
-      has("eval/metrics_summary.json") && has("eval/badcases.jsonl")
-      && has("eval/raw_predictions.jsonl") && has("eval/indexes.csv"),
+    checkpoint_eval: evalFourSetAnchored(dir),
     badcase_analysis: (() => {
       const analysisDir = join(dir, "analysis");
       if (!existsSync(analysisDir)) return false;
@@ -814,10 +844,6 @@ export function scanRunDirAt(dir: string, runId: string, liveness?: ScanLiveness
       "launch/train.sh",
       "launch/launch_manifest.json",
       "webui/config-snapshot.json",
-      "eval/metrics_summary.json",
-      "eval/badcases.jsonl",
-      "eval/raw_predictions.jsonl",
-      "eval/indexes.csv",
     ].filter(has),
     segments: {
       register: doneMap["register"] === true,
@@ -871,6 +897,7 @@ export function scanRunDirAt(dir: string, runId: string, liveness?: ScanLiveness
     ckpts: latestCheckpoints(dir),
     launch: buildLaunchSurface(dir),
     metrics: latestEvalMetrics(dir),
+    eval_files: evalArtifactRelsOf(dir),
     env: buildEnvSurface(readJsonFile(iterationConfigPathOf(dir)) as Record<string, unknown> | null, runId),
     gpu_binding: gpuBindingOf(dir),
     eval_rounds: scanEvalRounds(dir),

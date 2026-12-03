@@ -27,9 +27,8 @@
    webui/config-snapshot.json（experiment_config）、segment-* 报告或 contract-candidate.json（publish）、
    split 或 dataset/split（split）、launch/train.sh 等（admission）。
 3. **收尾段完成锚**：training＝`trainingAnchorPresent`（training/loss-series.json 或
-   adapter_model.safetensors 或 all_results.json——LlamaFactory 真实完成产物）；evaluate＝
-   `eval/metrics_summary.json` 或 `evalRoundAnchored`（含 `eval/<round>/orch/eval/metrics_summary.json`
-   现役轮产物位）。**出现即事实**——历史 run 重评形态由此不再冻结 0/8。
+   adapter_model.safetensors 或 all_results.json——LlamaFactory 真实完成产物）；评估段看任一轮的
+   `eval/<round>/outputs/metrics_summary.json`（内核编排脚本把评估产物写在该轮的 outputs/ 下）。**出现即事实**——历史 run 重评形态由此不再冻结 0/8。
 
 事实语义细项：**training 段事实＝start 放行（非完成）、evaluate 段事实＝编排启动（非完成）**——
 两段不入事实轨（事实折入循环显式排除），完成语义只认完成产物锚。

@@ -41,6 +41,7 @@ import {
 } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 import { evalOrchSessionBase, resolveLaunchSessionName } from "@atf/dsh-atf-core";
 import { tmuxTestOk } from "../fixtures/tmuxTestSocket.js";
+import { seedSlotRun } from "./evalSinglePathFixture.js";
 import { launchConfirmCtx, writeStubKernel } from "../fixtures/trainingLaunchStub.js";
 
 const repoRoot = "/data/sam/ATF-Harness";
@@ -461,9 +462,9 @@ describe("工具 run_id 缺省解析与绑定", () => {
     const ckpt = join(runDir, "training", "checkpoint-7");
     mkdirSync(ckpt, { recursive: true });
     writeFileSync(join(ckpt, "adapter_model.safetensors"), "x");
-    const round = join(runDir, "eval", "1-20261020", "orch", "eval");
-    mkdirSync(round, { recursive: true });
-    for (const f of ["raw_predictions.jsonl", "metrics_summary.json", "badcases.jsonl", "indexes.csv"]) writeFileSync(join(round, f), "{}\n");
+    const outputs = join(runDir, "eval", "1-20261020", "outputs");
+    mkdirSync(outputs, { recursive: true });
+    for (const f of ["raw_predictions.jsonl", "metrics_summary.json", "badcases.jsonl", "indexes.csv"]) writeFileSync(join(outputs, f), "{}\n");
     const publishRoot = tempRoot();
     bindSessionRun(home, "s-pub", { runId: "run-pub", workspace: null, source: "user_pick" });
     const publish = buildPublishModelTool({ get: (s: string) => (s === "approval" ? { request: async () => "allowed-once" } : undefined) }, { runsRoot: root }) as Tool;
@@ -480,45 +481,24 @@ describe("工具 run_id 缺省解析与绑定", () => {
     const root = tempRoot();
     const home = tempRoot();
     process.env["DSH_HOME"] = home;
-    // 两 run 各带评估产物＋L1 资产；mock pin 两脚本
-    const writeEvalFixtures = (runId: string): string => {
-      const dir = seedRun(root, runId);
-      mkdirSync(join(dir, "eval"), { recursive: true });
-      writeFileSync(join(dir, "eval", "badcases.jsonl"), "{}\n");
-      writeFileSync(join(dir, "eval", "raw_predictions.jsonl"), "{}\n");
-      const assets = join(dir, "l1", "eval");
-      mkdirSync(join(dir, "l1", "images"), { recursive: true });
-      mkdirSync(assets, { recursive: true });
-      writeFileSync(join(dir, "l1", "images", "p1.png"), "png");
-      writeFileSync(join(assets, "eval_labels.jsonl"), `${JSON.stringify({ page_id: "p1", image: "images/p1.png" })}\n`);
-      return assets;
-    };
-    writeEvalFixtures("run-a");
-    const assetsB = writeEvalFixtures("run-b");    const pin = tempRoot();
-    for (const [skill, script] of [
-      ["atf-evaluate-checkpoints", "build_raw_badcase_input.py"],
-      ["atf-analyze-badcases", "run_analysis_chain.py"],
-    ] as const) {
-      const dir = join(pin, "skills", skill, "scripts");
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, script), `#!/usr/bin/env python3
+    // 两 run 各为槽位 run（联合入口按槽位表枚举评估轮下各组）；mock pin＝联合入口脚本
+    seedSlotRun(join(root, "run-a"), ["pl"]);
+    seedSlotRun(join(root, "run-b"), ["pl"]);
+    const pin = tempRoot();
+    const jointDir = join(pin, "skills", "atf-analyze-badcases", "scripts");
+    mkdirSync(jointDir, { recursive: true });
+    writeFileSync(join(jointDir, "run_joint_analysis.py"), `#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
-if "--out-dir" in args:
-    out_dir = args[args.index("--out-dir") + 1]
-    os.makedirs(out_dir, exist_ok=True)
-    open(os.path.join(out_dir, "raw-badcase-analysis.v1.json"), "w").write("{}")
-if "--output-dir" in args:
-    out_dir = args[args.index("--output-dir") + 1]
-    os.makedirs(os.path.join(out_dir, "viewer"), exist_ok=True)
-    os.makedirs(os.path.join(out_dir, "report"), exist_ok=True)
-    open(os.path.join(out_dir, "viewer", "viewer.html"), "w").write("<html></html>")
-    open(os.path.join(out_dir, "report", "report.md"), "w").write("# report")
+out_dir = args[args.index("--output-dir") + 1]
+os.makedirs(os.path.join(out_dir, "viewer"), exist_ok=True)
+os.makedirs(os.path.join(out_dir, "report"), exist_ok=True)
+open(os.path.join(out_dir, "viewer", "viewer.html"), "w").write("<html></html>")
+open(os.path.join(out_dir, "report", "report.md"), "w").write("# report")
 print(json.dumps({"ok": True}))`);
-    }
     bindSessionRun(home, "s-ana", { runId: "run-a", workspace: null, source: "user_pick" });
     const analyze = (buildEvalTools({ get: () => undefined }, { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: pin }) as Tool[]).find((t) => t.name === "atf_analyze_badcases") as Tool;
-    const result = await analyze.execute({ run_id: "run-b", eval_assets_dir: assetsB }, execWithSession("s-ana"));
+    const result = await analyze.execute({ run_id: "run-b" }, execWithSession("s-ana"));
     expect(result.ok).toBe(true);
     expect(result.run_id).toBe("run-b");
     expect(result.rebound_from).toBe("run-a");
@@ -544,10 +524,6 @@ print(json.dumps({"ok": True}))`);
       base_model: { path: "/m/Qwen3-VL-32B-Instruct" },
       dataset: { digest_provenance: { field_config_sha256: sha } },
     })}\n`);
-    const assets = join(root, "assets");
-    mkdirSync(assets, { recursive: true });
-    writeFileSync(join(assets, "eval_labels.jsonl"), `${JSON.stringify({ page_id: "p1", labels: { f01: [{ value: "v" }] } })}\n`);
-    writeFileSync(join(assets, "test_images.json"), "{}");
     const serviceConfig = join(root, "EvalServiceConfig.v1.json");
     writeFileSync(serviceConfig, JSON.stringify({ schema_version: "EvalServiceConfig/v1", base_model_name: "awq-base-mock", port: 5032, tensor_parallel_size: 1 }));
     const ckpt = join(runDir, "training", "checkpoint-3");
@@ -590,16 +566,16 @@ import os, sys
 args = sys.argv[1:]
 out = args[args.index("--out") + 1]
 os.makedirs(out, exist_ok=True)
-open(os.path.join(out, "eval_orchestration.sh"), "w").write("#!/bin/bash\\nexit 0\\n")
+open(os.path.join(out, "eval_orchestration.sh"), "w").write("#!/bin/bash\\nmkdir -p " + out + "/../outputs\\nprintf '%s' '{\\"state\\": \\"eval_complete\\", \\"artifact_files\\": [\\"metrics_summary.json\\"]}' > " + out + "/../outputs/ingest.json\\nexit 0\\n")
 print("{}")`);
     bindSessionRun(home, "s-eval", { runId: RUN_ID, workspace: null, source: "user_pick" });
     const ctx = { get: (s: string) => (s === "approval" ? { request: async () => "allowed-once" } : undefined) };
-    const evaluate = (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: pin }) as Tool[]).find((t) => t.name === "atf_evaluate") as Tool;
+    const evaluate = (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: pin, evalLaunchSettleMs: 500 }) as Tool[]).find((t) => t.name === "atf_evaluate") as Tool;
     const orchName = resolveLaunchSessionName(evalOrchSessionBase(RUN_ID));
     try {
       const result = await evaluate.execute({
-        action: "start", adapter_path: ckpt, eval_assets_dir: assets, service_config: serviceConfig,
-        env_profile: "b1-local", assets_external_confirm: true,
+        action: "start", adapter_path: ckpt, service_config: serviceConfig,
+        env_profile: "b1-local",
       }, execWithSession("s-eval"));
       expect(result.started).toBe(true);
       expect(result.run_id).toBe(RUN_ID); // 用绑定值（未显式传 run_id）

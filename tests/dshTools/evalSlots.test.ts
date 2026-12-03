@@ -130,19 +130,17 @@ describe("E9a·H5——多类先 fail-closed（evaluate/analyze 卡前快败；�
   };
 
   // 撤多类闸后（ADR-0017 决定 1：N=1 与 N>1 同一条代码路径）旧 eval_multi_doc_unsupported
-  // 已退役；多类 run 带单类入参＝歧义，按新码卡前快败（单类入参不能冒充多类）。
-  it("atf_evaluate start 多类 run ＋ 显式单类入参 → eval_inputs_ambiguous_in_multi_doc（卡前快败、零 spawn）", async () => {
+  // 已退役；单值入参（eval_assets_dir 等）也已退役——传了就拒（不论几类单据都是这一套入参）。
+  it("atf_evaluate start 传了已退役的单值入参 → eval_inputs_not_needed（卡前快败、零 spawn）", async () => {
     const root = tempRoot();
     const runDir = join(root, "run-multi");
     seedSlot(runDir, "do", ["do_goods"]);
     seedSlot(runDir, "swb", ["swb_goods"], "2b3c4d5e");
     const { evaluate } = buildTools(root);
     const result = await evaluate.execute({ action: "start", run_id: "run-multi", adapter_path: join(runDir, "training", "checkpoint-1"), eval_assets_dir: "/abs/a", service_config: "/abs/s.json", env_profile: "p" }, fakeExec);
-    expect(result["error"]).toBe("eval_inputs_ambiguous_in_multi_doc");
-    expect(result["doc_types"]).toEqual(["do", "swb"]);
-    expect(result["explicit_inputs"]).toEqual(expect.arrayContaining(["eval_assets_dir"]));
-    expect(String(result["note"])).toContain("单类入参");
-    expect(String(result["note"])).toContain("槽位表派生");
+    expect(result["error"]).toBe("eval_inputs_not_needed");
+    expect(result["retired_inputs"]).toEqual(expect.arrayContaining(["eval_assets_dir"]));
+    expect(String(result["note"])).toContain("不再需要");
     expect(result["started"]).toBe(false);
   });
 

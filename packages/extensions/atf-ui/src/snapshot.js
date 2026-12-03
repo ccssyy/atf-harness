@@ -95,6 +95,8 @@ export function buildMonitorSnapshot(runs, gpu, gpuAll) {
       launch: run.launch ?? null,
       // 批㉛段3.1：右栏监控面（评估轮 KPI＋环境卡）
       metrics: run.metrics ?? null,
+      // 评估产物路径（服务端下发的相对路径——网页端评估报告行用它，不自己拼）
+      eval_files: Array.isArray(run.eval_files) ? run.eval_files : [],
       env: run.env ?? null,
       // 批㉝H：绑卡声明（train.sh CUDA_VISIBLE_DEVICES＞deploy_effective.visible_devices；null＝读不到）
       gpu_binding: run.gpu_binding ?? null,
@@ -196,16 +198,16 @@ function deriveArtifacts(run) {
   if (run.segments?.split === true) rows.push({ name: "切分清单", path: `${rid}/dataset`, kind: "dir" });
   if (has("launch/train.sh")) rows.push({ name: "train.sh", path: `${rid}/launch/train.sh`, kind: "sh" });
   if (has("launch/launch_manifest.json")) rows.push({ name: "launch manifest（sha 索引）", path: `${rid}/launch/launch_manifest.json`, kind: "json" });
-  // 批㉛段3.3：评估产物面（最新轮四件套——按轮目录索引，不重复罗列历史轮）
+  // 批㉛段3.3：评估产物面——路径由服务端下发（相对 run 根，实际在场才列），网页侧不拼路径
   const round = run.metrics?.round;
-  if (round !== undefined && round !== "latest") {
-    rows.push({ name: `eval metrics_summary（${round}）`, path: `${rid}/eval/${round}/orch/eval/metrics_summary.json`, kind: "json" });
-  } else if (has("eval/metrics_summary.json")) {
-    rows.push({ name: "eval metrics_summary", path: `${rid}/eval/metrics_summary.json`, kind: "json" });
+  for (const rel of run.eval_files ?? []) {
+    const name = rel.slice(rel.lastIndexOf("/") + 1);
+    rows.push({
+      name: name === "metrics_summary.json" ? `eval metrics_summary（${round ?? ""}）` : `eval ${name}`,
+      path: `${rid}/${rel}`,
+      kind: name.endsWith(".jsonl") ? "jsonl" : name.endsWith(".csv") ? "csv" : "json",
+    });
   }
-  if (has("eval/badcases.jsonl")) rows.push({ name: "eval badcases.jsonl", path: `${rid}/eval/badcases.jsonl`, kind: "jsonl" });
-  if (has("eval/raw_predictions.jsonl")) rows.push({ name: "eval raw_predictions.jsonl", path: `${rid}/eval/raw_predictions.jsonl`, kind: "jsonl" });
-  if (has("eval/indexes.csv")) rows.push({ name: "eval indexes.csv", path: `${rid}/eval/indexes.csv`, kind: "csv" });
   // 批㉛段1：viewer 产物行（按 manifest 式发现清单入列，不重复罗列——每变体一行指向 viewer.html）
   for (const dir of run.viewers ?? []) {
     rows.push({ name: `badcase viewer（${dir}）`, path: `${rid}/${dir}/viewer/viewer.html`, kind: "html" });

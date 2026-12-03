@@ -19,21 +19,21 @@ afterEach(() => {
   for (const root of tempRoots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-/** 造轮目录：complete=true 写 orch/eval/metrics_summary.json（＋service manifest）；
+/** 造轮目录：complete=true 写 outputs/metrics_summary.json（＋service manifest）；
  *  部分轮可带 stray 文件（不得混入完成轮返回面）。 */
 const seedRound = (root: string, runId: string, name: string, complete: boolean, stray = false): void => {
-  const orchEval = join(root, runId, "eval", name, "orch", "eval");
-  mkdirSync(orchEval, { recursive: true });
+  const outputs = join(root, runId, "eval", name, "outputs");
+  mkdirSync(outputs, { recursive: true });
   if (complete) {
-    writeFileSync(join(orchEval, "metrics_summary.json"), JSON.stringify({ model: `${runId}_c1`, micro: { f1: 0.5 } }));
+    writeFileSync(join(outputs, "metrics_summary.json"), JSON.stringify({ model: `${runId}_c1`, micro: { f1: 0.5 } }));
     const svc = join(root, runId, "eval", name, "service", "service");
     mkdirSync(svc, { recursive: true });
     writeFileSync(join(svc, "service_receipt.json"), JSON.stringify({ status: "ready" }));
     const svcRoot = join(root, runId, "eval", name, "service");
     writeFileSync(join(svcRoot, "service_manifest.json"), JSON.stringify({ expected_model_names: [`${runId}_c1`] }));
-    for (const f of ["raw_predictions.jsonl", "badcases.jsonl", "indexes.csv"]) writeFileSync(join(orchEval, f), "{}\n");
+    for (const f of ["raw_predictions.jsonl", "badcases.jsonl", "indexes.csv"]) writeFileSync(join(outputs, f), "{}\n");
   }
-  if (stray) writeFileSync(join(orchEval, "raw_predictions.jsonl"), "{}\n"); // 部分轮散件
+  if (stray) writeFileSync(join(outputs, "raw_predictions.jsonl"), "{}\n"); // 部分轮散件
 };
 
 const cfg = (runsRoot: string) => ({ runsRoot, kernelDir: runsRoot });

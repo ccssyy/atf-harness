@@ -386,6 +386,7 @@ function panelPayload(stale = false) {
           ckpts: ["checkpoint-68"],
           launch: null,
           metrics: { round: 3, f1: 0.736 },
+          eval_files: ["eval/3-20261203/outputs/metrics_summary.json"],
           env: null,
           gpu_binding: { devices: "0,1", source: "train_sh" },
           eval_rounds: [],

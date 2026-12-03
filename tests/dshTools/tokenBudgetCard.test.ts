@@ -429,8 +429,6 @@ describe("批次 R H1-3——kernelErrorFace 人话映射（提前接线；D98 �
     writeFileSync(join(runDir, "l1", "training-data-manifest.json"), JSON.stringify({ schema_version: "TrainingDataArtifact/v1", lanes: { goods: {} } }));
     const serviceConfig = join(runDir, "eval-assets", "service-config.json");
     writeFileSync(serviceConfig, JSON.stringify({ schema_version: "EvalServiceConfig/v1", base_model_name: "awq-base-mock", run_id: "run-h1e", port: 8210, tensor_parallel_size: 1, max_num_seqs: 8, adapters: [{ name: "ckpt100", path: join(runDir, "models", "checkpoint-100") }] }));
-    const fieldConfig = join(runDir, "eval-assets", "field-config.json");
-    writeFileSync(fieldConfig, JSON.stringify({ fields: [{ field_id: "f1" }] }));
     // mock pin：generate_eval_service 输出 token_budget_missing traceback 后退出 1；其余四脚本占位
     const scripts = join(root, "pin", "skills", "atf-evaluate-checkpoints", "scripts");
     mkdirSync(scripts, { recursive: true });
@@ -447,8 +445,7 @@ describe("批次 R H1-3——kernelErrorFace 人话映射（提前接线；D98 �
     const evaluate = tools.find((t) => (t as { name: string }).name === "atf_evaluate") as { execute: (a: Record<string, unknown>, e: unknown) => Promise<Record<string, unknown>> };
     const args = {
       action: "start", run_id: "run-h1e", adapter_path: join(runDir, "models", "checkpoint-100"),
-      eval_assets_dir: join(runDir, "eval-assets"), service_config: serviceConfig,
-      env_profile: "a800-local", field_config: fieldConfig, assets_external_confirm: true,
+      service_config: serviceConfig, env_profile: "a800-local",
     };
     const result = await evaluate.execute(args, { agent: undefined, callId: "h1-e1", signal: undefined });
     expect(result["started"]).toBe(false);

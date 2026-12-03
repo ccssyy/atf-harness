@@ -59,8 +59,8 @@ describe("批㊶-N N-1 段序守卫（orderGuarded）", () => {
     const root = tempRoot();
     const runDir = join(root, "run-order");
     // 前序段全成立（真实 run 形态）＋训练锚在场
-    mkdirSync(join(runDir, "eval", "2-20261002"), { recursive: true });
-    writeFileSync(join(runDir, "eval", "2-20261002", "metrics_summary.json"), "{}");
+    mkdirSync(join(runDir, "eval", "2-20261002", "outputs"), { recursive: true });
+    writeFileSync(join(runDir, "eval", "2-20261002", "outputs", "metrics_summary.json"), "{}");
     mkdirSync(join(runDir, "training"), { recursive: true });
     writeFileSync(join(runDir, "training", "adapter_model.safetensors"), "x");
     writeFileSync(join(runDir, "training", "train.sh"), "#!/bin/bash\n");
@@ -82,8 +82,8 @@ describe("批㊶-N N-1 段序守卫（orderGuarded）", () => {
     const runDir = join(root, "run-chain");
     mkdirSync(join(runDir, "training"), { recursive: true });
     writeFileSync(join(runDir, "training", "adapter_model.safetensors"), "x");
-    mkdirSync(join(runDir, "eval", "2-20261002"), { recursive: true });
-    writeFileSync(join(runDir, "eval", "2-20261002", "metrics_summary.json"), "{}");
+    mkdirSync(join(runDir, "eval", "2-20261002", "outputs"), { recursive: true });
+    writeFileSync(join(runDir, "eval", "2-20261002", "outputs", "metrics_summary.json"), "{}");
     const scan = scanRunDir(root, "run-chain", { trainingTmuxPresent: true });
     // D96：训练/评估不占段灯——两键态独立如实 done（「出现即事实」豁免语义随键面移入独立卡）
     expect(scan.segments.training).toBe(true);

@@ -378,3 +378,6 @@ export type {
   LogSlice,
   SliceTrainingLogRequest,
 } from "./trainingLogExcerpt.js";
+
+// ── 评估产物的位置单源 ──
+export * from "./evalOutputs.js";

@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildEvalTools, reviewCoverageOf } from "../../packages/extensions/atf-tools/src/trainingFace.js";
+import { seedEvalOutputs, seedSlotRun } from "./evalSinglePathFixture.js";
 
 type Tool = { name: string; execute: (args: unknown, exec: unknown) => Promise<Record<string, unknown>> };
 
@@ -19,33 +20,16 @@ const tempRoot = (): string => {
 };
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
-/** mock pin：冻结账本脚本写账本文件；一键链脚本按 chainStdout 打 stdout。 */
+/** mock pin：联合入口脚本按 chainStdout 打 stdout；run 夹具＝槽位 run＋评估轮 outputs。 */
 const seedRun = (chainStdout: string): { runsRoot: string; kernelDir: string } => {
   const kernelDir = join(tempRoot(), "kernel");
   const runsRoot = join(tempRoot(), "runs");
-  const runDir = join(runsRoot, "run-f8");
-  mkdirSync(join(runDir, "eval"), { recursive: true });
-  writeFileSync(join(runDir, "eval", "badcases.jsonl"), "{}\n", "utf8");
-  writeFileSync(join(runDir, "eval", "raw_predictions.jsonl"), "{}\n", "utf8");
-  mkdirSync(join(runDir, "l1", "eval"), { recursive: true });
-  mkdirSync(join(runDir, "l1", "images"), { recursive: true });
-  writeFileSync(join(runDir, "l1", "images", "a.png"), "PNG", "utf8");
-  writeFileSync(join(runDir, "l1", "eval", "eval_labels.jsonl"), `${JSON.stringify({ image: "images/a.png", labels: {} })}\n`, "utf8");
+  const runDir = seedSlotRun(join(runsRoot, "run-f8"), ["pl"], { evalRound: true });
+  seedEvalOutputs(runDir);
 
-  const freezeDir = join(kernelDir, "skills", "atf-evaluate-checkpoints", "scripts");
-  mkdirSync(freezeDir, { recursive: true });
-  writeFileSync(join(freezeDir, "build_raw_badcase_input.py"), [
-    "import json, os, sys",
-    "args = sys.argv[1:]",
-    "out = args[args.index('--out-dir') + 1]",
-    "os.makedirs(out, exist_ok=True)",
-    "open(os.path.join(out, 'raw-badcase-analysis.v1.json'), 'w').write(json.dumps({'schema_version': 'RawBadcaseAnalysis/v1'}))",
-    "print('frozen')",
-  ].join("\n"), "utf8");
-
-  const chainDir = join(kernelDir, "skills", "atf-analyze-badcases", "scripts");
-  mkdirSync(chainDir, { recursive: true });
-  writeFileSync(join(chainDir, "run_analysis_chain.py"), [
+  const jointDir = join(kernelDir, "skills", "atf-analyze-badcases", "scripts");
+  mkdirSync(jointDir, { recursive: true });
+  writeFileSync(join(jointDir, "run_joint_analysis.py"), [
     "import os, sys",
     "args = sys.argv[1:]",
     "out = args[args.index('--output-dir') + 1]",
@@ -126,7 +110,7 @@ describe("F8 审阅件入口接线（图核审阅能进链）", () => {
 
   it("传 cluster_reviews → 链 argv 带上 --cluster-reviews（回注/决策才可能发生）", async () => {
     const fixture = seedRun('{"review_coverage":{"pages_total":2,"pages_reviewed":2,"status":"complete"}}');
-    const chain = join(fixture.kernelDir, "skills", "atf-analyze-badcases", "scripts", "run_analysis_chain.py");
+    const chain = join(fixture.kernelDir, "skills", "atf-analyze-badcases", "scripts", "run_joint_analysis.py");
     writeFileSync(chain, [
       "import json, os, sys",
       "args = sys.argv[1:]",

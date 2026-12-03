@@ -33,6 +33,7 @@ import { tmuxTestOk } from "../fixtures/tmuxTestSocket.js";
 // 语义见 tests/fixtures/trainingLock.ts 头注——B7 缺陷⑪收口）
 import { guardTrainingLock } from "../fixtures/trainingLock.js";
 import { launchConfirmCtx, writeStubKernel } from "../fixtures/trainingLaunchStub.js";
+import { seedEvalOutputs, seedSlotRun } from "./evalSinglePathFixture.js";
 
 const repoRoot = "/data/sam/ATF-Harness";
 // 批㊶-K：GPU 排队编排直启旁路（测试不等待真实 GPU 窗口）
@@ -405,7 +406,7 @@ describe("任务卡卡面（renderTaskCardText——liveness 覆盖语义）", (
 describe("atf_evaluate（批㉕B 段3 正道链——机器事实 fail-closed＋EVAL_RELEASE 确认卡）", () => {
   type Tool = { name: string; execute: (args: unknown, exec: unknown) => Promise<Record<string, unknown>> };
   const evalOf = (runsRoot: string, kernelDir: string, ctx: { get: (s: string) => unknown }): Tool =>
-    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
+    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir, evalLaunchSettleMs: 500 }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
 
   /** mock pin：generate_eval_service 可控失败（exit 2＋block JSON）或成功（写 manifest）；prelaunch 写报告；其余写最小产物。 */
   const writeMockPin = (pin: string, opts: { machineFactsFail?: boolean; labelLeak?: boolean } = {}) => {
@@ -460,25 +461,13 @@ os.makedirs(out, exist_ok=True)
 open(os.path.join(out, "ckpt_plan.json"), "w").write("{}")
 open(os.path.join(out, "stage_checkpoints.sh"), "w").write("#!/bin/bash\\nexit 0\\n")
 print("{}")`);
+    // 编排脚本＝complete 形态：写完成回灌件后退出（新实现下算已启动并已完成——不再靠秒退零产物假成功）
     writeFileSync(join(dir, "generate_eval_orchestration.py"), `#!/usr/bin/env python3
 import os, sys
 args = sys.argv[1:]
 out = args[args.index("--out") + 1]
 os.makedirs(out, exist_ok=True)
-open(os.path.join(out, "eval_orchestration.sh"), "w").write("#!/bin/bash\\necho '[dry-smoke] no-op orchestration'\\nexit 0\\n")
-print("{}")`);
-  };
-  /** D114：编排生成 argv 记录版 pin（generate_eval_orchestration 把 args 落盘 orch-argv.json）。 */
-  const writeMockPinRecordingOrch = (pin: string): void => {
-    writeMockPin(pin);
-    const dir = join(pin, "skills", "atf-evaluate-checkpoints", "scripts");
-    writeFileSync(join(dir, "generate_eval_orchestration.py"), `#!/usr/bin/env python3
-import json, os, sys
-args = sys.argv[1:]
-out = args[args.index("--out") + 1]
-os.makedirs(out, exist_ok=True)
-open(os.path.join(out, "eval_orchestration.sh"), "w").write("#!/bin/bash\\nexit 0\\n")
-open(os.path.join(out, "orch-argv.json"), "w").write(json.dumps(args))
+open(os.path.join(out, "eval_orchestration.sh"), "w").write("#!/bin/bash\\nmkdir -p " + out + "/../outputs\\nprintf '%s' '{\\"state\\": \\"eval_complete\\", \\"artifact_files\\": [\\"metrics_summary.json\\"]}' > " + out + "/../outputs/ingest.json\\nexit 0\\n")
 print("{}")`);
   };
   const writeFixtureInputs = (root: string) => {
@@ -503,74 +492,9 @@ print("{}")`);
     writeFileSync(join(root, "run-regress-formal-02", "l1", "training-data-manifest.json"), `${JSON.stringify({ schema_version: "TrainingDataArtifact/v1", lanes: { goods: {} } })}\n`);
     return { assets, serviceConfig, ckpt };
   };
-  const startArgs = (root: string, f: { assets: string; serviceConfig: string; ckpt: string }, pin: string) => ({
+  const startArgs = (root: string, f: { assets: string; serviceConfig: string; ckpt: string }, _pin: string) => ({
     action: "start", run_id: "run-regress-formal-02", adapter_path: f.ckpt,
-    eval_assets_dir: f.assets, field_config: join(root, "field-config.json"),
     service_config: f.serviceConfig, env_profile: "a800-local", deploy: join(root, "deploy.local.yaml"),
-    // 批C2 E6：资产绑定通道在位（夹具资产＝run 外路径——owner 级确认走外部显式通道）
-    assets_external_confirm: true,
-  });
-
-  it("批C2 E6：资产未绑定（无 split-manifest/外部确认）→ 卡前快败＋指路（不进审批不放行）", async () => {
-    const root = tempRoot();
-    const pin = tempRoot();
-    writeMockPin(pin);
-    let calls = 0;
-    const ctx = { get: (s: string) => (s === "approval" ? { request: async () => { calls += 1; return "allowed-once"; } } : undefined) };
-    const args = { ...startArgs(root, writeFixtureInputs(root), pin) } as Record<string, unknown>;
-    delete args["assets_external_confirm"];
-    const result = await evalOf(root, pin, ctx).execute(args, fakeExec) as Record<string, unknown>;
-    expect(result["error"]).toBe("eval_assets_binding_missing");
-    expect(String(result["note"])).toContain("assets_split_manifest");
-    expect(String(result["note"])).toContain("assets_external_confirm");
-    expect(calls).toBe(0); // 卡前快败——审批面板未被触达（放行不再被浪费）
-  });
-
-  it("D114：run 树 publish-*/split-manifest.json 自动发现绑定——不传不确认也走正道；编排计划带 --prompt-renderer＋--split-manifest（B7 缺口⑬收口）", async () => {
-    const root = tempRoot();
-    const pin = tempRoot();
-    writeMockPinRecordingOrch(pin);
-    const f = writeFixtureInputs(root);
-    // walkthrough 发布区布局：publish-<ws>/split-manifest.json（B7 实锚形态）
-    const publishDir = join(root, "run-regress-formal-02", "publish-ws-7a34020b");
-    mkdirSync(publishDir, { recursive: true });
-    writeFileSync(join(publishDir, "split-manifest.json"), JSON.stringify({ assignments: [] }));
-    let approvalReason = "";
-    const ctx = { get: (s: string) => (s === "approval" ? { request: async (req: { reason: string }) => { approvalReason = req.reason; return "allowed-once"; } } : undefined) };
-    const args = { ...startArgs(root, f, pin) } as Record<string, unknown>;
-    delete args["assets_external_confirm"]; // 既不显式绑定也不 owner 确认——自动发现承接
-    const result = await evalOf(root, pin, ctx).execute(args, fakeExec) as Record<string, unknown>;
-    expect(result["started"]).toBe(true);
-    // 卡面分区清单来源行（自动发现不静默）
-    expect(approvalReason).toContain("run 树自动发现");
-    // 编排生成 argv：--prompt-renderer（生成期必填——此前漏传即 B7 缺口⑬）＋--split-manifest（发现值）
-    const roundDir = result["eval_round"] as string;
-    const orchArgv = JSON.parse(readFileSync(join(roundDir, "orch", "orch-argv.json"), "utf8")) as string[];
-    const rendererIdx = orchArgv.indexOf("--prompt-renderer");
-    expect(rendererIdx).toBeGreaterThan(-1);
-    expect(orchArgv[rendererIdx + 1]).toBe(join(pin, "skills", "atf-admit-training-data", "scripts", "render_prompt.py"));
-    const splitIdx = orchArgv.indexOf("--split-manifest");
-    expect(splitIdx).toBeGreaterThan(-1);
-    expect(orchArgv[splitIdx + 1]).toBe(join(publishDir, "split-manifest.json"));
-  });
-
-  it("D114：显式 owner 外部确认优先于自动发现（外部通道不被发现覆盖）", async () => {
-    const root = tempRoot();
-    const pin = tempRoot();
-    writeMockPinRecordingOrch(pin);
-    const f = writeFixtureInputs(root);
-    const publishDir = join(root, "run-regress-formal-02", "publish-ws-x");
-    mkdirSync(publishDir, { recursive: true });
-    writeFileSync(join(publishDir, "split-manifest.json"), JSON.stringify({ assignments: [] }));
-    let approvalReason = "";
-    const ctx = { get: (s: string) => (s === "approval" ? { request: async (req: { reason: string }) => { approvalReason = req.reason; return "allowed-once"; } } : undefined) };
-    const result = await evalOf(root, pin, ctx).execute(startArgs(root, f, pin), fakeExec) as Record<string, unknown>; // 夹具默认 assets_external_confirm:true
-    expect(result["started"]).toBe(true);
-    expect(approvalReason).toContain("owner 级外部确认通道");
-    const roundDir = result["eval_round"] as string;
-    const orchArgv = JSON.parse(readFileSync(join(roundDir, "orch", "orch-argv.json"), "utf8")) as string[];
-    expect(orchArgv.indexOf("--split-manifest")).toBe(-1); // 外部通道：不传 split-manifest
-    expect(orchArgv.indexOf("--assets-external-confirm")).toBeGreaterThan(-1);
   });
 
   it("start：pin 脚本缺失 → skill_script_missing（不进审批）", async () => {
@@ -646,17 +570,17 @@ print("{}")`);
   it("status：轮目录布局下 receipt/state/四件套/model 与 manifest 对拍", async () => {
     const root = tempRoot();
     const round = join(root, "run-e2e", "eval", "1-20261003");
-    const orchEval = join(round, "orch", "eval");
-    mkdirSync(orchEval, { recursive: true });
+    const outputs = join(round, "outputs");
+    mkdirSync(outputs, { recursive: true });
     mkdirSync(join(round, "service", "service"), { recursive: true });
     writeFileSync(join(round, "service", "service", "service_receipt.json"), JSON.stringify({ status: "ready", models: ["m1"] }));
     writeFileSync(join(round, "service", "service_manifest.json"), JSON.stringify({ expected_model_names: ["base", "run-e2e_ckpt141"] }));
-    writeFileSync(join(orchEval, "state.json"), JSON.stringify({ state: "eval_complete" }));
-    for (const f of ["raw_predictions.jsonl", "metrics_summary.json", "badcases.jsonl", "indexes.csv"]) writeFileSync(join(orchEval, f), "{}\n");
-    writeFileSync(join(orchEval, "metrics_summary.json"), JSON.stringify({ model: "run-e2e_ckpt141", micro: { f1: 0.26 } }));
+    writeFileSync(join(outputs, "state.json"), JSON.stringify({ state: "eval_complete" }));
+    for (const f of ["raw_predictions.jsonl", "metrics_summary.json", "badcases.jsonl", "indexes.csv"]) writeFileSync(join(outputs, f), "{}\n");
+    writeFileSync(join(outputs, "metrics_summary.json"), JSON.stringify({ model: "run-e2e_ckpt141", micro: { f1: 0.26 } }));
     const tools = buildEvalTools(noApproval, { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: root });
     const evaluate = (tools as Tool[]).find((t) => t.name === "atf_evaluate") as Tool;
-    const result = await evaluate.execute({ action: "status", run_id: "run-e2e", adapter_path: "x", eval_assets_dir: root, field_config: "x", service_config: "x", env_profile: "x" }, fakeExec);
+    const result = await evaluate.execute({ action: "status", run_id: "run-e2e" }, fakeExec);
     expect(result.eval_round).toBe(join(round));
     expect(result.files as string[]).toHaveLength(4);
     expect(result.model_matches_manifest).toBe(true);
@@ -667,55 +591,7 @@ print("{}")`);
   });
 });
 
-describe("atf_analyze_badcases（批㉕B 段1 两步链——冻结账本→一键链，pin 单源）", () => {
-  /** 造 mock pin 脚本；recordArgv 给出时两脚本把各自 argv 追加进该文件（调用面断言用）。 */
-  const writeMockPinScripts = (pinRoot: string, opts: { freezeFail?: boolean; chainFail?: boolean; recordArgv?: string } = {}) => {
-    const record = opts.recordArgv
-      ? `import json as _json, sys as _sys\nopen(${JSON.stringify(opts.recordArgv)}, "a").write(_json.dumps(_sys.argv[1:]) + "\\n")\n`
-      : "";
-    const freezeScript = join(pinRoot, "skills", "atf-evaluate-checkpoints", "scripts", "build_raw_badcase_input.py");
-    const chainScript = join(pinRoot, "skills", "atf-analyze-badcases", "scripts", "run_analysis_chain.py");
-    mkdirSync(join(pinRoot, "skills", "atf-evaluate-checkpoints", "scripts"), { recursive: true });
-    mkdirSync(join(pinRoot, "skills", "atf-analyze-badcases", "scripts"), { recursive: true });
-    writeFileSync(freezeScript, `#!/usr/bin/env python3
-${record}import json, os, sys
-args = sys.argv[1:]
-out_dir = args[args.index("--out-dir") + 1]
-${opts.freezeFail
-      ? `sys.stderr.write('freeze broken\\n'); sys.exit(2)`
-      : `os.makedirs(out_dir, exist_ok=True)
-open(os.path.join(out_dir, "raw-badcase-analysis.v1.json"), "w").write("{}")
-print(json.dumps({"argv": args}))`}`);
-    writeFileSync(chainScript, `#!/usr/bin/env python3
-${record}import json, os, sys
-args = sys.argv[1:]
-${opts.chainFail
-      ? `sys.stderr.write('chain broken\\n'); sys.exit(3)`
-      : `out_dir = args[args.index("--output-dir") + 1]
-os.makedirs(os.path.join(out_dir, "viewer"), exist_ok=True)
-os.makedirs(os.path.join(out_dir, "report"), exist_ok=True)
-open(os.path.join(out_dir, "viewer", "viewer.html"), "w").write("<html></html>")
-open(os.path.join(out_dir, "report", "report.md"), "w").write("# report")
-print(json.dumps({"argv": args}))`}`);
-    return { freezeScript, chainScript };
-  };
-  /** 造评估四件套＋L1 eval 资产（images 布局＝assets 上级 images/，m12 同款）。 */
-  const writeEvalFixtures = (root: string): { evalDir: string; assets: string } => {
-    const evalDir = join(root, "r1", "eval");
-    mkdirSync(evalDir, { recursive: true });
-    writeFileSync(join(evalDir, "badcases.jsonl"), "{}\n");
-    writeFileSync(join(evalDir, "raw_predictions.jsonl"), "{}\n");
-    const assets = join(root, "l1", "eval");
-    mkdirSync(join(root, "l1", "images"), { recursive: true });
-    mkdirSync(assets, { recursive: true });
-    writeFileSync(join(root, "l1", "images", "p1.png"), "png");
-    writeFileSync(join(assets, "eval_labels.jsonl"), JSON.stringify({ page_id: "p1", image: "images/p1.png" }) + "\n");
-    // D91：lane 任务事实在位（恰一 lane——manifest 按 runDir 布局落 r1/l1/；
-    // 不传 lane 走 task_fact 判定，不再缺省 goods）
-    mkdirSync(join(root, "r1", "l1"), { recursive: true });
-    writeFileSync(join(root, "r1", "l1", "training-data-manifest.json"), `${JSON.stringify({ schema_version: "TrainingDataArtifact/v1", lanes: { goods: {} } })}\n`);
-    return { evalDir, assets };
-  };
+describe("atf_analyze_badcases（内核联合入口 run_joint_analysis——pin 单源）", () => {
   const analyzeOf = (runsRoot: string, kernelDir: string): Tool =>
     (buildEvalTools(noApproval, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir }).find((t) => (t as Tool).name === "atf_analyze_badcases") as Tool);
 
@@ -729,74 +605,25 @@ print(json.dumps({"argv": args}))`}`);
     expect(tool.description).toContain("不要凭记忆转写数值");
   });
 
-  it("两步链：冻结账本落 analysis/ledger/，一键链收 --raw-mainline，产物路径对齐 <out>/viewer＋<out>/report", async () => {
+  // 联合入口（真内核脚本——kernelDir 取 ATF_KERNEL_SOURCE，未设则整条跳过）：
+  // 槽位 run 出 run 级一份 report＋一个 viewer，产物实存在位才算分析完成。
+  const jointIt = process.env["ATF_KERNEL_SOURCE"] === undefined ? it.skip : it;
+  jointIt("联合入口：槽位 run 产出 run 级 report＋viewer（产物实存在位）", async () => {
     const root = tempRoot();
-    const pin = tempRoot();
-    writeMockPinScripts(pin);
-    const { assets } = writeEvalFixtures(root);
-    const result = await analyzeOf(root, pin).execute({ run_id: "r1", eval_assets_dir: assets }, fakeExec);
+    const runDir = seedSlotRun(join(root, "run-joint"), ["pl"], { evalRound: true });
+    seedEvalOutputs(runDir);
+    const result = await analyzeOf(root, process.env["ATF_KERNEL_SOURCE"]!).execute({ run_id: "run-joint" }, fakeExec);
     expect(result.ok).toBe(true);
-    expect(String(result.ledger)).toContain(join("analysis", "ledger", "raw-badcase-analysis.v1.json"));
-    expect(result.viewer_ready).toBe(true);
-    expect(String(result.viewer_html)).toContain(join("analysis", "viewer", "viewer.html"));
-    expect(result.report_ready).toBe(true);
-    expect(String(result.report_md)).toContain(join("analysis", "report", "report.md"));
+    expect(existsSync(String(result.report))).toBe(true);
+    expect(existsSync(String(result.viewer))).toBe(true);
   });
-
-  it("链调用参数：--raw-mainline 指向冻结产物＋--labels/--images-dir 显式传（无 l1/ 的 run 可跑）", async () => {
-    const root = tempRoot();
-    const pin = tempRoot();
-    const argvLog = join(pin, "chain-argv.jsonl");
-    writeMockPinScripts(pin, { recordArgv: argvLog });
-    const { assets } = writeEvalFixtures(root);
-    await analyzeOf(root, pin).execute({ run_id: "r1", eval_assets_dir: assets, coordinate_space: "qwen_axis_1000", gt_coordinate_space: "qwen_axis_1000" }, fakeExec);
-    const calls = (readFileSync(argvLog, "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]));
-    expect(calls).toHaveLength(2); // freeze＋chain 各一次
-    const chainArgs = calls[1] as string[];
-    const rawIdx = chainArgs.indexOf("--raw-mainline");
-    expect(rawIdx).toBeGreaterThan(-1);
-    expect(chainArgs[rawIdx + 1]).toContain(join("analysis", "ledger", "raw-badcase-analysis.v1.json"));
-    const labelsIdx = chainArgs.indexOf("--labels");
-    expect(chainArgs[labelsIdx + 1]).toBe(join(assets, "eval_labels.jsonl"));
-    // 坐标声明透传（不设缺省——声明了才传，链侧条款 fail-closed 兜底）
-    const coordIdx = chainArgs.indexOf("--coordinate-space");
-    expect(coordIdx).toBeGreaterThan(-1);
-    expect(chainArgs[coordIdx + 1]).toBe("qwen_axis_1000");
-    expect(chainArgs[chainArgs.indexOf("--gt-coordinate-space") + 1]).toBe("qwen_axis_1000");
-  });
-
-  it("freeze 失败 → 结构化报错不进链；chain 失败 → 报 step=chain 且账本可续查", async () => {
-    const root = tempRoot();
-    const pinFailFreeze = tempRoot();
-    writeMockPinScripts(pinFailFreeze, { freezeFail: true });
-    const { assets } = writeEvalFixtures(root);
-    const freezeFail = await analyzeOf(root, pinFailFreeze).execute({ run_id: "r1", eval_assets_dir: assets }, fakeExec);
-    expect(freezeFail).toMatchObject({ ok: false, step: "freeze" });
-    expect(String(freezeFail.stderr_tail)).toContain("freeze broken");
-    const pinFailChain = tempRoot();
-    writeMockPinScripts(pinFailChain, { chainFail: true });
-    const chainFail = await analyzeOf(root, pinFailChain).execute({ run_id: "r1", eval_assets_dir: assets }, fakeExec);
-    expect(chainFail).toMatchObject({ ok: false, step: "chain" });
-    expect(String(chainFail.ledger)).toContain("raw-badcase-analysis.v1.json");
-  });
-
-  it("pin 脚本缺失／四件套不齐／资产缺失 → 各自结构化报缺（不猜测）", async () => {
+  it("pin 脚本缺失 → 结构化报缺（联合入口脚本不在场不猜测）", async () => {
     const root = tempRoot();
     const emptyPin = tempRoot();
     // B1：显式 run_id 存在性前置——run 目录在位（无产物态）才是本用例本意
     mkdirSync(join(root, "r1"), { recursive: true });
     const noScript = await analyzeOf(root, emptyPin).execute({ run_id: "r1" }, fakeExec);
     expect(noScript.error).toBe("skill_script_missing");
-    const pin = tempRoot();
-    writeMockPinScripts(pin);
-    // B1：run 在位而评估产物缺——eval_products_missing 语义（r-missing 目录在位）
-    mkdirSync(join(root, "r-missing"), { recursive: true });
-    const noEval = await analyzeOf(root, pin).execute({ run_id: "r-missing" }, fakeExec);
-    expect(noEval.error).toBe("eval_products_missing");
-    const { assets } = writeEvalFixtures(root);
-    rmSync(join(assets, "eval_labels.jsonl"));
-    const noAssets = await analyzeOf(root, pin).execute({ run_id: "r1", eval_assets_dir: assets }, fakeExec);
-    expect(noAssets.error).toBe("eval_assets_missing");
   });
 });
 
@@ -922,14 +749,14 @@ describe("批⑳dot3 修复 2——评估声明名与标签泄漏防线（harnes
 
   it("atf_evaluate status：轮内 metrics 含缺省标签 → model_label_warning 如实带出（正道链不应出现该形态）", async () => {
     const root = tempRoot();
-    const orchEval = join(root, "r1", "eval", "1-20261003", "orch", "eval");
-    mkdirSync(orchEval, { recursive: true });
-    writeFileSync(join(orchEval, "metrics_summary.json"), JSON.stringify({ model: "gpt-3.5-turbo", pages: 10 }));
+    const outputs = join(root, "r1", "eval", "1-20261003", "outputs");
+    mkdirSync(outputs, { recursive: true });
+    writeFileSync(join(outputs, "metrics_summary.json"), JSON.stringify({ model: "gpt-3.5-turbo", pages: 10 }));
     const serviceDir2 = join(root, "r1", "eval", "1-20261003", "service");
     mkdirSync(serviceDir2, { recursive: true });
     writeFileSync(join(serviceDir2, "service_manifest.json"), JSON.stringify({ expected_model_names: ["b", "r1_x"] }));
     const tool = buildEvalTools(noApproval, { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: root }).find((t) => (t as Tool).name === "atf_evaluate") as Tool;
-    const result = await tool.execute({ action: "status", run_id: "r1", adapter_path: "x", eval_assets_dir: root, field_config: "x", service_config: "x", env_profile: "x" }, fakeExec);
+    const result = await tool.execute({ action: "status", run_id: "r1" }, fakeExec);
     expect(String(result["model_label_warning"])).toContain("标签泄漏");
     expect(result["metrics_summary"]).toBeTruthy();
     expect(result["model_matches_manifest"]).toBe(false);

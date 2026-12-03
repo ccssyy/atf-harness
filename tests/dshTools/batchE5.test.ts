@@ -218,16 +218,13 @@ print(json.dumps({"out": out}))`);
     const adapterDir = join(runDir, "checkpoint-123");
     mkdirSync(adapterDir, { recursive: true }); // 固定编号 adapter 目录在场（validateFixedCheckpoint 前置校验）
     writeFileSync(join(adapterDir, "adapter_model.safetensors"), "x");
-    const assets = tempRoot("e5-assets-");
-    writeFileSync(join(assets, "test_images.json"), "[]\n");
-    writeFileSync(join(assets, "eval_labels.jsonl"), "\n");
     const serviceConfig = tempRoot("e5-svc-");
     writeFileSync(join(serviceConfig, "svc.json"), JSON.stringify({ port: 5031, max_num_seqs: 4, base_model_name: "awq-base-mock" }));
     const tools = buildEvalTools({ get: () => undefined }, { resolveEvalRound: stubEvalRound, runsRoot, logDir: tempRoot("e5-logs-"), kernelDir: pin }) as unknown as DshToolLike[];
     const evaluate = tools.find((t) => t.name === "atf_evaluate");
     if (evaluate === undefined) throw new Error("atf_evaluate 未注册");
     const result = (await evaluate.execute(
-      { action: "start", run_id: "e5-env", adapter_path: adapterDir, eval_assets_dir: assets, field_config: join(runDir, "experiment-setup", "field-config.json"), service_config: join(serviceConfig, "svc.json"), env_profile: "torch291", lane: "goods", assets_external_confirm: true },
+      { action: "start", run_id: "e5-env", adapter_path: adapterDir, service_config: join(serviceConfig, "svc.json"), env_profile: "torch291", lane: "goods" },
       fakeExec,
     )) as Record<string, unknown>;
     // prelaunch 快出（快败面在审批卡前）——genService 产物已落盘，child_home 实锚 env 传递

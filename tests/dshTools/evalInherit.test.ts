@@ -1,13 +1,14 @@
 import { stubEvalRound } from "./evalRoundStub.js";
 /**
- * 批D14——评测参数继承测试锚：field_config 缺省自动继承（命中/漂移拒/无指纹拒/缺文件拒/
- * 显式覆盖仅告警）＋prompt_mode 缺省与显式（真 tmux 命令断言——编排脚本 "$@" 落盘＋
- * pane_start_command 双面）＋卡面修复（headline 评估放行/绑卡精确键单行/无参数名无绝对
- * 路径/cost 占卡行）＋评测口径行（25/13 夹具→训练字段 25·GT 覆盖 8；GT 外字段只进返回体）。
- * mock pin 形态沿 trainingFace.test.ts（真 python3 子进程面），tmux 走全局测试 socket fixture。
+ * 批D14——评测参数测试锚（评估输入退役后按新形态保留的部分）：prompt_mode 缺省继承与显式
+ * （真 tmux 命令断言——编排脚本 "$@" 落盘＋pane_start_command 双面）＋卡面（headline 评估
+ * 放行/绑卡精确键单行/无参数名无绝对路径/cost 占卡行）＋D20h 审批 actor/mode＋D32 status 面。
+ * 字段配置继承/指纹漂移/口径行等已退役行为用例已随派单删除；mock pin（真 python3 子进程面）
+ * 编排脚本按 behavior 行动（alive 保活供 tmux 断言／complete 写完成回灌件后退出），
+ * tmux 走全局测试 socket fixture。
  */
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -39,7 +40,7 @@ const RUN_ID = "run-d14";
  *  （"$@" 落盘 argv-capture.txt＋sleep 2 保活——pane_start_command 可断言）。
  *  D20h：--record-eval-release 分支落 argv 快照（pin 根 record-argv.json）＋
  *  recordStdout＝print 的 python 表达式（缺省 {"recorded": true}；测试注入 approval_id/坏 JSON）。 */
-const writeMockPin = (pin: string, opts: { recordStdout?: string } = {}): void => {
+const writeMockPin = (pin: string, opts: { recordStdout?: string; behavior?: "alive" | "complete" } = {}): void => {
   const recordExpr = opts.recordStdout ?? 'json.dumps({"recorded": True})';
   const dir = join(pin, "skills", "atf-evaluate-checkpoints", "scripts");
   mkdirSync(dir, { recursive: true });
@@ -68,12 +69,19 @@ os.makedirs(out, exist_ok=True)
 open(os.path.join(out, "ckpt_plan.json"), "w").write("{}")
 open(os.path.join(out, "stage_checkpoints.sh"), "w").write("#!/bin/bash\\nexit 0\\n")
 print("{}")`);
+  // 编排脚本行为：alive＝落 argv 快照后 sleep 60 保活（tmux 命令/pane 断言用，用例尾声 kill）；
+  // complete＝落 argv 快照＋写完成回灌件后退出（新实现下算已启动并已完成）。
+  const orchBody = opts.behavior === "complete"
+    ? `printf '%s\\n' "$@" > __OUT__/argv-capture.txt\nmkdir -p __OUT__/../outputs\nprintf '%s' '{"state": "eval_complete", "artifact_files": ["metrics_summary.json"]}' > __OUT__/../outputs/ingest.json\nexit 0\n`
+    : `printf '%s\\n' "$@" > __OUT__/argv-capture.txt\nsleep 60\n`;
   writeFileSync(join(dir, "generate_eval_orchestration.py"), `#!/usr/bin/env python3
 import os, sys
 args = sys.argv[1:]
 out = args[args.index("--out") + 1]
 os.makedirs(out, exist_ok=True)
-open(os.path.join(out, "eval_orchestration.sh"), "w").write(f"#!/bin/bash\\nprintf '%s\\\\n' \\"$@\\" > {out}/argv-capture.txt\\nsleep 2\\nexit 0\\n")
+template = """#!/bin/bash
+${orchBody}"""
+open(os.path.join(out, "eval_orchestration.sh"), "w", encoding="utf-8").write(template.replace("__OUT__", out))
 print("{}")`);
   writeFileSync(join(dir, "build_service_prelaunch_report.py"), `#!/usr/bin/env python3
 import os, sys
@@ -147,8 +155,7 @@ const seedRun = (root: string, opts: { fieldConfigText?: string; dropFingerprint
 
 const baseArgs = (root: string, f: { assets: string; serviceConfig: string; ckpt: string }): Record<string, unknown> => ({
   action: "start", run_id: RUN_ID, adapter_path: f.ckpt,
-  eval_assets_dir: f.assets, service_config: f.serviceConfig, env_profile: "a800-local", deploy: join(root, "deploy.local.yaml"),
-  assets_external_confirm: true,
+  service_config: f.serviceConfig, env_profile: "a800-local", deploy: join(root, "deploy.local.yaml"),
 });
 
 const orchName = (): string => resolveLaunchSessionName(evalOrchSessionBase(RUN_ID));
@@ -177,124 +184,22 @@ const probeArgvCapture = (root: string): string => {
   return existsSync(capture) ? readFileSync(capture, "utf8") : "";
 };
 
-/** tmux pane 启动命令（真命令串——mock 编排 sleep 2 保活窗口内可读）。 */
+/** tmux pane 启动命令（真命令串——mock 编排保活窗口内可读）。只看本用例自己的编排会话：
+ *  测试 tmux 口是各文件共用的，并行跑时别的用例也会留着活着的替身编排会话，取全口会数进别人的命令。 */
 const probePaneStartCommand = (): string => {
   try {
-    const out = tmuxTest(`list-panes -a -F "#{pane_start_command}"`);
+    const out = tmuxTest(`list-panes -t ${orchName()} -F "#{pane_start_command}"`);
     return out.trim() === "" ? "" : out;
   } catch {
     return "";
   }
 };
 
-describe("批D14——评测参数继承（field_config/prompt_mode 缺省继承＋卡面修复＋口径行）", () => {
+describe("批D14——评测参数（prompt_mode 继承与显式＋卡面——评估输入退役后按新形态保留）", () => {
   const evalOf = (runsRoot: string, kernelDir: string, ctx: { get: (s: string) => unknown }): Tool =>
-    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
+    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir, evalLaunchSettleMs: 500 }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
 
-  it("缺省解析命中：不传 field_config → run_recorded＋sha 一致＋口径行 25/8＋真 tmux 命令 mode0 单处", async () => {
-    const root = tempRoot();
-    const pin = tempRoot();
-    writeMockPin(pin);
-    const f = seedRun(root);
-    let approvalCalls = 0;
-    let cardText = "";
-    const ctx = { get: (s: string) => (s === "approval" ? { request: async (req: { reason: string }) => { approvalCalls += 1; cardText = req.reason; return "allowed-once"; } } : undefined) };
-    const result = await evalOf(root, pin, ctx).execute(baseArgs(root, f), fakeExec);
-    expect(result.started).toBe(true);
-    // 解析来源与指纹（run 记录命中）
-    expect(result.field_config_source).toBe("run_recorded");
-    const expectedSha = createHash("sha256").update(Buffer.from(fieldConfig25(), "utf8")).digest("hex");
-    expect(result.field_config_sha256).toBe(expectedSha);
-    expect(result.field_config_sha256_prefix12).toBe(expectedSha.slice(0, 12));
-    // prompt_mode 缺省继承（训练无声明 → mode0/training_default）
-    expect(result.prompt_mode).toBe("mode0");
-    expect(result.prompt_mode_source).toBe("training_default");
-    // 口径：训练字段 25·GT 覆盖 8；GT 外字段只在返回体（g01..g05）
-    const caliber = result.eval_caliber as Record<string, unknown>;
-    expect(caliber.training_fields).toBe(25);
-    expect(caliber.gt_covered_fields).toBe(8);
-    expect(caliber.gt_fields_out_of_scope).toEqual(["g01", "g02", "g03", "g04", "g05"]);
-    // 卡面：口径行（数字出自 25/13 夹具）＋字段配置来源行
-    expect(cardText).toContain("评测口径：抽取 mode0（继承训练）· 训练字段 25 · GT 覆盖 8");
-    expect(cardText).toContain("字段配置：继承训练记录（run_recorded）");
-    expect(cardText).not.toContain("g01"); // GT 外字段不上卡
-    // 真 tmux 命令：--prompt-mode 单处且为 mode0（argv 落盘＋pane 启动命令双面）
-    const argv = await waitNonEmpty(() => probeArgvCapture(root));
-    expect(argv.split("\n").filter((l) => l === "--prompt-mode").length).toBe(1);
-    expect(argv.split("\n")).toContain("mode0");
-    const pane = await waitNonEmpty(probePaneStartCommand);
-    expect(pane).toContain("--prompt-mode mode0");
-    expect(pane.match(/--prompt-mode/g)?.length).toBe(1);
-    expect(tmuxTestOk(`kill-session -t ${orchName()}`)).toBe(true);
-  });
-
-  it("指纹不一致 → eval_field_config_drift＋零编排启动（零轮目录/未进审批/无 tmux 会话）", async () => {
-    const root = tempRoot();
-    const pin = tempRoot();
-    writeMockPin(pin);
-    const f = seedRun(root);
-    // 篡改字段配置文件（训练指纹仍记原内容 sha——形成漂移靶形）
-    appendFileSync(join(root, RUN_ID, "experiment-setup", "field-config.json"), "\n");
-    let approvalCalls = 0;
-    const ctx = { get: (s: string) => (s === "approval" ? { request: async () => { approvalCalls += 1; return "allowed-once"; } } : undefined) };
-    const result = await evalOf(root, pin, ctx).execute(baseArgs(root, f), fakeExec);
-    expect(result.started).toBe(false);
-    expect(result.error).toBe("eval_field_config_drift");
-    expect(String(result.note)).toContain("确认训练配置");
-    expect(String(result.note)).toContain("显式传入 field_config");
-    expect(approvalCalls).toBe(0);
-    expect(existsSync(join(root, RUN_ID, "eval"))).toBe(false); // 零编排启动（零评估轮落盘）
-    expect(tmuxTestOk(`has-session -t ${orchName()}`)).toBe(false);
-  });
-
-  it("run 无指纹 → eval_field_config_unverified（指引显式传）", async () => {
-    const root = tempRoot();
-    const pin = tempRoot();
-    writeMockPin(pin);
-    const f = seedRun(root, { dropFingerprint: true });
-    const result = await evalOf(root, pin, { get: () => undefined }).execute(baseArgs(root, f), fakeExec);
-    expect(result.started).toBe(false);
-    expect(result.error).toBe("eval_field_config_unverified");
-    expect(String(result.note)).toContain("显式传 field_config");
-    expect(existsSync(join(root, RUN_ID, "eval"))).toBe(false);
-  });
-
-  it("缺省文件缺失 → eval_field_config_unresolved（指引显式传）", async () => {
-    const root = tempRoot();
-    const pin = tempRoot();
-    writeMockPin(pin);
-    const f = seedRun(root, { dropFieldConfig: true });
-    const result = await evalOf(root, pin, { get: () => undefined }).execute(baseArgs(root, f), fakeExec);
-    expect(result.started).toBe(false);
-    expect(result.error).toBe("eval_field_config_unresolved");
-    expect(String(result.note)).toContain("显式传 field_config");
-  });
-
-  it("显式覆盖：漂移仅告警不阻断（field_config_explicit_drift）＋卡面告警行", async () => {
-    const root = tempRoot();
-    const pin = tempRoot();
-    writeMockPin(pin);
-    const f = seedRun(root);
-    // 显式文件内容与训练记录不一致（10 字段——口径随实际所用文件）
-    const altPath = join(root, "field-config-alt.json");
-    writeFileSync(altPath, JSON.stringify({
-      schema_version: "PromptFieldConfig/v1", document_type: "pl", document_zh: "装箱单",
-      fields: Array.from({ length: 10 }, (_, i) => ({ field_id: `a${String(i + 1).padStart(2, "0")}`, group: "a", zh: `字段${i + 1}`, definition: "d", locators: [] })),
-      training_excluded_fields: [],
-    }));
-    let cardText = "";
-    const ctx = { get: (s: string) => (s === "approval" ? { request: async (req: { reason: string }) => { cardText = req.reason; return "allowed-once"; } } : undefined) };
-    const result = await evalOf(root, pin, ctx).execute({ ...baseArgs(root, f), field_config: altPath }, fakeExec);
-    expect(result.started).toBe(true);
-    expect(result.field_config_source).toBe("explicit");
-    expect(result.field_config_warning).toBe("field_config_explicit_drift");
-    expect((result.eval_caliber as Record<string, unknown>).training_fields).toBe(10);
-    expect(cardText).toContain("显式传入（explicit）——与训练记录指纹不一致，按显式覆盖执行");
-    expect(cardText).toContain("评测口径：抽取 mode0（继承训练）· 训练字段 10 · GT 覆盖 0");
-    expect(tmuxTestOk(`kill-session -t ${orchName()}`)).toBe(true);
-  });
-
-  it("prompt_mode 显式 mode1 → 真 tmux 命令含 --prompt-mode mode1（单处）＋口径行显式指定", async () => {
+  it("prompt_mode 显式 mode1 → 真 tmux 命令含 --prompt-mode mode1（单处）", async () => {
     const root = tempRoot();
     const pin = tempRoot();
     writeMockPin(pin);
@@ -311,7 +216,6 @@ describe("批D14——评测参数继承（field_config/prompt_mode 缺省继承
     const pane = await waitNonEmpty(probePaneStartCommand);
     expect(pane).toContain("--prompt-mode mode1");
     expect(pane.match(/--prompt-mode/g)?.length).toBe(1);
-    expect(cardText).toContain("评测口径：抽取 mode1（显式指定）· 训练字段 25 · GT 覆盖 8");
     expect(tmuxTestOk(`kill-session -t ${orchName()}`)).toBe(true);
   });
 
@@ -332,7 +236,6 @@ describe("批D14——评测参数继承（field_config/prompt_mode 缺省继承
     expect(result.prompt_mode_source).toBe("training_declared");
     const pane = await waitNonEmpty(probePaneStartCommand);
     expect(pane).toContain("--prompt-mode mode1");
-    expect(cardText).toContain("评测口径：抽取 mode1（继承训练）· 训练字段 25 · GT 覆盖 8");
     expect(tmuxTestOk(`kill-session -t ${orchName()}`)).toBe(true);
   });
 
@@ -365,7 +268,7 @@ describe("批D14——评测参数继承（field_config/prompt_mode 缺省继承
 
 describe("批D20h——审批 actor/mode 接入（放行 argv 三参＋approval_id 回传＋卡面 owner 行）", () => {
   const evalOf = (runsRoot: string, kernelDir: string, ctx: { get: (s: string) => unknown }): Tool =>
-    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
+    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir, evalLaunchSettleMs: 500 }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
   const recordArgv = (pin: string): string[] => JSON.parse(readFileSync(join(pin, "record-argv.json"), "utf8")) as string[];
   const flagValue = (argv: string[], flag: string): string => argv[argv.indexOf(flag) + 1] as string;
   const latestRoundDir = (root: string): string => {
@@ -511,7 +414,7 @@ describe("批D14——纯函数锚（prompt_mode 解析链/口径计算/卡面�
 
 describe("D32——status 只按 run/轮次查询（start 四参降 optional，退出 status schema）", () => {
   const evalOfD32 = (runsRoot: string, kernelDir: string): Tool =>
-    (buildEvalTools({ get: () => undefined }, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
+    (buildEvalTools({ get: () => undefined }, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir, evalLaunchSettleMs: 500 }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
 
   it("status 不传 start 参数可查：无评估轮 → status 面（note 先 start），零 *_missing 零审批", async () => {
     const root = tempRoot();
@@ -528,14 +431,12 @@ describe("D32——status 只按 run/轮次查询（start 四参降 optional，�
     const tool = evalOfD32(root, tempRoot());
     const noAdapter = await tool.execute({ action: "start", run_id: "run-d32b" }, fakeExec);
     expect(noAdapter).toMatchObject({ started: false, error: "adapter_path_missing" });
-    const noAssets = await tool.execute({ action: "start", run_id: "run-d32b", adapter_path: "/tmp/ckpt" }, fakeExec);
-    expect(noAssets).toMatchObject({ started: false, error: "eval_assets_dir_missing" });
-    const noService = await tool.execute({ action: "start", run_id: "run-d32b", adapter_path: "/tmp/ckpt", eval_assets_dir: "/tmp/assets" }, fakeExec);
+    const noService = await tool.execute({ action: "start", run_id: "run-d32b", adapter_path: "/tmp/ckpt" }, fakeExec);
     expect(noService).toMatchObject({ started: false, error: "service_config_missing" });
     // F11(2026-10-28)：env_profile 已由必填改为**可选**（缺省按实例目录派生，
     // 见同文件下方「四键退出 required」用例）。故缺它不再报 env_profile_missing，
     // 而是落到派生面：测试环境无实例目录 → not_found；多档案 → ambiguous。
-    const noProfile = (await tool.execute({ action: "start", run_id: "run-d32b", adapter_path: "/tmp/ckpt", eval_assets_dir: "/tmp/assets", service_config: "/tmp/sc.json" }, fakeExec)) as Record<string, unknown>;
+    const noProfile = (await tool.execute({ action: "start", run_id: "run-d32b", adapter_path: "/tmp/ckpt", service_config: "/tmp/sc.json" }, fakeExec)) as Record<string, unknown>;
     expect(noProfile["started"]).toBe(false);
     expect(["env_profile_not_found", "env_profile_ambiguous"]).toContain(String(noProfile["error"]));
   });

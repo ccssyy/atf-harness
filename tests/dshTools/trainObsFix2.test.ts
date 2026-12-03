@@ -162,7 +162,7 @@ describe("批㊶-TRAIN-OBS-FIX2 T1：atf_evaluate 成功路径绑定（评估类
   beforeEach((ctx) => guardTrainingLock(ctx));
   type Tool = { name: string; execute: (args: unknown, exec: unknown) => Promise<Record<string, unknown>> };
   const evalOf = (runsRoot: string, kernelDir: string, ctx: { get: (s: string) => unknown }, bindRun?: (runId: string) => Promise<void>): Tool =>
-    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir, bindRun }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
+    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir, bindRun, evalLaunchSettleMs: 500 }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
 
   /** mock pin（与 trainingFace.test.ts 同型瘦身后——全链成功形态）。 */
   const writeMockPin = (pin: string): void => {
@@ -198,7 +198,7 @@ import os, sys
 args = sys.argv[1:]
 out = args[args.index("--out") + 1]
 os.makedirs(out, exist_ok=True)
-open(os.path.join(out, "eval_orchestration.sh"), "w").write("#!/bin/bash\\nexit 0\\n")
+open(os.path.join(out, "eval_orchestration.sh"), "w").write("#!/bin/bash\\nmkdir -p " + out + "/../outputs\\nprintf '%s' '{\\"state\\": \\"eval_complete\\", \\"artifact_files\\": [\\"metrics_summary.json\\"]}' > " + out + "/../outputs/ingest.json\\nexit 0\\n")
 print("{}")`);
   };
   const writeFixtureInputs = (root: string): { assets: string; serviceConfig: string; ckpt: string } => {
@@ -225,10 +225,7 @@ print("{}")`);
   };
   const startArgs = (root: string, f: { assets: string; serviceConfig: string; ckpt: string }) => ({
     action: "start", run_id: "run-fix2", adapter_path: f.ckpt,
-    eval_assets_dir: f.assets, field_config: join(root, "field-config.json"),
     service_config: f.serviceConfig, env_profile: "a800-local", deploy: join(root, "deploy.local.yaml"),
-    // 批C2 E6：资产绑定通道在位（夹具资产＝run 外路径——owner 级确认走外部显式通道）
-    assets_external_confirm: true,
   });
 
   it("start 全链成功 → bindRun 恰一次且 run_id 实参", async () => {

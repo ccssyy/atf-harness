@@ -151,9 +151,9 @@ describe("批E4——发布拷贝断点续传（publishCopyWithResume 纯函数�
     const ckpt = join(runDir, "training", "checkpoint-30");
     mkdirSync(ckpt, { recursive: true });
     for (const name of ["f1.bin", "f2.bin", "f3.bin"]) writeFileSync(join(ckpt, name), `payload-${name}`);
-    const orch = join(runDir, "eval", "1-20261019", "orch", "eval");
-    mkdirSync(orch, { recursive: true });
-    for (const f of ["raw_predictions.jsonl", "metrics_summary.json", "badcases.jsonl", "indexes.csv"]) writeFileSync(join(orch, f), "{}");
+    const outputs = join(runDir, "eval", "1-20261019", "outputs");
+    mkdirSync(outputs, { recursive: true });
+    for (const f of ["raw_predictions.jsonl", "metrics_summary.json", "badcases.jsonl", "indexes.csv"]) writeFileSync(join(outputs, f), "{}");
     const pubDir = join(runRoot, "pub", "run-int", "checkpoint-30");
     mkdirSync(join(pubDir, "f3.bin"), { recursive: true }); // 第三文件目标位被目录占位
     const ctx = { get: (s: string) => (s === "approval" ? { request: async () => "allowed-once" } : undefined) };

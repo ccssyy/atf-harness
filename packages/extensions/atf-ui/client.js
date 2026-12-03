@@ -850,8 +850,8 @@ window.__ModuleLoader__.load({
         if (splitDone) artRows.push({ ico: 'SP', name: 'split-manifest.json', meta: '数据切分', rel: 'dataset/split-manifest.json' })
         if (progress !== null || trainingNow) artRows.push({ ico: 'TR', name: 'trainer_log.jsonl', meta: '训练日志（全量）', rel: 'training/trainer_log.jsonl' })
         if (metrics && metrics.round !== undefined && metrics.f1 !== null && metrics.f1 !== undefined) {
-          var evalRel = metrics.round === 'latest' ? 'eval/metrics_summary.json' : 'eval/' + metrics.round + '/orch/eval/metrics_summary.json'
-          artRows.push({ ico: 'EV', name: '评估报告（上一轮）', meta: 'F1 ' + metrics.f1.toFixed(3), rel: evalRel })
+          var evalReportRel = ((run.eval_files || []).find(function(p) { return p.slice(p.lastIndexOf('/') + 1) === 'metrics_summary.json' })) || null
+          if (evalReportRel) artRows.push({ ico: 'EV', name: '评估报告（上一轮）', meta: 'F1 ' + metrics.f1.toFixed(3), rel: evalReportRel })
         }
         var artRun = arts && arts.runs ? arts.runs.find(function(r) { return r.run_id === runId }) : null
         var generic = (artRun && artRun.artifacts) || []
