@@ -15,7 +15,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildEvalTools, resolveEvalLaneFrom, resolveEvalFieldConfig } from "../../packages/extensions/atf-tools/src/trainingFace.js";
+import { buildEvalTools, executeEvalStart, resolveEvalLaneFrom, resolveEvalFieldConfig } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 
 const tempRoots: string[] = [];
 const tempRoot = (): string => {
@@ -121,8 +121,15 @@ describe("E9a·H4——resolveEvalFieldConfig 逐类（槽位缺省＝该类 fie
 
 describe("E9a·H5——多类先 fail-closed（evaluate/analyze 卡前快败；零审批零 spawn）", () => {
   const fakeExec = { agent: { session: { id: "e9a-s1" } }, callId: "c1" };
+  // 入口并一迁移：评估启动经抽出的执行体（工具入口薄壳调的同一份），取 .receipt——
+  // 退役入参的卡前快败就在执行体第一段（run 解析之后、一切产物之前），断言面逐键不变；
+  // status/analyze 仍经工具（查询面与联合分析入口不在本片退役面）。
+  const evalCfgOf = (runsRoot: string): Parameters<typeof executeEvalStart>[1] =>
+    ({ resolveEvalRound: stubEvalRound, runsRoot, logDir: join(runsRoot, "logs"), kernelDir: runsRoot });
+  const evalStartOf = (runsRoot: string, args: Record<string, unknown>): Promise<Record<string, unknown>> =>
+    executeEvalStart({ get: () => undefined }, evalCfgOf(runsRoot), args as Parameters<typeof executeEvalStart>[2], fakeExec).then((outcome) => outcome.receipt);
   const buildTools = (runsRoot: string): { evaluate: { execute: (a: Record<string, unknown>, e: unknown) => Promise<Record<string, unknown>> }; analyze: { execute: (a: Record<string, unknown>, e: unknown) => Promise<Record<string, unknown>> } } => {
-    const tools = buildEvalTools({ get: () => undefined }, { resolveEvalRound: stubEvalRound, runsRoot, logDir: join(runsRoot, "logs"), kernelDir: runsRoot }) as Array<{ name: string; execute: (a: Record<string, unknown>, e: unknown) => Promise<Record<string, unknown>> }>;
+    const tools = buildEvalTools({ get: () => undefined }, evalCfgOf(runsRoot)) as Array<{ name: string; execute: (a: Record<string, unknown>, e: unknown) => Promise<Record<string, unknown>> }>;
     return {
       evaluate: tools.find((tool) => tool.name === "atf_evaluate")!,
       analyze: tools.find((tool) => tool.name === "atf_analyze_badcases")!,
@@ -136,8 +143,7 @@ describe("E9a·H5——多类先 fail-closed（evaluate/analyze 卡前快败；�
     const runDir = join(root, "run-multi");
     seedSlot(runDir, "do", ["do_goods"]);
     seedSlot(runDir, "swb", ["swb_goods"], "2b3c4d5e");
-    const { evaluate } = buildTools(root);
-    const result = await evaluate.execute({ action: "start", run_id: "run-multi", adapter_path: join(runDir, "training", "checkpoint-1"), eval_assets_dir: "/abs/a", service_config: "/abs/s.json", env_profile: "p" }, fakeExec);
+    const result = await evalStartOf(root, { run_id: "run-multi", adapter_path: join(runDir, "training", "checkpoint-1"), eval_assets_dir: "/abs/a", service_config: "/abs/s.json", env_profile: "p" });
     expect(result["error"]).toBe("eval_inputs_not_needed");
     expect(result["retired_inputs"]).toEqual(expect.arrayContaining(["eval_assets_dir"]));
     expect(String(result["note"])).toContain("不再需要");
@@ -149,8 +155,7 @@ describe("E9a·H5——多类先 fail-closed（evaluate/analyze 卡前快败；�
     const runDir = join(root, "run-multi-clean");
     seedSlot(runDir, "do", ["do_goods"]);
     seedSlot(runDir, "swb", ["swb_goods"], "2b3c4d5e");
-    const { evaluate } = buildTools(root);
-    const result = await evaluate.execute({ action: "start", run_id: "run-multi-clean" }, fakeExec);
+    const result = await evalStartOf(root, { run_id: "run-multi-clean" });
     expect(result["error"]).not.toBe("eval_multi_doc_unsupported");
     expect(result["error"]).not.toBe("eval_inputs_ambiguous_in_multi_doc");
     // 撤闸＝继续走既有参数链（fixture 无产物，首个缺口为 adapter_path_missing）
@@ -165,7 +170,7 @@ describe("E9a·H5——多类先 fail-closed（evaluate/analyze 卡前快败；�
     const status = await evaluate.execute({ action: "status", run_id: "run-mono" }, fakeExec);
     expect(status["error"]).not.toBe("eval_multi_doc_unsupported");
     // 单类 start：不撞多类闸——推进到既有参数校验（eval_assets_binding_missing 等后续链）
-    const start = await evaluate.execute({ action: "start", run_id: "run-mono", adapter_path: join(runDir, "training", "checkpoint-1"), eval_assets_dir: "/abs/a", service_config: "/abs/s.json", env_profile: "p" }, fakeExec);
+    const start = await evalStartOf(root, { run_id: "run-mono", adapter_path: join(runDir, "training", "checkpoint-1"), eval_assets_dir: "/abs/a", service_config: "/abs/s.json", env_profile: "p" });
     expect(start["error"]).not.toBe("eval_multi_doc_unsupported");
   });
 

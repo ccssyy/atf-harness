@@ -31,7 +31,7 @@
                 10) 候选构造 candidate_build 11) 发布 publish 12) 准入 admission
                 13) 训练准备 training_prep 14) 训练启动 training_run 15) checkpoint 评估 checkpoint_eval
                 16) badcase 分析 badcase_analysis 17) 迭代建议 iteration_proposal。
-                真实 GPU 训练启动与模型发布仍是独立治理点（training_run 为断点段）：
+                真实 GPU 训练启动与模型发布仍是独立治理点：
                 有人值守档逐次人工确认，无人值守档由 agent 决定并在结论里列明代决项与依据——
                 不得把它们说成免确认的链内步骤，以免用户误判授权边界。
 

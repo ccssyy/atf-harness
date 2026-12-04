@@ -31,6 +31,7 @@ import {
 } from "@atf/dsh-atf-core";
 import {
   buildRunTrainingTool,
+  executeTrainingStart,
   registerCompletionWake,
   renderTaskCardText,
   type TrainingStatusValue,
@@ -106,6 +107,9 @@ interface SeededDiagFixture {
   trainSh: string;
   configPath: string;
   tool: Tool;
+  /** 入口并一：start 用例直调执行体用的两参（与 builder 收到的同两个）。 */
+  ctx: { get(service: string): unknown };
+  trainCfg: { runsRoot: string; logDir: string; kernelDir: string; ctx: { get(service: string): unknown }; canonicalRoots: readonly string[] };
 }
 
 const seedDiagnoseFixture = (
@@ -224,15 +228,16 @@ const seedDiagnoseFixture = (
   }
 
   const ctx = launchConfirmCtx();
-  const tool = buildRunTrainingTool(ctx, {
+  const trainCfg = {
     runsRoot,
     logDir,
     kernelDir: stub.kernelDir,
     ctx,
-    canonicalRoots: [],
-  }) as unknown as Tool;
+    canonicalRoots: [] as readonly string[],
+  };
+  const tool = buildRunTrainingTool(ctx, trainCfg) as unknown as Tool;
 
-  return { root, runsRoot, runDir, logDir, venvDir, trainSh, configPath, tool };
+  return { root, runsRoot, runDir, logDir, venvDir, trainSh, configPath, tool, ctx, trainCfg };
 };
 
 /** 启动类用例夹具：准备好放行清单、本地模型、确认卡与替身脚本。 */
@@ -240,7 +245,7 @@ const seedExecutableLaunch = (
   runId: string,
   trainShScript: string,
   port: number,
-): { root: string; runsRoot: string; runDir: string; logDir: string; trainSh: string; tool: Tool } => {
+): { root: string; runsRoot: string; runDir: string; logDir: string; trainSh: string; tool: Tool; ctx: { get(service: string): unknown }; trainCfg: { runsRoot: string; logDir: string; kernelDir: string; ctx: { get(service: string): unknown }; canonicalRoots: readonly string[] } } => {
   const root = makeTempRoot();
   const runsRoot = join(root, "runs");
   const runDir = join(runsRoot, runId);
@@ -296,15 +301,16 @@ const seedExecutableLaunch = (
   chmodSync(trainSh, 0o755);
 
   const ctx = launchConfirmCtx();
-  const tool = buildRunTrainingTool(ctx, {
+  const trainCfg = {
     runsRoot,
     logDir,
     kernelDir: stub.kernelDir,
     ctx,
-    canonicalRoots: [],
-  }) as unknown as Tool;
+    canonicalRoots: [] as readonly string[],
+  };
+  const tool = buildRunTrainingTool(ctx, trainCfg) as unknown as Tool;
   sessionsToClean.push(runId);
-  return { root, runsRoot, runDir, logDir, trainSh, tool };
+  return { root, runsRoot, runDir, logDir, trainSh, tool, ctx, trainCfg };
 };
 
 describe("训练失败诊断（D-基1～D-基9 / D-建1～D-建8）", () => {
@@ -553,7 +559,8 @@ describe("训练失败诊断（D-基1～D-基9 / D-建1～D-建8）", () => {
 
   it("D-建7：start 缺 train_sh 返回 train_sh_missing 且不抛异常；diagnose 不传 train_sh 照常返回", async () => {
     const fx = seedDiagnoseFixture("diag-missing-arg-01", { exitCode: 1, logContent: "hello\n" });
-    const rStart = await fx.tool.execute({ action: "start", run_id: "diag-missing-arg-01" }, { callId: "d-m1" });
+    // 入口并一（2026-12-04）：start 直调执行体 executeTrainingStart（ctx/cfg 同夹具给 builder 的两参）
+    const { receipt: rStart } = await executeTrainingStart(fx.ctx, fx.trainCfg, { run_id: "diag-missing-arg-01" }, { callId: "d-m1" });
     expect(rStart["started"]).toBe(false);
     expect(rStart["error"]).toBe("train_sh_missing");
     expect(String(rStart["note"] ?? "")).toContain("改法");
@@ -578,8 +585,9 @@ describe("训练失败诊断（D-基1～D-基9 / D-建1～D-建8）", () => {
         ].join("\n"),
         39611,
       );
-      const r = await fx.tool.execute(
-        { action: "start", run_id: "diag-probe-dead-01", train_sh: fx.trainSh },
+      const { receipt: r } = await executeTrainingStart(
+        fx.ctx, fx.trainCfg,
+        { run_id: "diag-probe-dead-01", train_sh: fx.trainSh },
         { callId: "d-dead", agent: { session: { id: "sess-dead" } } },
       );
       expect(r["started"]).toBe(false);
@@ -614,8 +622,9 @@ describe("训练失败诊断（D-基1～D-基9 / D-建1～D-建8）", () => {
       writeFileSync(join(fx.runDir, "training", "exit.code"), "1\n", "utf8");
       expect(existsSync(join(fx.runDir, "training", "exit.code"))).toBe(true);
 
-      const r = await fx.tool.execute(
-        { action: "start", run_id: "diag-launch-facts-01", train_sh: fx.trainSh },
+      const { receipt: r } = await executeTrainingStart(
+        fx.ctx, fx.trainCfg,
+        { run_id: "diag-launch-facts-01", train_sh: fx.trainSh },
         { callId: "d-ok", agent: { session: { id: "sess-launch-ok" } } },
       );
       expect(r["started"]).toBe(true);
@@ -805,8 +814,9 @@ describe("D-基10／D-建10、D-基11／D-建11——退出码落盘与终态判
   it("D-基10／D-建10：启动的脚本以 3 退出 → training/exit.code 的内容是 3（真 tmux，与启动命令同一个命令串）", async () => {
     await withProbeWindow("3000", async () => {
       const fx = seedExecutableLaunch("diag-exit-code-01", "echo 'SHA=pass ADMISSION=pass'\nsleep 5\nexit 3", 39672);
-      const r = await fx.tool.execute(
-        { action: "start", run_id: "diag-exit-code-01", train_sh: fx.trainSh },
+      const { receipt: r } = await executeTrainingStart(
+        fx.ctx, fx.trainCfg,
+        { run_id: "diag-exit-code-01", train_sh: fx.trainSh },
         { callId: "d-exit", agent: { session: { id: "sess-exit" }, followup: () => {} } },
       );
       expect(r["started"]).toBe(true);
@@ -819,8 +829,9 @@ describe("D-基10／D-建10、D-基11／D-建11——退出码落盘与终态判
   it("D-基11／D-建11：训练崩了之后查状态 → 回执说起过、已退出（退出码 3）并指向诊断；不叫醒去走评估", async () => {
     await withProbeWindow("3000", async () => {
       const fx = seedExecutableLaunch("diag-terminal-01", "echo 'SHA=pass ADMISSION=pass'\nsleep 5\nexit 3", 39682);
-      await fx.tool.execute(
-        { action: "start", run_id: "diag-terminal-01", train_sh: fx.trainSh },
+      await executeTrainingStart(
+        fx.ctx, fx.trainCfg,
+        { run_id: "diag-terminal-01", train_sh: fx.trainSh },
         { callId: "d-term-start", agent: { session: { id: "sess-term" }, followup: () => {} } },
       );
       expect(await waitForFile(join(fx.runDir, "training", "exit.code"), 30_000)).toBe(true);

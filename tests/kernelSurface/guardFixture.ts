@@ -128,6 +128,12 @@ export const FLAG_BY_PARAM: Readonly<Record<string, string>> = {
   // 倍率账——都不下传内核 argv，非透传哨兵 n/a
   oversample: "n/a",
   seed: "n/a",
+  // 入口并一（2026-12-04）：按段推进的三个界面侧参数——只在本工具内消费、不落内核
+  // argv（proposal 供第 17 段上建议卡与落盘；eval_config/env_profile 供第 15 段接
+  // 启动评估执行体），非透传哨兵 n/a（与 prompt_material_hint 同款）
+  proposal: "n/a",
+  eval_config: "n/a",
+  env_profile: "n/a",
 };
 
 /** 参数面前瞻豁免集（E5·H1 D139 已退役——空集）：b9 快照无 walkthrough 声明面的

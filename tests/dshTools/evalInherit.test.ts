@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildEvalTools,
   computeEvalCaliber,
+  executeEvalStart,
   resolveEvalPromptMode,
   summarizeEvalPrelaunchReport,
 } from "../../packages/extensions/atf-tools/src/trainingFace.js";
@@ -33,6 +34,12 @@ afterEach(() => {
 
 const fakeExec = { callId: "t" };
 type Tool = { name: string; execute: (args: unknown, exec: unknown) => Promise<Record<string, unknown>> };
+
+/** 入口并一迁移：评估启动经抽出的执行体（工具入口薄壳调的同一份），取 .receipt——
+ *  断言面与旧经工具回执逐键一致。 */
+type EvalStartArgs = Parameters<typeof executeEvalStart>[2];
+const evalStartOf = async (root: string, pin: string, ctx: { get: (s: string) => unknown }, args: EvalStartArgs, exec: unknown): Promise<Record<string, unknown>> =>
+  (await executeEvalStart(ctx, { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: pin, evalLaunchSettleMs: 500 }, args, exec as { agent?: unknown; callId?: string; signal?: unknown })).receipt;
 
 const RUN_ID = "run-d14";
 
@@ -153,8 +160,8 @@ const seedRun = (root: string, opts: { fieldConfigText?: string; dropFingerprint
   return { assets, serviceConfig, ckpt };
 };
 
-const baseArgs = (root: string, f: { assets: string; serviceConfig: string; ckpt: string }): Record<string, unknown> => ({
-  action: "start", run_id: RUN_ID, adapter_path: f.ckpt,
+const baseArgs = (root: string, f: { assets: string; serviceConfig: string; ckpt: string }): EvalStartArgs => ({
+  run_id: RUN_ID, adapter_path: f.ckpt,
   service_config: f.serviceConfig, env_profile: "a800-local", deploy: join(root, "deploy.local.yaml"),
 });
 
@@ -196,9 +203,6 @@ const probePaneStartCommand = (): string => {
 };
 
 describe("批D14——评测参数（prompt_mode 继承与显式＋卡面——评估输入退役后按新形态保留）", () => {
-  const evalOf = (runsRoot: string, kernelDir: string, ctx: { get: (s: string) => unknown }): Tool =>
-    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir, evalLaunchSettleMs: 500 }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
-
   it("prompt_mode 显式 mode1 → 真 tmux 命令含 --prompt-mode mode1（单处）", async () => {
     const root = tempRoot();
     const pin = tempRoot();
@@ -206,7 +210,7 @@ describe("批D14——评测参数（prompt_mode 继承与显式＋卡面——�
     const f = seedRun(root);
     let cardText = "";
     const ctx = { get: (s: string) => (s === "approval" ? { request: async (req: { reason: string }) => { cardText = req.reason; return "allowed-once"; } } : undefined) };
-    const result = await evalOf(root, pin, ctx).execute({ ...baseArgs(root, f), prompt_mode: "mode1" }, fakeExec);
+    const result = await evalStartOf(root, pin, ctx, { ...baseArgs(root, f), prompt_mode: "mode1" }, fakeExec);
     expect(result.started).toBe(true);
     expect(result.prompt_mode).toBe("mode1");
     expect(result.prompt_mode_source).toBe("explicit");
@@ -230,7 +234,7 @@ describe("批D14——评测参数（prompt_mode 继承与显式＋卡面——�
     writeFileSync(iterPath, JSON.stringify(iter));
     let cardText = "";
     const ctx = { get: (s: string) => (s === "approval" ? { request: async (req: { reason: string }) => { cardText = req.reason; return "allowed-once"; } } : undefined) };
-    const result = await evalOf(root, pin, ctx).execute(baseArgs(root, f), fakeExec);
+    const result = await evalStartOf(root, pin, ctx, baseArgs(root, f), fakeExec);
     expect(result.started).toBe(true);
     expect(result.prompt_mode).toBe("mode1");
     expect(result.prompt_mode_source).toBe("training_declared");
@@ -246,7 +250,7 @@ describe("批D14——评测参数（prompt_mode 继承与显式＋卡面——�
     const f = seedRun(root);
     let cardText = "";
     const ctx = { get: (s: string) => (s === "approval" ? { request: async (req: { reason: string }) => { cardText = req.reason; return "allowed-once"; } } : undefined) };
-    await evalOf(root, pin, ctx).execute(baseArgs(root, f), fakeExec);
+    await evalStartOf(root, pin, ctx, baseArgs(root, f), fakeExec);
     const lines = cardText.split("\n");
     // a. 精确键匹配：绑卡一行、绑卡差异不上卡
     expect(lines.filter((l) => l.startsWith("绑卡＝")).length).toBe(1);
@@ -267,8 +271,6 @@ describe("批D14——评测参数（prompt_mode 继承与显式＋卡面——�
 });
 
 describe("批D20h——审批 actor/mode 接入（放行 argv 三参＋approval_id 回传＋卡面 owner 行）", () => {
-  const evalOf = (runsRoot: string, kernelDir: string, ctx: { get: (s: string) => unknown }): Tool =>
-    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir, evalLaunchSettleMs: 500 }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
   const recordArgv = (pin: string): string[] => JSON.parse(readFileSync(join(pin, "record-argv.json"), "utf8")) as string[];
   const flagValue = (argv: string[], flag: string): string => argv[argv.indexOf(flag) + 1] as string;
   const latestRoundDir = (root: string): string => {
@@ -284,7 +286,7 @@ describe("批D20h——审批 actor/mode 接入（放行 argv 三参＋approval_
     const pin = tempRoot();
     writeMockPin(pin);
     const f = seedRun(root);
-    const result = await evalOf(root, pin, ctxWithCard({ text: "" })).execute(baseArgs(root, f), { callId: "t", agent: { session: { id: "sess-d20h" } } });
+    const result = await evalStartOf(root, pin, ctxWithCard({ text: "" }), baseArgs(root, f), { callId: "t", agent: { session: { id: "sess-d20h" } } });
     expect(result.started).toBe(true);
     const argv = recordArgv(pin);
     expect(flagValue(argv, "--actor")).toBe("sess-d20h");
@@ -298,7 +300,7 @@ describe("批D20h——审批 actor/mode 接入（放行 argv 三参＋approval_
     const pin = tempRoot();
     writeMockPin(pin);
     const f = seedRun(root);
-    const result = await evalOf(root, pin, ctxWithCard({ text: "" })).execute(baseArgs(root, f), fakeExec);
+    const result = await evalStartOf(root, pin, ctxWithCard({ text: "" }), baseArgs(root, f), fakeExec);
     expect(result.started).toBe(true);
     const argv = recordArgv(pin);
     expect(flagValue(argv, "--actor")).toBe("unattributed");
@@ -311,7 +313,7 @@ describe("批D20h——审批 actor/mode 接入（放行 argv 三参＋approval_
     const pin = tempRoot();
     writeMockPin(pin, { recordStdout: 'json.dumps({"recorded": True, "approval_id": "appr-20h-uuid"})' });
     const f = seedRun(root);
-    const result = await evalOf(root, pin, ctxWithCard({ text: "" })).execute(baseArgs(root, f), fakeExec);
+    const result = await evalStartOf(root, pin, ctxWithCard({ text: "" }), baseArgs(root, f), fakeExec);
     expect(result.started).toBe(true);
     expect(result.approval_entry_id).toBe("appr-20h-uuid");
     expect(tmuxTestOk(`kill-session -t ${orchName()}`)).toBe(true);
@@ -324,7 +326,7 @@ describe("批D20h——审批 actor/mode 接入（放行 argv 三参＋approval_
     const f = seedRun(root);
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const result = await evalOf(root, pin, ctxWithCard({ text: "" })).execute(baseArgs(root, f), fakeExec);
+      const result = await evalStartOf(root, pin, ctxWithCard({ text: "" }), baseArgs(root, f), fakeExec);
       expect(result.started).toBe(true);
       expect("approval_entry_id" in result).toBe(false);
       expect(errSpy.mock.calls.some((c) => String(c[0]).includes("approval_entry_id"))).toBe(true);
@@ -340,7 +342,7 @@ describe("批D20h——审批 actor/mode 接入（放行 argv 三参＋approval_
     writeMockPin(pin);
     const f = seedRun(root);
     const card = { text: "" };
-    const result = await evalOf(root, pin, ctxWithCard(card)).execute(baseArgs(root, f), fakeExec);
+    const result = await evalStartOf(root, pin, ctxWithCard(card), baseArgs(root, f), fakeExec);
     expect(result.started).toBe(true);
     expect(card.text).toContain("将要执行：放行评估服务编排");
     expect(card.text).toContain("影响范围：");
@@ -428,15 +430,17 @@ describe("D32——status 只按 run/轮次查询（start 四参降 optional，�
   it("start 缺 start 参数 → 结构化 *_missing（先于脚本存在性检查——kernelDir 空目录即验）", async () => {
     const root = tempRoot();
     mkdirSync(join(root, "run-d32b"), { recursive: true });
-    const tool = evalOfD32(root, tempRoot());
-    const noAdapter = await tool.execute({ action: "start", run_id: "run-d32b" }, fakeExec);
+    // 入口并一迁移：*_missing 逐参验证在抽出的评估启动执行体里（工具入口薄壳调的同一份）
+    const startD32 = (pin: string, args: EvalStartArgs): Promise<Record<string, unknown>> =>
+      executeEvalStart({ get: () => undefined }, { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: pin, evalLaunchSettleMs: 500 }, args, fakeExec).then((o) => o.receipt);
+    const noAdapter = await startD32(tempRoot(), { run_id: "run-d32b" });
     expect(noAdapter).toMatchObject({ started: false, error: "adapter_path_missing" });
-    const noService = await tool.execute({ action: "start", run_id: "run-d32b", adapter_path: "/tmp/ckpt" }, fakeExec);
+    const noService = await startD32(tempRoot(), { run_id: "run-d32b", adapter_path: "/tmp/ckpt" });
     expect(noService).toMatchObject({ started: false, error: "service_config_missing" });
     // F11(2026-10-28)：env_profile 已由必填改为**可选**（缺省按实例目录派生，
     // 见同文件下方「四键退出 required」用例）。故缺它不再报 env_profile_missing，
     // 而是落到派生面：测试环境无实例目录 → not_found；多档案 → ambiguous。
-    const noProfile = (await tool.execute({ action: "start", run_id: "run-d32b", adapter_path: "/tmp/ckpt", service_config: "/tmp/sc.json" }, fakeExec)) as Record<string, unknown>;
+    const noProfile = await startD32(tempRoot(), { run_id: "run-d32b", adapter_path: "/tmp/ckpt", service_config: "/tmp/sc.json" });
     expect(noProfile["started"]).toBe(false);
     expect(["env_profile_not_found", "env_profile_ambiguous"]).toContain(String(noProfile["error"]));
   });

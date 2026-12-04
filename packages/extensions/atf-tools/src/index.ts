@@ -36,7 +36,7 @@ import { buildQuantizeTool } from "./quantizeFace.js";
 import { buildConfirmTools } from "./confirmFace.js";
 import { buildPrelaunchReportTool } from "./prelaunchFace.js";
 import { buildAttachmentsTool } from "./attachmentsFace.js";
-import { buildRunTrainingTool, buildEvalTools, buildPublishModelTool, type TrainingToolsConfig } from "./trainingFace.js";
+import { buildRunTrainingTool, buildEvalTools, buildPublishModelTool, executeTrainingStart, executeEvalStart, executeJointAnalysis, type EvalToolsConfig, type TrainingToolsConfig } from "./trainingFace.js";
 import { buildRecordsQueryTool } from "./recordsFace.js";
 import { MODEL_TOOL_NAMES } from "./mcpToolFace.js";
 
@@ -228,7 +228,16 @@ export async function apply(ctx: any, config: AtfToolsConfig): Promise<void> {
   // D81-B 会话作用域隔离：run 面读具缺省只看当前会话归属工作区；跨任务 scope 走审批
   // （approvalFace 既有 seam——ctx 注入是审批服务唯一可达路径）。
   for (const tool of buildFileTools(config.runsRoot, { ctx })) ctx.tools.register(tool);
-  ctx.tools.register(buildPipelineTool(ctx, pipelineCommand, config.pipelineTimeoutMs));
+  // 入口并一（P-修8）：训练/评估配置提到按段推进注册之前声明（原在下方 buildRunTrainingTool
+  // 前），装配处把抽出的三个执行体经 deps 注入——注入的是函数闭包，调用时才取配置
+  // （实现方案第三节 harness 仓第 1 条的惰性注入形态）。
+  const trainCfg: TrainingToolsConfig = { runsRoot: config.runsRoot, logDir: config.logDir, kernelDir: config.kernelDir, ctx, models: { root: modelInventory.root, names: modelInventory.models }, bindRun: (runId) => manager.bindRun(runId) };
+  const evalCfg: EvalToolsConfig = { runsRoot: config.runsRoot, logDir: config.logDir, kernelDir: config.kernelDir, bindRun: (runId) => manager.bindRun(runId) };
+  ctx.tools.register(buildPipelineTool(ctx, pipelineCommand, config.pipelineTimeoutMs, {
+    startTraining: (args, exec) => executeTrainingStart(ctx, trainCfg, args, exec),
+    startEvaluation: (args, exec) => executeEvalStart(ctx, evalCfg, args, exec),
+    runJointAnalysis: (args, exec) => executeJointAnalysis(evalCfg, args, exec),
+  }));
   // F1（首跑体验批）：训练链入口预检——内核 tools/training_preflight.py 单源（kernelDir
   // 消费链）；pin 未含脚本时工具如实报 preflight_script_missing（不 mock 不猜），env
   // ATF_DSH_PREFLIGHT_COMMAND 可注入替代命令（测试/过渡态）。前置卡装配同源一份
@@ -256,9 +265,11 @@ export async function apply(ctx: any, config: AtfToolsConfig): Promise<void> {
   // 两档只改呈现：非完全授权弹选项卡、完全授权一行汇报＋落 analysis/attachments-report.md）
   ctx.tools.register(buildAttachmentsTool(ctx, { kernelDir: config.kernelDir, timeoutMs: 120_000 }));
   console.log("[atf-tools] atf_attachments_assembly 已挂载");
-  const trainCfg: TrainingToolsConfig = { runsRoot: config.runsRoot, logDir: config.logDir, kernelDir: config.kernelDir, ctx, models: { root: modelInventory.root, names: modelInventory.models }, bindRun: (runId) => manager.bindRun(runId) };
   ctx.tools.register(buildRunTrainingTool(ctx, trainCfg));
-  for (const tool of buildEvalTools(ctx, { runsRoot: config.runsRoot, logDir: config.logDir, kernelDir: config.kernelDir, bindRun: (runId) => manager.bindRun(runId) })) ctx.tools.register(tool);
+  // P-修9：atf_analyze_badcases 不再注册给模型（整工具退役——builder 与导出保留：
+  // 既有用例从 builder 取工具直接测；按段推进第 16 段经注入的 executeJointAnalysis 调）。
+  const [evaluateTool] = buildEvalTools(ctx, evalCfg);
+  ctx.tools.register(evaluateTool);
   ctx.tools.register(buildPublishModelTool(ctx, { runsRoot: config.runsRoot }));
   ctx.tools.register(buildRecordsQueryTool(ctx, { runsRoot: config.runsRoot, currentRunWorkspace: () => process.env["ATF_BASH_RUN_WORKSPACE"] ?? null }));
   console.log("[atf-tools] atf_publish_model＋atf_records_query 已挂载");

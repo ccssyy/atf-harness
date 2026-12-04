@@ -16,8 +16,9 @@
  */
 
 /** 已知内核错误码闭集（token_budget_missing / token_budget_inconsistent:<detail> /
- *  token_gate_not_configured / gpu_capacity_insufficient /
- *  walkthrough_run_dir_not_empty）。 */
+ *  token_gate_not_configured / gpu_capacity_insufficient / walkthrough_run_dir_not_empty /
+ *  field_config_invalid / exec_source_unmarked / exec_source_invalid /
+ *  eval_iteration_config_missing / token_budget_provenance_missing）。 */
 export const KERNEL_ERROR_FACE_CODES: ReadonlySet<string> = new Set([
   "token_budget_missing",
   "token_budget_inconsistent",
@@ -30,6 +31,10 @@ export const KERNEL_ERROR_FACE_CODES: ReadonlySet<string> = new Set([
   // =桥面装配缺陷（主体部署层），文案指向升级而非留自查/绕行空间。
   "exec_source_unmarked",
   "exec_source_invalid",
+  // P-修14（返工清单第 232 条）：评估启动链第一步失败的真因码——此前不进闭集，回执被
+  // machine_facts_missing 盖住（stderr 尾部才有真因），人话进 note、用户面按码说话。
+  "eval_iteration_config_missing",
+  "token_budget_provenance_missing",
 ]);
 
 /** 人话文案选项：gpuFreeRows＝每卡 free 表行（gpu_capacity_insufficient 专属——由调用方
@@ -71,6 +76,12 @@ export const humanizeKernelError = (code: string, opts: KernelErrorFaceOptions =
     // 人读结论与下一步，不重复搬运骨架（避免两处口径）。
     case "field_config_invalid":
       return "字段配置不合契约（field_config_invalid）——回执 field_config 键给了 missing_top / malformed_fields / skeleton（只有键名与类型占位）。下一步：按清单一次补齐后重试，或先走素材装配七步（atf_attachments_assembly：plan → land）产出字段配置草案";
+    // P-修14：评估启动链第一步失败的真因码——各一句人话进 note（D77：完整码带 detail
+    // 不进模型可见面，error 仍是冒号前的 base 码）。
+    case "eval_iteration_config_missing":
+      return "缺训练确认值记录——该 run 没有 config/iteration-config/iteration-config.json（训练方案确认时落盘的那份，含 mm 像素对与 LoRA 秩）。评估的 mm 像素对必须与训练同一对值，不接受另配。下一步：先走训练准备（training_prep 段）落训练确认值记录，再调按段推进的 checkpoint_eval 段";
+    case "token_budget_provenance_missing":
+      return "Token 预算文件缺来源标注——config/token_budget.json 里的预算主键（max_total_tokens/cutoff_len/max_model_len/像素对）要逐个带 provenance（谁定的：用户指定/惯例基线/agent 推荐，引哪条 ref）。下一步：按训练方案卡把各键的来源标注补齐后再试";
     default:
       return null;
   }

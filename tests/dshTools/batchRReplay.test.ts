@@ -12,8 +12,7 @@ import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 // D112 训练互斥守卫（语义见 tests/fixtures/trainingLock.ts 头注）
 import { guardTrainingLock } from "../fixtures/trainingLock.js";
-import { buildRunTrainingTool } from "../../packages/extensions/atf-tools/src/trainingFace.js";
-import { checkStartModelPath } from "../../packages/extensions/atf-tools/src/trainingFace.js";
+import { checkStartModelPath, executeTrainingStart } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 
 const MODEL_ROOT = "/data/LLM_model";
 const REPLAY_RUNS = "/data/sam/atf-walkthrough/ws-walkthrough-pipeline/runs";
@@ -42,11 +41,10 @@ describe("批㊶R前置 VERIFY 工具面真机重演（真件×真根；现场�
     process.env["ATF_MODEL_ROOT"] = MODEL_ROOT;
     let approvalCalls = 0;
     const ctx = { get: (s: string) => (s === "approval" ? { request: async () => { approvalCalls += 1; return "allowed-once"; } } : undefined) };
-    // 本锚在模型复核处即拒（model_path_missing），到不了登记放行——内核仓根只满足必填
-    const tool = buildRunTrainingTool(ctx, { runsRoot: REPLAY_RUNS, logDir: join(REPLAY_RUNS, "..", "logs"), kernelDir: join(tmpdir(), "atf-kernel-unused"), ctx }) as unknown as {
-      execute: (args: Record<string, unknown>, exec: unknown) => Promise<Record<string, unknown>>;
-    };
-    const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: REPLAY_ID }, { callId: "verify1" });
+    // 本锚在模型复核处即拒（model_path_missing），到不了登记放行——内核仓根只满足必填。
+    // 入口并一（2026-12-04）：start 分支抽成导出执行体 executeTrainingStart——直调它
+    // （ctx/cfg 同原 builder 入参；断言读回执 receipt），start 动作退役后本锚照绿。
+    const result = (await executeTrainingStart(ctx, { runsRoot: REPLAY_RUNS, logDir: join(REPLAY_RUNS, "..", "logs"), kernelDir: join(tmpdir(), "atf-kernel-unused"), ctx }, { train_sh: trainSh, run_id: REPLAY_ID }, { callId: "verify1" })).receipt;
     expect(result.started).toBe(false);
     expect(result.error).toBe("model_path_missing");
     expect(result.model_path).toBe("qwen3_vl");

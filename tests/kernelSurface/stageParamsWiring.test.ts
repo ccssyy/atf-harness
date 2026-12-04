@@ -56,6 +56,9 @@ describe("A6 codegen 生成物↔手写面装接对账", () => {
       "requested_group_count", // B3c 用户组数意愿（agent 理解原话后显式传入；工具落 marker，不传内核）
       "oversample",           // 装配参数：倍率由 harness 应用到内核装配的合并数据上，不传内核
       "seed",                 // 装配参数：随机种子只记倍率账，不传内核
+      "proposal",             // 入口并一：界面侧参数，不传内核脚本（迭代建议全文，第 17 段）
+      "eval_config",          // 入口并一：界面侧参数，不传内核脚本（评估服务配置路径，第 15 段）
+      "env_profile",          // 入口并一：界面侧参数，不传内核脚本（环境档案名，第 15 段）
     ]);
     const faceSet = new Set(faceDests);
     for (const key of faceSet) {

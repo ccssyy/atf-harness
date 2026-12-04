@@ -37,6 +37,8 @@ import {
   buildEvalTools,
   buildPublishModelTool,
   buildRunTrainingTool,
+  executeEvalStart,
+  executeTrainingStart,
   RUN_BINDING_REQUIRED_MESSAGE,
 } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 import { evalOrchSessionBase, resolveLaunchSessionName } from "@atf/dsh-atf-core";
@@ -66,7 +68,7 @@ type Tool = {
 };
 const fakeExec = { callId: "t" };
 /** 带会话身份的 exec（vendor ToolExecutionInput.agent.session.id 链路形态）。 */
-const execWithSession = (sessionId: string): Record<string, unknown> => ({ callId: "t", agent: { session: { id: sessionId } } });
+const execWithSession = (sessionId: string): { callId: string; agent: { session: { id: string } } } => ({ callId: "t", agent: { session: { id: sessionId } } });
 const approvalCtx = (outcome: string) => ({ get: (s: string) => (s === "approval" ? { request: async () => outcome } : undefined) });
 
 /** run 夹具：webui/config-snapshot.json（hasRunMarkers 命中）＋可选 field-config（document_zh/
@@ -432,8 +434,12 @@ describe("工具 run_id 缺省解析与绑定", () => {
     process.env["DSH_HOME"] = home;
     const tools = buildEvalTools({ get: () => undefined }, { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: root }) as Tool[];
     const evaluate = tools.find((t) => t.name === "atf_evaluate") as Tool;
-    // 无 mock pin／无资产——run_binding_required 先于一切检查（红线：无绑定必报候选）
-    const result = await evaluate.execute({ action: "start", adapter_path: "x", eval_assets_dir: "x", service_config: "x", env_profile: "x" }, fakeExec);
+    // 无 mock pin／无资产——run_binding_required 先于一切检查（红线：无绑定必报候选）。
+    // 入口并一（2026-12-04）：start 走导出执行体 executeEvalStart（缺省 run 解析与绑定检查
+    // 在执行体内同序在前——连已退役入参 eval_assets_dir 都轮不到它拒），断言读回执 receipt。
+    const result = (await executeEvalStart({ get: () => undefined }, { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: root }, {
+      adapter_path: "x", eval_assets_dir: "x", service_config: "x", env_profile: "x",
+    } as Parameters<typeof executeEvalStart>[2], fakeExec)).receipt;
     expect(result.error).toBe("run_binding_required");
     expect(result.message).toBe(RUN_BINDING_REQUIRED_MESSAGE);
     expect(result.message).toContain("还没有选择实验");
@@ -570,13 +576,13 @@ open(os.path.join(out, "eval_orchestration.sh"), "w").write("#!/bin/bash\\nmkdir
 print("{}")`);
     bindSessionRun(home, "s-eval", { runId: RUN_ID, workspace: null, source: "user_pick" });
     const ctx = { get: (s: string) => (s === "approval" ? { request: async () => "allowed-once" } : undefined) };
-    const evaluate = (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: pin, evalLaunchSettleMs: 500 }) as Tool[]).find((t) => t.name === "atf_evaluate") as Tool;
+    // 入口并一（2026-12-04）：start 直调执行体 executeEvalStart（ctx/cfg 同原 builder 入参）
     const orchName = resolveLaunchSessionName(evalOrchSessionBase(RUN_ID));
     try {
-      const result = await evaluate.execute({
-        action: "start", adapter_path: ckpt, service_config: serviceConfig,
+      const result = (await executeEvalStart(ctx, { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: pin, evalLaunchSettleMs: 500 }, {
+        adapter_path: ckpt, service_config: serviceConfig,
         env_profile: "b1-local",
-      }, execWithSession("s-eval"));
+      }, execWithSession("s-eval"))).receipt;
       expect(result.started).toBe(true);
       expect(result.run_id).toBe(RUN_ID); // 用绑定值（未显式传 run_id）
       expect(result.rebound_from).toBeUndefined();
@@ -614,11 +620,13 @@ sleep 20
 `);
     writeFileSync(join(root, "prelaunch-report.md"), "# 训练前报告\n");
     const ctx = launchConfirmCtx(); // 有人值守：确认卡上确认启动
+    // 入口并一（2026-12-04）：start 直调执行体 executeTrainingStart（ctx/cfg 同原 builder
+    // 入参；status 用例照旧走工具）
     const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
     const { trainingSessionBase } = await import("@atf/dsh-atf-core");
     const launchName = resolveLaunchSessionName(trainingSessionBase(RUN_ID));
     try {
-      const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: RUN_ID }, execWithSession("s-train"));
+      const result = (await executeTrainingStart(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }, { train_sh: trainSh, run_id: RUN_ID }, execWithSession("s-train"))).receipt;
       expect(result.started).toBe(true);
       const rec = readSessionBinding(home, "s-train");
       expect(rec?.active_run_id).toBe(RUN_ID);

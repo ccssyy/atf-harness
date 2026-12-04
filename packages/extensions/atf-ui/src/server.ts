@@ -617,19 +617,6 @@ const evalRoundAnchored = (runDir: string): boolean => {
   return false;
 };
 
-/** 评估四件套齐的轮在场即 true（checkpoint_eval 段灯锚——逐轮看 outputs/）。 */
-const evalFourSetAnchored = (runDir: string): boolean => {
-  const evalRoot = join(runDir, "eval");
-  try {
-    for (const entry of readdirSync(evalRoot, { withFileTypes: true })) {
-      if (entry.isDirectory() && evalFourSetReadyIn(join(evalRoot, entry.name))) return true;
-    }
-  } catch {
-    // eval 根缺失＝无轮产物
-  }
-  return false;
-};
-
 /** 最新一个四件套齐的评估轮里、实际在场的评估产物路径（相对 run 根、正斜杠；四件套顺序；没有＝空数组）。
  *  网页产物清单与评估报告行的唯一数据源——网页端不再自己拼路径。 */
 export const evalArtifactRelsOf = (runDir: string): string[] => {
@@ -698,6 +685,8 @@ export function scanRunDirAt(dir: string, runId: string, liveness?: ScanLiveness
   // 批㊶-M M-3＋D3/D4：段完成事实三源——①webui/segments.json（工具路径写）→
   // ②stage-<内核段>.summary.json exit 0（内核直跑落盘——run_id/stage 双对账，E10b 同款）
   // → ③启发式文件锚（降级兜底）。三源 OR；映射 SEGMENT_FACT_BY_KERNEL_STAGE 单源。
+  // P-修13：③只兜前十三段——训练后四段不再用启发锚自判，灯只认①②（有产物没记录
+  // 不亮；训练跑完到模型调 checkpoint_eval 的窗口期第 14 段灯不亮，叫醒即亮——owner 已接受）。
   const summaryFacts = stageSummarySegmentFacts(dir, runId);
   const segmentDone = (segment: string, heuristicFallback: boolean): boolean =>
     hasSegmentFact(dir, segment) || summaryFacts.has(segment) || heuristicFallback;
@@ -741,22 +730,14 @@ export function scanRunDirAt(dir: string, runId: string, liveness?: ScanLiveness
     // evaluate 评估轮产物锚。
     training: trainingAnchorPresent(dir) || readTrainingCompletion(dir)?.status === "ok",
     evaluate: evalRoundAnchored(dir),
-    // D264/ADR-0021：训练后段锚（段灯全生命周期终态）——
-    // training_run done＝D50 completion ok（确定性完成锚，与独立卡同源）；
-    // checkpoint_eval done＝eval 四件套齐＋ingest 回灌（编排完成全量判据，与 evalFace 完成监听同口径）；
-    // badcase_analysis done＝analysis/<doc>/report/report.md+viewer/viewer.html 全类齐备；
-    // iteration_proposal done＝analysis/iteration-recommendations.md 在场。
-    training_run: readTrainingCompletion(dir)?.status === "ok",
-    checkpoint_eval: evalFourSetAnchored(dir),
-    badcase_analysis: (() => {
-      const analysisDir = join(dir, "analysis");
-      if (!existsSync(analysisDir)) return false;
-      const docs = readdirSync(analysisDir).filter((d) =>
-        existsSync(join(analysisDir, d, "report", "report.md"))
-        && existsSync(join(analysisDir, d, "viewer", "viewer.html")));
-      return docs.length > 0;
-    })(),
-    iteration_proposal: has("analysis/iteration-recommendations.md"),
+    // 训练后四段（P-修13，取代 D264/ADR-0021 的启发锚口径）：completion ok／评估四件套／
+    // 逐类双件／建议文件在场不再是段灯判据——readTrainingCompletion 保留（独立训练卡与
+    // 训练 failed 判定还在用）。灯只认两源：segments.json 事实∥stage-<段>.summary.json
+    // （按段推进每跑一段写的；segmentDone 第三参传 false＝启发锚对后四段不兜底）。
+    training_run: segmentDone("training_run", false),
+    checkpoint_eval: segmentDone("checkpoint_eval", false),
+    badcase_analysis: segmentDone("badcase_analysis", false),
+    iteration_proposal: segmentDone("iteration_proposal", false),
   };
   // 事实轨并入证据图（M-3 契约「有记录的段直接 done」——experiment_setup/publish 等段
   // 的 rawDone 表达式原本只读锚，事实在位而锚布局不符的历史 run 会丢证据）；D3/D4：段

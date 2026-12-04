@@ -4,14 +4,18 @@
  *
  * 判据只落用户可见面：工具回执、产物文件、确认卡文本、网页数据与源码检索；替身只替内核子步
  * 与编排脚本，坏例分析（E-基2）走真内核脚本——内核仓根取 ATF_KERNEL_SOURCE，未设如实跳过。
+ * 入口并一迁移：评估启动经抽出的执行体 executeEvalStart（工具入口薄壳调的同一份）——确认卡
+ * 的交互面留经「按段推进」checkpoint_eval 段的代表用例（E-基1，真执行体注入）；E-基5/E-修6
+ * 的用户面三句按 instrument 层同一组成（decorateOutcome＋evalUserSummaryOf）补挂。
  */
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { buildEvalTools, buildPublishModelTool, checkModelPublishPrereq, evalStatus, resolveEvalInstanceRoot } from "../../packages/extensions/atf-tools/src/trainingFace.js";
-import { resetToolFailureCounts } from "../../packages/extensions/atf-tools/src/receiptSummary.js";
+import { buildEvalTools, buildPublishModelTool, checkModelPublishPrereq, evalStatus, evalUserSummaryOf, executeEvalStart, resolveEvalInstanceRoot } from "../../packages/extensions/atf-tools/src/trainingFace.js";
+import { buildPipelineTool } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
+import { decorateOutcome, receiptIsFailure, resetToolFailureCounts } from "../../packages/extensions/atf-tools/src/receiptSummary.js";
 import { buildArtifactsSnapshot } from "../../packages/extensions/atf-ui/src/snapshot.js";
 import { scanRunDir } from "../../packages/extensions/atf-ui/src/server.js";
 import { evalOrchSessionBase, resolveLaunchSessionName } from "@atf/dsh-atf-core";
@@ -49,13 +53,24 @@ const toolOf = (name: string, cfg: EvalCfg, ctx: { get(name: string): unknown })
   if (tool === undefined) throw new Error(`${name} 未挂载`);
   return tool;
 };
-/** 替身内核脚本目录下的评估工具（轮号走 stub；探活等待缩短）。 */
-const mockEvalTool = (root: string, pin: string, ctx: { get(name: string): unknown }): Tool =>
-  toolOf("atf_evaluate", { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: join(root, "logs"), kernelDir: pin, evalLaunchSettleMs: 600 }, ctx);
+/** 替身内核脚本目录下的评估启动配置（轮号走 stub；探活等待缩短）。 */
+const mockEvalCfg = (root: string, pin: string): EvalCfg =>
+  ({ resolveEvalRound: stubEvalRound, runsRoot: root, logDir: join(root, "logs"), kernelDir: pin, evalLaunchSettleMs: 600 });
 const mockAnalyzeTool = (root: string, pin: string): Tool =>
   toolOf("atf_analyze_badcases", { runsRoot: root, logDir: join(root, "logs"), kernelDir: pin }, { get: () => undefined });
 
-/** 走完整启动链到起编排：确认卡替身答确认，返回回执并收尾测试命名域里的编排会话。 */
+// 入口并一迁移：评估启动经抽出的执行体（工具入口薄壳调的同一份），取 .receipt——
+// 断言面与旧经工具回执逐键一致（retired 入参等扩展键由调用方收紧）。
+type EvalStartArgs = Parameters<typeof executeEvalStart>[2];
+const evalStartOf = async (cfg: EvalCfg, ctx: { get(name: string): unknown }, args: Record<string, unknown>, exec: unknown): Promise<Record<string, unknown>> =>
+  (await executeEvalStart(ctx, cfg, args as EvalStartArgs, exec as { agent?: unknown; callId?: string; signal?: unknown })).receipt;
+const mockEvalStart = (root: string, pin: string, ctx: { get(name: string): unknown }, args: Record<string, unknown>, exec: unknown): Promise<Record<string, unknown>> =>
+  evalStartOf(mockEvalCfg(root, pin), ctx, args, exec);
+
+/** 走完整启动链到起编排：确认卡替身答确认，返回回执并收尾测试命名域里的编排会话。
+ *  入口并一迁移：启动经抽出的执行体（旧经工具 start 分支——同一执行体）。user_summary 是
+ *  工具面 instrument 层挂的键，此处按其同一组成补挂（decorateOutcome＋evalUserSummaryOf——
+ *  本文件各用例单次调用不达升级阈值，无升级改写分支），断言面逐键一致。 */
 const startOrchestration = async (behavior: OrchBehavior, docs: readonly string[]): Promise<{ result: Record<string, unknown>; runDir: string; root: string; pin: string }> => {
   const root = tempRoot();
   const pin = tempRoot();
@@ -64,28 +79,64 @@ const startOrchestration = async (behavior: OrchBehavior, docs: readonly string[
   const ckpt = seedCheckpoint(runDir, 141);
   const serviceConfig = seedServiceConfig(root);
   const card = confirmCardCtx("confirm");
-  const result = await mockEvalTool(root, pin, card.ctx).execute(
-    { action: "start", run_id: RUN_ONE, adapter_path: ckpt, service_config: serviceConfig, env_profile: "fixture-profile" }, fakeExec);
+  const receipt = (await executeEvalStart(
+    card.ctx,
+    mockEvalCfg(root, pin),
+    { run_id: RUN_ONE, adapter_path: ckpt, service_config: serviceConfig, env_profile: "fixture-profile" }, fakeExec,
+  )).receipt;
+  const ok = !receiptIsFailure(receipt);
+  const result = decorateOutcome(receipt, null, "atf_evaluate", ok, evalUserSummaryOf(receipt, ok));
   tmuxTestOk(`kill-session -t ${resolveLaunchSessionName(evalOrchSessionBase(RUN_ONE))}`);
   return { result, runDir, root, pin };
 };
 
 /** 只给不论几类单据都要的参数（任务目录由内核按单据类型自己带）。 */
-const baseStartArgs = (root: string, runId: string): Record<string, unknown> => {
+const baseStartArgs = (root: string, runId: string): EvalStartArgs => {
   const runDir = join(root, runId);
   seedSlotRun(runDir, runId === RUN_ONE ? ONE_DOC : TWO_DOC);
-  return { action: "start", run_id: runId, adapter_path: seedCheckpoint(runDir, 141), service_config: seedServiceConfig(root), env_profile: "fixture-profile" };
+  return { run_id: runId, adapter_path: seedCheckpoint(runDir, 141), service_config: seedServiceConfig(root), env_profile: "fixture-profile" };
 };
 
-describe("E-基1 一类单据的评估不要求单值参数", () => {
+/** 第 15 段替身内核方法：只判「本段还没有评估结果」（exit 2＋reason_codes 平铺键）——
+ *  启动链本体由注入的执行体（生产装配同款）真实执行，内核段方法不在本用例的锚面上。 */
+const writeStageMethodMock = (pin: string): string => {
+  const script = join(pin, "skills", "atf-admit-training-data", "scripts", "walkthrough_pipeline.py");
+  writeFileSync(script, [
+    "#!/usr/bin/env python3",
+    "import json, sys",
+    'print(json.dumps({"results": [{"reason_codes": ["walkthrough_eval_result_missing"], "missing": []}]}))',
+    "sys.exit(2)",
+    "",
+  ].join("\n"));
+  return script;
+};
+
+/** 经段入口（checkpoint_eval）装配：真执行体注入（与 index.ts 装配同款——适配器目录由
+ *  界面侧从任务目录解析，评估服务配置与环境档案经 eval_config/env_profile 传入）。 */
+const stageEvalTool = (root: string, pin: string, ctx: { get(name: string): unknown }): Tool => {
+  const stageScript = writeStageMethodMock(pin);
+  const evalCfg = { ...mockEvalCfg(root, pin), canonicalRoots: [root] };
+  return buildPipelineTool(ctx, `python3 ${stageScript}`, 120_000, {
+    startEvaluation: (branchArgs, exec) => executeEvalStart(ctx, evalCfg, branchArgs, exec),
+  }) as unknown as Tool;
+};
+
+// E-基1 迁移（入口并一）：确认卡的交互面走「按段推进」checkpoint_eval 段——启动动作退役后
+// 这是模型可达的唯一评估启动入口（adapter 由界面侧从任务目录解析，评估服务配置经 eval_config
+// 传入）；断言面不变（出一次卡、答暂停没启动、不是缺参数）。
+describe("E-基1 一类单据的评估不要求单值参数（经按段推进 checkpoint_eval 段）", () => {
   for (const [label, runId, docs] of [["一类", RUN_ONE, ONE_DOC], ["多类", RUN_TWO, TWO_DOC]] as const) {
-    it(`E-基1：${label}单据只给 adapter 与服务配置 → 走到评估确认卡；替身答暂停 → 没启动，且不是缺参数`, async () => {
+    it(`E-基1：${label}单据只给评估配置（adapter 由界面侧从任务目录解析）→ 走到评估确认卡；替身答暂停 → 没启动，且不是缺参数`, async () => {
       const root = tempRoot();
       const pin = tempRoot();
       writeMockPin(pin, { behavior: "alive" });
-      const args = baseStartArgs(root, runId);
+      // 经段走正式布局任务目录（界面侧从 training/ 解析最新检查点）
+      const runDir = seedSlotRun(join(root, "experiments", "eval-single-path", runId), docs);
+      seedCheckpoint(runDir, 141);
+      const serviceConfig = seedServiceConfig(root);
       const card = confirmCardCtx("pause");
-      const result = await mockEvalTool(root, pin, card.ctx).execute(args, fakeExec);
+      const result = await stageEvalTool(root, pin, card.ctx).execute(
+        { stage: "checkpoint_eval", run_id: runId, experiment: "eval-single-path", workspace_path: root, eval_config: serviceConfig, env_profile: "fixture-profile" }, fakeExec);
       expect(card.asked()).toBe(1);
       expect(result["started"]).not.toBe(true);
       expect(result["error"]).toBe("eval_release_paused_by_user");
@@ -111,7 +162,8 @@ describe("E-基3 传了单值参数 → 不论几类单据都拒绝", () => {
         writeMockPin(pin, { behavior: "alive" });
         const args = baseStartArgs(root, runId);
         const card = confirmCardCtx("confirm");
-        const result = await mockEvalTool(root, pin, card.ctx).execute({ ...args, [name]: value }, fakeExec);
+        // 入口并一迁移：退役入参的拒绝在抽出的启动执行体第一段（run 解析后、一切产物前）
+        const result = await mockEvalStart(root, pin, card.ctx, { ...args, [name]: value }, fakeExec);
         expect(card.asked()).toBe(0);
         expect(result["started"]).toBe(false);
         expect(result["error"]).toBe("eval_inputs_not_needed");
@@ -445,7 +497,7 @@ describe("E-基11 手拼旧位置清零（守卫）", () => {
 
 describe("E-基12 两条对抗（真内核：启动链走到编排计划那一步，由内核拒）", () => {
   const kernelIt = KERNEL_DIR !== undefined && realEvalEnvPresent() ? it : it.skip;
-  /** 真内核的评估工具（轮号也由真内核定），确认卡替身答确认；返回回执与确认卡被问到的次数。 */
+  /** 真内核的评估启动执行体（轮号也由真内核定），确认卡替身答确认；返回回执与确认卡被问到的次数。 */
   const realStart = async (runId: string, seed: (runDir: string) => void): Promise<{ result: Record<string, unknown>; asked: number }> => {
     const root = tempRoot();
     // 真内核按正式布局认任务目录（<工作区>/experiments/<批次>/<任务>）——工作区当规范根，与真机同形
@@ -453,8 +505,13 @@ describe("E-基12 两条对抗（真内核：启动链走到编排计划那一�
     seed(runDir);
     const inputs = seedRealKernelInputs(root, runDir, resolveEvalInstanceRoot().root, 12);
     const card = confirmCardCtx("confirm");
-    const result = await toolOf("atf_evaluate", { runsRoot: join(root, "runs"), logDir: join(root, "logs"), kernelDir: KERNEL_DIR as string, canonicalRoots: [root] }, card.ctx)
-      .execute({ action: "start", run_id: runId, adapter_path: inputs.adapter, service_config: inputs.serviceConfig, env_profile: inputs.envProfile }, fakeExec);
+    // 入口并一迁移：经抽出的评估启动执行体（工具入口薄壳调的同一份），配置与旧经工具时同值
+    const result = await evalStartOf(
+      { runsRoot: join(root, "runs"), logDir: join(root, "logs"), kernelDir: KERNEL_DIR as string, canonicalRoots: [root] },
+      card.ctx,
+      { run_id: runId, adapter_path: inputs.adapter, service_config: inputs.serviceConfig, env_profile: inputs.envProfile },
+      fakeExec,
+    );
     return { result, asked: card.asked() };
   };
 

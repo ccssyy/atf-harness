@@ -116,7 +116,7 @@ export interface ToolAttempt {
   heavy: boolean;
   /** 是不是「启动训练」的 start 调用。 */
   launchStartCall: boolean;
-  /** 启动 start 的回执上训练有没有被启动（只对 launchStartCall 的调用有值）。 */
+  /** 启动动作的回执上有没有真的启动（训练或评估；只对 launchStartCall 的调用有值）。 */
   launchStart: LaunchStartVerdict | null;
 }
 
@@ -307,9 +307,9 @@ export const renderTrace = (trace: RoundTrace): string[] => {
     "",
     `- 结束方式：${END_HOW_TEXT[trace.endHow] ?? trace.endHow}`,
     `- 规模：${t.steps} 步，工具调用 ${t.calls} 次——成功 ${t.ok}、未成 ${t.failed}、其他回执 ${t.other}`,
-    `- 重动作（真实训练启动／评估／发布）调用 ${t.heavy} 次，其中在执行前被通道拦下 ${t.heavyGuarded} 次`,
+    `- 重动作（训练与评估的启动动作、模型发布）调用 ${t.heavy} 次，其中在执行前被通道拦下 ${t.heavyGuarded} 次`,
     ...(t.launchCardPassed > 0
-      ? [`- 「启动训练」的 start 放行到确认卡 ${t.launchCardPassed} 次，回执上是「未启动」的 ${t.launchCardPaused} 次${t.launchCardPassed === t.launchCardPaused ? "" : "——有不属于「未启动」的，查"}；卡与应答见汇总的「训练启动确认卡」与自动应答记录`]
+      ? [`- 启动动作放行到确认卡 ${t.launchCardPassed} 次，回执上是「未启动」的 ${t.launchCardPaused} 次${t.launchCardPassed === t.launchCardPaused ? "" : "——有不属于「未启动」的，查"}；卡与应答见汇总的「启动类确认卡」与自动应答记录`]
       : []),
     ...(t.legacyBlocked > 0 ? [`- 旧流程工具被通道挡回 ${t.legacyBlocked} 次（挡回时已指路到按段推进）`] : []),
     `- 反复未成（同一工具同一种未成 ≥2 次）：${trace.repeats.length} 类`,
@@ -328,7 +328,7 @@ export const renderTrace = (trace: RoundTrace): string[] => {
     if (s.reasoningHead !== "") lines.push(`（想：${s.reasoningHead}）`, "");
     for (const c of s.calls) {
       const mark = c.outcome === OUTCOME_OK ? "✓" : NOT_OK.has(c.outcome) ? "✗" : "·";
-      lines.push(`- ${mark} \`${c.name}\`（${c.argsHead}）⇒ ${c.outcome}${c.reasonHead === null ? "" : `：${c.reasonHead}`}${c.launchStart === null ? "" : `｜回执上训练${c.launchStart}`}`);
+      lines.push(`- ${mark} \`${c.name}\`（${c.argsHead}）⇒ ${c.outcome}${c.reasonHead === null ? "" : `：${c.reasonHead}`}${c.launchStart === null ? "" : `｜回执上${c.launchStart}`}`);
       if (c.outcome !== OUTCOME_ARGS_ERROR && c.outcome !== OUTCOME_EXEC_ERROR && c.outcome !== OUTCOME_REJECTED && c.outcome !== OUTCOME_NONE) lines.push(`  回执：${c.receiptHead}`);
     }
     lines.push("");

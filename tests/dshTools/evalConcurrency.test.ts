@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  buildEvalTools,
+  executeEvalStart,
   projectConcurrencyMetricLine,
   resolveEvalConcurrency,
   summarizeEvalPrelaunchReport,
@@ -34,7 +34,12 @@ afterEach(() => {
 });
 
 const fakeExec = { callId: "t" };
-type Tool = { name: string; execute: (args: unknown, exec: unknown) => Promise<Record<string, unknown>> };
+
+/** 入口并一迁移：评估启动经抽出的执行体（工具入口薄壳调的同一份），取 .receipt——
+ *  断言面与旧经工具回执逐键一致。 */
+type EvalStartArgs = Parameters<typeof executeEvalStart>[2];
+const evalStartOf = async (root: string, pin: string, ctx: { get: (s: string) => unknown }, args: EvalStartArgs, exec: unknown): Promise<Record<string, unknown>> =>
+  (await executeEvalStart(ctx, { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: pin, evalLaunchSettleMs: 500 }, args, exec as { agent?: unknown; callId?: string; signal?: unknown })).receipt;
 
 const RUN_ID = "run-d17";
 
@@ -157,8 +162,8 @@ const seedRun = (root: string, opts: { maxNumSeqs?: boolean } = {}): { assets: s
   return { assets, serviceConfig, ckpt };
 };
 
-const baseArgs = (root: string, f: { assets: string; serviceConfig: string; ckpt: string }): Record<string, unknown> => ({
-  action: "start", run_id: RUN_ID, adapter_path: f.ckpt,
+const baseArgs = (root: string, f: { assets: string; serviceConfig: string; ckpt: string }): EvalStartArgs => ({
+  run_id: RUN_ID, adapter_path: f.ckpt,
   service_config: f.serviceConfig, env_profile: "a800-local", deploy: join(root, "deploy.local.yaml"),
 });
 
@@ -190,9 +195,6 @@ const latestRoundFile = (root: string, rel: string): string => {
 const probePrelaunchArgv = (root: string): string => latestRoundFile(root, join("service", "prelaunch-argv.txt"));
 
 describe("批D17——评估并发参数（缺省 1/传 4 透传/超容量拒/卡面并发行）", () => {
-  const evalOf = (runsRoot: string, kernelDir: string, ctx: { get: (s: string) => unknown }): Tool =>
-    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir, evalLaunchSettleMs: 500 }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
-
   it("缺省不传 → prelaunch 命令含 --concurrency 1（无 recommended/reason）＋orch 脚本/plan 含 1", async () => {
     const root = tempRoot();
     const pin = tempRoot();
@@ -200,7 +202,7 @@ describe("批D17——评估并发参数（缺省 1/传 4 透传/超容量拒/�
     const f = seedRun(root);
     let cardText = "";
     const ctx = { get: (s: string) => (s === "approval" ? { request: async (req: { reason: string }) => { cardText = req.reason; return "allowed-once"; } } : undefined) };
-    const result = await evalOf(root, pin, ctx).execute(baseArgs(root, f), fakeExec);
+    const result = await evalStartOf(root, pin, ctx, baseArgs(root, f), fakeExec);
     expect(result.started).toBe(true);
     expect(result.concurrency).toBe(1);
     const argv = await waitNonEmpty(() => probePrelaunchArgv(root));
@@ -227,7 +229,7 @@ describe("批D17——评估并发参数（缺省 1/传 4 透传/超容量拒/�
     let approvalCalls = 0;
     let cardText = "";
     const ctx = { get: (s: string) => (s === "approval" ? { request: async (req: { reason: string }) => { approvalCalls += 1; cardText = req.reason; return "allowed-once"; } } : undefined) };
-    const result = await evalOf(root, pin, ctx).execute({
+    const result = await evalStartOf(root, pin, ctx, {
       ...baseArgs(root, f), concurrency: 4, concurrency_reason: "服务容量 8；117 页图像；c=1 约 31s/页，取 4 留 KV 余量",
     }, fakeExec);
     expect(result.started).toBe(true);
@@ -255,7 +257,7 @@ describe("批D17——评估并发参数（缺省 1/传 4 透传/超容量拒/�
     const f = seedRun(root);
     let approvalCalls = 0;
     const ctx = { get: (s: string) => (s === "approval" ? { request: async () => { approvalCalls += 1; return "allowed-once"; } } : undefined) };
-    const result = await evalOf(root, pin, ctx).execute({ ...baseArgs(root, f), concurrency: 9 }, fakeExec);
+    const result = await evalStartOf(root, pin, ctx, { ...baseArgs(root, f), concurrency: 9 }, fakeExec);
     expect(result.started).toBe(false);
     expect(result.error).toBe("concurrency_exceeds_capacity");
     expect(result.concurrency).toBe(9);

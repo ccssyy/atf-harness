@@ -28,7 +28,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { buildRunTrainingTool, extractMasterPort, probePortOccupant } from "../../packages/extensions/atf-tools/src/trainingFace.js";
+import { executeTrainingStart, extractMasterPort, probePortOccupant } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 import { buildPipelineTool, OVERSAMPLE_NOTE_FILENAME } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
 import { readLaunchKpi, releaseSubjectShaOf, resolveLaunchSessionName, trainingSessionBase } from "@atf/dsh-atf-core";
 import type { awaitGpuWindow } from "../../packages/extensions/atf-tools/src/gpuQueueFace.js";
@@ -205,16 +205,18 @@ const seedTrainSh = async (f: LaunchFixture, opts: { manifestSha?: string } = {}
   return subject;
 };
 
+/** 入口并一（2026-12-04）：start 分支已抽成导出执行体 executeTrainingStart——helper 直调它
+ *  （ctx/cfg 与原 builder 入参同两个；用例本体一律经本 helper，回执键不变），工具入口薄壳
+ *  的 start 动作退役后本面照绿。 */
 const start = async (
   ctx: { get(service: string): unknown },
   f: LaunchFixture,
   kernelDir: string,
-  exec: unknown = plainExec,
+  exec: { agent?: unknown; callId?: string; signal?: unknown } = plainExec,
   awaitWindow?: typeof awaitGpuWindow,
 ): Promise<Receipt> => {
   const cfg = { runsRoot: f.root, logDir: join(f.root, "logs"), kernelDir, ctx, canonicalRoots: [], ...(awaitWindow !== undefined ? { awaitGpuWindow: awaitWindow } : {}) };
-  const tool = buildRunTrainingTool(ctx, cfg) as unknown as Tool;
-  return await tool.execute({ action: "start", train_sh: f.trainSh, run_id: RUN_ID }, exec);
+  return (await executeTrainingStart(ctx, cfg, { train_sh: f.trainSh, run_id: RUN_ID }, exec)).receipt;
 };
 const execLogOf = (f: LaunchFixture): string[] =>
   existsSync(f.execLog) ? readFileSync(f.execLog, "utf8").split("\n").filter((line) => line !== "") : [];
@@ -1061,8 +1063,11 @@ const launchAfterAssemble = async (target: { ws: string; runDir: string }): Prom
 describe("L-修11／L-基4／L-基7——端到端：训练准备带装配 → 启动训练（一类与多类走同一条路）", () => {
   beforeEach((ctx) => guardTrainingLock(ctx));
 
-  /** 启动训练成功回执的顶层键——一类与多类相同（结构不随单据数量分叉）。 */
-  const LAUNCH_RECEIPT_KEYS = ["log", "note", "probe", "reconcile", "release", "run_id", "started", "tmux", "user_summary"];
+  /** 启动训练成功回执的顶层键——一类与多类相同（结构不随单据数量分叉）。入口并一（2026-12-04）：
+   *  start 直调执行体后回执＝执行体回执原文；user_summary 是工具入口装饰层（instrumentTrainOutcome）
+   *  经 decorateOutcome 追加的键，不经执行体——按等价事实从键闭集收敛（工具入口对该键的消费
+   *  仍在，不属本回执）。 */
+  const LAUNCH_RECEIPT_KEYS = ["log", "note", "probe", "reconcile", "release", "run_id", "started", "tmux"];
 
   it("L-基4 多类单据（两个槽位，带一个不为 1 的倍率）：装配把倍率落到合并数据 → 确认卡上见到 → 启动训练先写放行记录再启动", async () => {
     const target = seedAssembleTarget({ pl: 3, swb: 2 });

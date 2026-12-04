@@ -28,11 +28,11 @@ describe("F14 裁决入口在 DSH 面可达", () => {
 });
 
 describe("F14 阻断回执自带续跑指路", () => {
-  it("label_qc + exit 2 → next 指明 inspect→resolve→同一 run 重跑，且标 same_run_required", () => {
+  it("label_qc + exit 2 → next 指明取质检报告→resolve→同一 run 重跑，且标 same_run_required（P-修7：不再点名过时的 inspect 工具）", () => {
     const hint = labelQcResumeHintOf("label_qc", 2);
     expect(hint["next_action"]).toBe("label_adjudication");
     expect(hint["same_run_required"]).toBe(true);
-    expect(String(hint["next"])).toContain("atf_label_qc_inspect");
+    expect(String(hint["next"])).toContain("report_digest");
     expect(String(hint["next"])).toContain("atf_label_qc_resolve");
     expect(String(hint["next"])).toContain("同一个 run_id");
   });

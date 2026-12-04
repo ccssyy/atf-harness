@@ -13,7 +13,9 @@ describe("训练终态回流（D5/ADR-0019 B3）", () => {
     });
     expect(notice).not.toBeNull();
     expect(notice!.conclusion).toContain("训练进程已结束");
-    expect(notice!.next).toContain("atf_evaluate");
+    // 入口并一（P-基22 补断言同步）：训练终态的下一步指按段推进的评估段，不再点名启动评估工具
+    expect(notice!.next).toContain("按段推进");
+    expect(notice!.next).toContain("checkpoint_eval");
   });
 
   it("运行中（running=true）→ null（不投）", () => {

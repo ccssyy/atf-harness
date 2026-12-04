@@ -30,7 +30,7 @@ import { buildConfirmTools } from "../../packages/extensions/atf-tools/src/confi
 import { buildLaunchSurface } from "../../packages/extensions/atf-ui/src/server.js";
 import { humanizeKernelError, scanKernelErrorFace, KERNEL_ERROR_FACE_CODES } from "@atf/dsh-atf-core";
 import { buildPipelineTool } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
-import { buildEvalTools } from "../../packages/extensions/atf-tools/src/trainingFace.js";
+import { executeEvalStart } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 
 const tempRoots: string[] = [];
 const tempRoot = (): string => {
@@ -379,7 +379,8 @@ describe("批次 R H1-3——kernelErrorFace 人话映射（提前接线；D98 �
     // C1（变更单 §3 C1.3）新增 field_config_invalid：五码 -> 六码。
     // 该码不走扁平 note 承载骨架，骨架由 pipelineFace 从 stderr 解析后放回执 field_config 键。
     // D317（1117 真机发现 2）新增 exec_source_unmarked/invalid：六码 -> 八码（改法按执行主体分档）。
-    expect(KERNEL_ERROR_FACE_CODES.size).toBe(8);
+    // P-修14（返工清单第 232 条）新增 eval_iteration_config_missing/token_budget_provenance_missing：八码 -> 十码。
+    expect(KERNEL_ERROR_FACE_CODES.size).toBe(10);
   });
   it("scanKernelErrorFace：错误文本（构造的错误对象串）命中带 detail 码；未命中 null", () => {
     const hit = scanKernelErrorFace(['{"error": "token_gate_not_configured"}']);
@@ -441,13 +442,13 @@ describe("批次 R H1-3——kernelErrorFace 人话映射（提前接线；D98 �
     for (const name of ["build_service_prelaunch_report.py", "generate_checkpoint_plan.py", "generate_eval_orchestration.py", "run_formal_eval.py"]) {
       writeFileSync(join(scripts, name), "# placeholder\n");
     }
-    const tools = buildEvalTools({ get: () => undefined }, { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: join(root, "pin") });
-    const evaluate = tools.find((t) => (t as { name: string }).name === "atf_evaluate") as { execute: (a: Record<string, unknown>, e: unknown) => Promise<Record<string, unknown>> };
+    // 入口并一迁移：经抽出的评估启动执行体（工具入口薄壳调的同一份；取 .receipt）
+    const evalCfg = { resolveEvalRound: stubEvalRound, runsRoot: root, logDir: root, kernelDir: join(root, "pin") };
     const args = {
-      action: "start", run_id: "run-h1e", adapter_path: join(runDir, "models", "checkpoint-100"),
+      run_id: "run-h1e", adapter_path: join(runDir, "models", "checkpoint-100"),
       service_config: serviceConfig, env_profile: "a800-local",
     };
-    const result = await evaluate.execute(args, { agent: undefined, callId: "h1-e1", signal: undefined });
+    const result = (await executeEvalStart({ get: () => undefined }, evalCfg, args, { agent: undefined, callId: "h1-e1", signal: undefined })).receipt;
     expect(result["started"]).toBe(false);
     expect(result["error"]).toBe("token_budget_missing"); // base 码（不带路径 detail——既有错误分类键）
     // D77：完整码（code:detail）不进模型可见返回体
@@ -457,7 +458,7 @@ describe("批次 R H1-3——kernelErrorFace 人话映射（提前接线；D98 �
     expect(result["stderr_tail"]).toBeUndefined(); // traceback 原文不回流
     // 未命中面：普通失败保持既有 machine_facts_missing 形态（含 stderr_tail——不回归）
     writeFileSync(join(scripts, "generate_eval_service.py"), "import sys\nsys.stderr.write('boom')\nsys.exit(2)\n");
-    const plain = await evaluate.execute(args, { agent: undefined, callId: "h1-e2", signal: undefined });
+    const plain = (await executeEvalStart({ get: () => undefined }, evalCfg, args, { agent: undefined, callId: "h1-e2", signal: undefined })).receipt;
     expect(plain["error"]).toBe("machine_facts_missing");
     expect(plain["kernel_error"]).toBeUndefined();
     expect(String(plain["stderr_tail"])).toContain("boom");

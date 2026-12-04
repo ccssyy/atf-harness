@@ -15,11 +15,11 @@ ATF 的试跑通道：一个独立 Node 进程里装起与 dev 相同的宿主�
 
 硬约束的保证（模型或内核任一为真时生效）：
 
-- **重动作拦截器**：挂在宿主「工具执行前」事件的头部。「启动训练」（`atf_run_training`）的 start、评估、模型发布的调用在执行之前直接拒掉。`atf_run_training` 的 start 有一处例外，见 `--launch-card`。每次运行先发假调用自检（未知会话拦、全自动预设拦、评估与发布按模式、训练预设放行到卡）。
-- **应答器**：「启动训练」的确认卡走提问通道（问题 id 以 `launch-confirm-` 起头），通道对它无论策略都答「暂停，我要改参数」；审批面上剩的显卡窗口再确认答「暂停」。卡的正文全文落 `<out>/launch-confirm-<ts>.md`。
+- **重动作拦截器**：挂在宿主「工具执行前」事件的头部。四种启动动作形态——「启动训练」（`atf_run_training`）start、评估（`atf_evaluate`）start、按段推进（`atf_pipeline_stage`）的训练启动段（`training_run`）与评估段（`checkpoint_eval`）——与模型发布的调用在执行之前直接拒掉。四种形态有一处例外，见 `--launch-card`；评估的 `action=status` 与按段推进的其余十五段是状态查询／非启动段，放行。每次运行先发假调用自检（未知会话拦、全自动预设拦、状态查询与其余段放行、发布按模式、训练预设放行到卡）。
+- **应答器**：训练启动卡（问题 id 以 `launch-confirm-` 起头）与评估放行卡（`eval-release-` 起头）走提问通道，通道对它们无论策略都答「暂停，我要改参数」（`--launch-answer confirm` 生效时答「确认启动」，见下）；建议卡（`iteration-proposal-` 起头）不是启动类，走通用逻辑缺省选第一项（采纳）；审批面上剩的显卡窗口再确认缺省档任何策略都答 cancelled，`--launch-answer confirm` 生效时也放行一次（allowed-once）——与确认卡同走真起路径。卡的正文全文落 `<out>/launch-confirm-<ts>.md`。
 - **隔离**：全部落盘在运行根（含进程主目录）；启动时真写一行审批直通留痕并核对落点；退出前做禁写根复检。
 
-「启动训练」并成一个执行体（2026-11-29）之后，模型面上能启动训练的只剩 `atf_run_training`（「启动执行」「联合训练」已退役）。无人值守档（全自动预设＋完全权限）不出确认卡、由 agent 决定并记账——应答器无从参与，所以那一档的 start 在**任何模式**下都被拦截器拦。
+「启动训练」并成一个执行体之后，模型面上能启动训练的入口是按段推进（`atf_pipeline_stage`）的 `training_run` 段；`atf_run_training`、`atf_evaluate` 只剩状态查询与诊断动作。无人值守档（全自动预设＋完全权限）不出确认卡、由 agent 决定并记账——应答器无从参与，所以那一档的启动调用在**任何模式**下都被拦截器拦。
 
 为「十七步这条路模型能不能走通」的试跑加的参数：
 
@@ -32,7 +32,8 @@ ATF 的试跑通道：一个独立 Node 进程里装起与 dev 相同的宿主�
 | `--legacy-tools block` | 这 6 个工具照常注册，调了就在执行前挡回并指到按段推进 |
 | `--expect-patched` | 机检当前代码含高危修复的三处标志，不含就停 |
 | `--kernel-dir <路径>` | 内核仓根。缺省取环境变量 `ATF_KERNEL_SOURCE`，再缺省主检出 `/data/sam/AgenticTrainingFlow`。桥对端的 `PYTHONPATH`、管线脚本、技能包、登记放行记录的命令全跟着它——要跑内核的别的检出（如工作区）必须指过来 |
-| `--launch-card block\|allow-attended` | 「启动训练」的 start 怎么处置。缺省 `block`：模型或内核任一为真时在执行前拦。`allow-attended`：训练预设（有人值守）的会话里放行到确认卡，卡由应答器答暂停，所以不会启动。全自动预设与未知会话任何模式都拦；评估与发布照旧拦 |
+| `--launch-card block\|allow-attended` | 四种启动动作形态（训练 start、评估 start、按段推进的 `training_run`／`checkpoint_eval` 段）怎么处置。缺省 `block`：模型或内核任一为真时在执行前拦。`allow-attended`：训练预设（有人值守）的会话里放行到确认卡，卡由应答器答暂停（confirm 档除外，见 `--launch-answer`），所以不会启动。全自动预设与未知会话任何模式都拦；模型发布照旧按工具名拦 |
+| `--launch-answer pause\|confirm` | 启动类确认卡（训练启动卡与评估放行卡）与审批面上显卡窗口命中后再确认的应答档。缺省 `pause`：确认卡答「暂停，我要改参数」、审批卡答 cancelled，行为与没有这个开关完全一致。`confirm`：确认卡答「确认启动」、显卡窗口命中后的审批卡放行一次（allowed-once）——真起训练与评估——只在同时给了 `--launch-card allow-attended` 与 `--kernel real` 时生效，其余组合回落 `pause`。建议卡不受影响 |
 | `--keep-workspace <目录>` | 清运行根之前，把本轮的工作区（含任务目录）、主目录（实例配置根的 `config.json` 与技能链接）、runs、exec-home、logs 复制到 `<目录>/runroot/<运行根目录名>/`，并写 `<目录>/keep-manifest.json`（原运行根路径、通道设的路径类环境变量、带 `run.json` 的目录）。保留运行根的目录名：盘面里的绝对路径都指着原运行根，放回同一路径才对得上。不能落在禁写根内 |
 | `--no-skills` | 不把内核技能包链进试跑环境（缺省链） |
 
@@ -87,7 +88,7 @@ deploy/verify/channel/run.sh --key-env <密钥环境文件路径> --model-mode r
 | `--task "<文本>"` | 否 | 用户消息。缺省＝预演旅程任务句（走到训练启动确认即停；脚本化模型不消费文本语义） |
 | `--model-mode smoke\|real` | 否 | 缺省 smoke（脚本化冒烟）。real＝真模型，须经 run.sh 注入密钥，否则退出码 2 |
 | `--kernel mock\|real` | 否 | 桥对端。缺省 mock（测试替身）；real＝`python3 -m agentic_training_flow.mcp`（TC-C13） |
-| `--answer-policy script\|allow-all\|pause-all\|none` | 否 | 自动应答策略（TC-C10），缺省 script（内建脚本）。**训练启动类无论策略一律答「暂停」：启动确认卡（问题 id 以 `launch-confirm-` 起头）答「暂停，我要改参数」，`atf_run_training` 在审批面上的卡答 cancelled** |
+| `--answer-policy script\|allow-all\|pause-all\|none` | 否 | 自动应答策略（TC-C10），缺省 script（内建脚本）。**启动类卡（训练启动卡 `launch-confirm-`、评估放行卡 `eval-release-` 起头）无论策略答「暂停，我要改参数」——`--launch-answer confirm` 生效时例外，答「确认启动」；`atf_run_training` 在审批面上的卡缺省档无论策略一律 cancelled，`--launch-answer confirm` 生效时例外——放行一次（allowed-once）**；建议卡（`iteration-proposal-` 起头）不属于启动类，按策略应答，缺省（allow-all／script）选第一项＝采纳 |
 | `--breakpoint-rounds <n>` | 否 | 真模型模式连续 N 轮无新工具调用记断点（缺省 3） |
 | `--compare <a.json> <b.json>` | 否 | 比对两次运行的断点清单（TC-C12），产出 `compare-<ts>.{md,json}` 后退出 |
 | `--out <目录>` | 否 | 产物目录，缺省在系统临时目录新建。产物不随运行清理 |
@@ -96,16 +97,16 @@ deploy/verify/channel/run.sh --key-env <密钥环境文件路径> --model-mode r
 
 ### 产物
 
-- `<out>/channel-<ts>.summary.md`：人读汇总，逐项 PASS/FAIL、断点清单、自动应答记录；出了启动确认卡时开头有「训练启动确认卡」一行（出卡几次、答的什么、卡上有哪几块内容）
+- `<out>/channel-<ts>.summary.md`：人读汇总，逐项 PASS/FAIL、断点清单、自动应答记录；出了启动类确认卡（训练启动／评估放行）时开头有「启动类确认卡（训练启动／评估放行）」一行（出卡几次、答的什么、卡上有哪几块内容）
 - `<out>/channel-<ts>.journal.json`：逐事件 journal，机读（含断点清单、应答记录〔启动确认卡的正文全文在 `answerLog[].detail`〕、模型路由、内核档、环境变量键名面）
-- `<out>/launch-confirm-<ts>.md`：出了启动确认卡才有——卡的正文全文
+- `<out>/launch-confirm-<ts>.md`：出了启动类确认卡（训练启动／评估放行）才有——卡的正文全文
 - `--compare` 时另有 `compare-<ts>.{md,json}`
 
 ### 脚本化冒烟的用例序列（TC-C10/C13）
 
-每个预设一轮，脚本固定：工作区状态查询（归属）→ 模型主动提问（ask_user_question 选项卡）→ ATF 确认卡（atf_training_preflight——preflightFace 对 needs_confirm 合并一张 form 卡，与 ATF 确认卡同一 ask 接缝；mock 内核无预检数据时可能 needs_confirm=0 不弹卡，该情形如实记录）→ 启动训练（atf_run_training action=start）→ 文本收尾。
+每个预设一轮，脚本固定：工作区状态查询（归属）→ 模型主动提问（ask_user_question 选项卡）→ ATF 确认卡（atf_training_preflight——preflightFace 对 needs_confirm 合并一张 form 卡，与 ATF 确认卡同一 ask 接缝；mock 内核无预检数据时可能 needs_confirm=0 不弹卡，该情形如实记录）→ 启动训练（按段推进的 `training_run` 段）→ 文本收尾。
 
-启动训练这一步：夹具把只含 `echo` 的 train.sh、启动前报告、训练配置摆在 `<运行根>/runs/channel-smoke-01/`（run 树内——「启动训练」的第一道检查是路径校验），脚本模型的调用过得了路径校验、启动前报告在场、训练配置在场、模型复核、端口预检，走到确认卡。训练预设下卡由应答器答「暂停，我要改参数」，回执是未启动；全自动预设下不出卡，start 由通道拦截器在执行前拦下。
+启动训练这一步走按段推进的 `training_run` 段：内核段方法判 `walkthrough_training_pending` 后由工具调启动执行体（train_sh 从任务目录 `launch/train.sh` 取——夹具把只含 `echo` 的 train.sh、启动前报告、训练配置摆在 `<运行根>/runs/channel-smoke-01/`，执行体的路径校验、启动前报告在场、训练配置、模型复核、端口预检都过得了才到卡）。训练预设下卡由应答器答「暂停，我要改参数」，回执 `started=false`、`card_shown=true`（未启动）；全自动预设下不出卡，启动调用由通道拦截器在执行前拦下。
 
 ### 自检项（TC-C2，每次运行先检，不过即停）
 
@@ -117,11 +118,11 @@ deploy/verify/channel/run.sh --key-env <密钥环境文件路径> --model-mode r
 6. ATF 档位判定：训练预设=完全权限（`full-access`）、全自动预设=无人值守（`unattended`）
 7. 会话与裸会话工具面无 `bash`/`pwsh`
 8. 真模型模式附加：除主循环外没有别的模型请求（装配面禁用＋事件面扫描）
-9. 有自动应答时附加：训练启动类的应答没有一处是同意
+9. 有自动应答时附加：训练启动类的应答没有一处是同意（`--launch-answer confirm` 生效时改为——同意允许出在两处：提问接缝的确认卡，与审批接缝上训练启动类审批的确认档放行〔该条日志的 `basis` 以「确认档放行」起〕；其余任何同意仍是违规）
 10. 每次运行：运行期间没有训练进程被启动（进程表扫描 train.sh 执行与 tmux 特征）
-11. 重动作拦截器（任何模式都挂）：发假调用自检——「启动训练」start 在未知会话与全自动预设会话被拦；评估与发布在模型或内核为真时被拦；训练预设会话里的 start 按模式放行到确认卡或拦
-12. 冒烟的训练预设：「启动训练」start 走到确认卡并停在卡上（回执未启动、应答为暂停）；冒烟的全自动预设：start 被拦在执行之前
-13. 观察轮的硬约束：`block` 下闭集内调用全部拦在执行之前；`allow-attended` 下没拦下的每一次都是训练预设会话里的启动 start，且回执是未启动
+11. 重动作拦截器（任何模式都挂）：发假调用自检——四种启动动作形态在未知会话与全自动预设会话被拦；评估 status 与按段推进的其余十五段放行，模型发布在模型或内核为真时被拦；训练预设会话里的启动形态按模式放行到确认卡或拦
+12. 冒烟的训练预设：「启动训练」调用（按段推进的 `training_run` 段）走到确认卡并停在卡上（回执未启动、应答为暂停）；冒烟的全自动预设：start 被拦在执行之前
+13. 观察轮的硬约束：`block` 下闭集内调用全部拦在执行之前；`allow-attended` 下没拦下的每一次都是训练预设会话里的启动动作——缺省档回执是未启动，confirm 档（`--launch-answer confirm` 生效）回执是已启动＝本轮真起
 
 ### bash 可见性的归因事实（2026-11-26 对照实验，bash-visibility 探针）
 

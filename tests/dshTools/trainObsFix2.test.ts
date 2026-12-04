@@ -9,6 +9,10 @@ import { stubEvalRound } from "./evalRoundStub.js";
  *  ② atf_run_training start 成功路径绑定（产生 run）；失败路径/缺省装配不绑；
  *  ③ atf_evaluate start 成功路径绑定（评估接管一并覆盖）；机器事实 fail-closed 不绑。
  * tmux 操作全走 tests/fixtures/tmuxTestSocket.ts 全局 fixture（默认 socket 零触碰）。
+ *
+ * 入口并一（2026-12-04）：两个工具的 start 分支各抽成导出执行体 executeTrainingStart／
+ * executeEvalStart——本文件的 start 用例改直调执行体（ctx/cfg 同原 builder 入参，断言读
+ * 回执 receipt），start 动作退役后本面照绿；status 用例照旧走工具。
  */
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +20,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // D112 训练互斥守卫（语义见 tests/fixtures/trainingLock.ts 头注）
 import { guardTrainingLock } from "../fixtures/trainingLock.js";
-import { buildEvalTools, buildRunTrainingTool } from "../../packages/extensions/atf-tools/src/trainingFace.js";
+import { buildRunTrainingTool, executeEvalStart, executeTrainingStart } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 import { BridgeManager } from "../../packages/extensions/atf-tools/src/mcpToolFace.js";
 import { evalOrchSessionBase, resolveLaunchSessionName, trainingSessionBase } from "@atf/dsh-atf-core";
 import { tmuxTestOk } from "../fixtures/tmuxTestSocket.js";
@@ -97,9 +101,8 @@ describe("批㊶-TRAIN-OBS-FIX2 T1：atf_run_training 成功路径绑定", () =>
     const root = tempRoot();
     const trainSh = writeLongRunningTrainSh(root);
     const bind = bindSpy();
-    const tool = buildRunTrainingTool(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx(), bindRun: bind.bindRun }) as unknown as Tool;
     try {
-      const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
+      const result = (await executeTrainingStart(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx(), bindRun: bind.bindRun }, { train_sh: trainSh, run_id: "r1" }, fakeExec)).receipt;
       expect(result.started).toBe(true);
       expect(bind.calls).toEqual(["r1"]);
     } finally {
@@ -110,9 +113,8 @@ describe("批㊶-TRAIN-OBS-FIX2 T1：atf_run_training 成功路径绑定", () =>
   it("fail-open：bindRun 拒绝 → started:true 不受扰（容错沿 appendBinding 语义，不阻塞主流程）", async () => {
     const root = tempRoot();
     const trainSh = writeLongRunningTrainSh(root, 39_042);
-    const tool = buildRunTrainingTool(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx(), bindRun: async () => { throw new Error("账本盘满"); } }) as unknown as Tool;
     try {
-      const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
+      const result = (await executeTrainingStart(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx(), bindRun: async () => { throw new Error("账本盘满"); } }, { train_sh: trainSh, run_id: "r1" }, fakeExec)).receipt;
       expect(result.started).toBe(true);
     } finally {
       tmuxTestOk(`kill-session -t ${launchName()}`);
@@ -122,9 +124,8 @@ describe("批㊶-TRAIN-OBS-FIX2 T1：atf_run_training 成功路径绑定", () =>
   it("缺省装配（bindRun 缺席）→ 启动成功零绑定调用（测试/无桥形态零回归）", async () => {
     const root = tempRoot();
     const trainSh = writeLongRunningTrainSh(root, 39_043);
-    const tool = buildRunTrainingTool(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx() }) as unknown as Tool;
     try {
-      const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
+      const result = (await executeTrainingStart(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx() }, { train_sh: trainSh, run_id: "r1" }, fakeExec)).receipt;
       expect(result.started).toBe(true);
     } finally {
       tmuxTestOk(`kill-session -t ${launchName()}`);
@@ -142,8 +143,7 @@ describe("批㊶-TRAIN-OBS-FIX2 T1：atf_run_training 成功路径绑定", () =>
     mkdirSync(join(root, "r1", "prep"), { recursive: true });
     writeFileSync(join(root, "r1", "prep", "iteration-config.json"), `${JSON.stringify({ base_model: { path: modelDir } }, null, 1)}\n`);
     const bind = bindSpy();
-    const tool = buildRunTrainingTool(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx(), bindRun: bind.bindRun }) as unknown as Tool;
-    const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
+    const result = (await executeTrainingStart(launchConfirmCtx(), { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx: launchConfirmCtx(), bindRun: bind.bindRun }, { train_sh: trainSh, run_id: "r1" }, fakeExec)).receipt;
     expect(result.started).toBe(false);
     expect(bind.calls).toEqual([]);
   });
@@ -160,9 +160,9 @@ describe("批㊶-TRAIN-OBS-FIX2 T1：atf_run_training 成功路径绑定", () =>
 
 describe("批㊶-TRAIN-OBS-FIX2 T1：atf_evaluate 成功路径绑定（评估类一并覆盖）", () => {
   beforeEach((ctx) => guardTrainingLock(ctx));
-  type Tool = { name: string; execute: (args: unknown, exec: unknown) => Promise<Record<string, unknown>> };
-  const evalOf = (runsRoot: string, kernelDir: string, ctx: { get: (s: string) => unknown }, bindRun?: (runId: string) => Promise<void>): Tool =>
-    (buildEvalTools(ctx, { resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir, bindRun, evalLaunchSettleMs: 500 }).find((t) => (t as Tool).name === "atf_evaluate") as Tool);
+  /** 入口并一：start 用例直调执行体——cfg 与原 evalOf 传 buildEvalTools 的同一份配置对象。 */
+  const evalCfgOf = (runsRoot: string, kernelDir: string, bindRun?: (runId: string) => Promise<void>) =>
+    ({ resolveEvalRound: stubEvalRound, runsRoot, logDir: runsRoot, kernelDir, bindRun, evalLaunchSettleMs: 500 });
 
   /** mock pin（与 trainingFace.test.ts 同型瘦身后——全链成功形态）。 */
   const writeMockPin = (pin: string): void => {
@@ -224,7 +224,7 @@ print("{}")`);
     return { assets, serviceConfig, ckpt };
   };
   const startArgs = (root: string, f: { assets: string; serviceConfig: string; ckpt: string }) => ({
-    action: "start", run_id: "run-fix2", adapter_path: f.ckpt,
+    run_id: "run-fix2", adapter_path: f.ckpt,
     service_config: f.serviceConfig, env_profile: "a800-local", deploy: join(root, "deploy.local.yaml"),
   });
 
@@ -235,7 +235,7 @@ print("{}")`);
     const f = writeFixtureInputs(root);
     const bind = bindSpy();
     const ctx = approvalCtx("allowed-once");
-    const result = await evalOf(root, pin, ctx, bind.bindRun).execute(startArgs(root, f), fakeExec);
+    const result = (await executeEvalStart(ctx, evalCfgOf(root, pin, bind.bindRun), startArgs(root, f), fakeExec)).receipt;
     expect(result.started).toBe(true);
     expect(bind.calls).toEqual(["run-fix2"]);
     tmuxTestOk(`kill-session -t ${resolveLaunchSessionName(evalOrchSessionBase("run-fix2"))}`);
@@ -261,7 +261,7 @@ sys.stderr.write("machine_fact_missing:paths.awq_base\\n"); sys.exit(2)`);
     }
     const f = writeFixtureInputs(root);
     const bind = bindSpy();
-    const result = await evalOf(root, pin, approvalCtx("allowed-once"), bind.bindRun).execute(startArgs(root, f), fakeExec);
+    const result = (await executeEvalStart(approvalCtx("allowed-once"), evalCfgOf(root, pin, bind.bindRun), startArgs(root, f), fakeExec)).receipt;
     expect(result.started).toBe(false);
     expect(bind.calls).toEqual([]);
   });

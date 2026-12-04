@@ -3,7 +3,9 @@
  *
  * 形态：直接驱动真实工具链（真 spawn/真桥/真内核段/真文件系统，不经 LLM）按用户旅程
  * 步骤执行 17 段全链；旅程闭集=17 段+全部卡面交互点；段分类定深度——确定性段全真跑、
- * GPU 段验证到启动闸（不真占卡）、分析段用回放资产驱动。今日八坑全部转为预演步骤断言；
+ * GPU 段经按段推进走到训练启动确认卡即取消（不真占卡，完成判据由夹具置位驱动）、
+ * 分析段回放资产+完成判据夹具置位驱动（训练/评估/坏例/建议四段按 stage_completion
+ * 的完成判据置位，不再看「目录非空」）。今日八坑全部转为预演步骤断言；
  * 段间 IO 三面对账（段×参数矩阵×StageIoContract×实际产物）进预演断言。
  *
  * 用法：node --import <tsx> deploy/verify/rehearsal/journey.ts [--break-step <步骤名>]
@@ -24,15 +26,31 @@ const HOST = JSON.parse(readFileSync(join(import.meta.dirname ?? ".", "fixtures"
   worktree: string; kernel: string; dev_env: string; replay_ws: string;
   replay_full_ws: string; ws_root: string; base_model: string; field_config_replay_ws: string;
 };
-const WORKTREE = HOST.worktree;
-const KERNEL = HOST.kernel;
+// 片内验证覆盖：三个环境变量把装配锚改指隔离工作区（缺省仍读 host.json 数据件，
+// 上线门与日常跑法不设这些变量=零行为差）——
+//   ATF_REHEARSAL_WORKTREE=harness 工作区（工具链 require 根，替代主检出）
+//   ATF_REHEARSAL_KERNEL=内核工作区（段注册表 dump、管线/预检脚本，替代内核主检出）
+//   ATF_REHEARSAL_WS_ROOT=预演工作区根（替代 dev 实例工作区根，工作区建在其下）
+// 回放资产（REPLAY_WS/REPLAY_FULL_WS/field_config_replay_ws）不受覆盖影响：对 dev
+// 实例目录只读回放资产。覆盖逻辑集中在此一处：loadDevEnv 先按生产同链注入 dev.env，
+// 再把 assemble() 消费的锚变量里指向主检出或 dev 运行面的改到覆盖值（kernelDir/runsRoot
+// 换成覆盖锚；execHome/logDir 收进覆盖工作区根下的预演专用目录；桥/管线命令串按产品
+// 单源形态整串重设，不做主检出路径字面替换——dev.env 命令串经 $ATF_KERNEL_SOURCE 之类
+// 变量引用内核路径，展开值与锚字面不必相同），保证预演进程的读写全部落在两个工作区、
+// 覆盖的工作区根与进程启动时的 HOME 下（dev.env 把 HOME 与放行账本钉在 dev 家目录——
+// 覆盖分支还原 HOME 并把账本钉回隔离 HOME 下同款，内核审计行不落 dev 实例账本）。
+const WORKTREE = process.env["ATF_REHEARSAL_WORKTREE"] ?? HOST.worktree;
+const KERNEL = process.env["ATF_REHEARSAL_KERNEL"] ?? HOST.kernel;
 const REPLAY_WS = HOST.replay_ws;
 const REPLAY_FULL_WS = HOST.replay_full_ws;
 const REPLAY_RUN = join(REPLAY_FULL_WS, "experiments/ci-bl-joint/run-ci-bl-joint-01");
-const WS_ROOT = HOST.ws_root;
+const WS_ROOT = process.env["ATF_REHEARSAL_WS_ROOT"] ?? HOST.ws_root;
 const BASE_MODEL = HOST.base_model;
 const DOC_TYPES = ["bl", "ci"] as const;
 
+// 进程启动时的 HOME（loadDevEnv 会按 dev.env 覆盖 HOME——片内覆盖分支用本值还原，
+// 内核段按家目录解析的审批账本跟着回隔离 HOME）
+const PROCESS_HOME = process.env["HOME"] ?? "";
 // dev.env 同源注入（与生产 web 同一取值链；路径=host.json 锚）
 const loadDevEnv = (): void => {
   for (const line of readFileSync(HOST.dev_env, "utf-8").split("\n")) {
@@ -52,6 +70,32 @@ const loadDevEnv = (): void => {
   }
 };
 loadDevEnv();
+
+// 片内覆盖的 env 改写（须在 loadDevEnv 之后——覆盖 dev.env 注入的 dev 实例面值）
+if (WORKTREE !== HOST.worktree || KERNEL !== HOST.kernel || WS_ROOT !== HOST.ws_root) {
+  process.env["ATF_DSH_KERNEL_DIR"] = KERNEL;
+  process.env["ATF_DSH_RUNS_ROOT"] = WS_ROOT;
+  process.env["ATF_DSH_EXEC_HOME"] = join(WS_ROOT, "rehearsal-exec-home");
+  process.env["ATF_DSH_LOG_DIR"] = join(WS_ROOT, "rehearsal-logs");
+  // DSH 家（vendor 注册表/会话桶根，dev.env 指向 dev 实例 home）——收进覆盖工作区根，
+  // 注册表读写（00 步注册）就全落沙箱；不覆盖时仍按 dev.env 取值，行为不变
+  process.env["DSH_HOME"] = join(WS_ROOT, "rehearsal-dsh-home");
+  // HOME/审批账本还原隔离：dev.env 把 HOME 与 ATF_APPROVAL_LEDGER 钉在 dev 家目录
+  // 字面路径上——不还原则内核段每段通过的审计行写进 dev 实例账本。还原 HOME 后把
+  // 账本钉回隔离 HOME 下同款路径（内核固定写 $HOME/.atf/... 那本＝train.sh/编排
+  // ${ATF_APPROVAL_LEDGER:-$HOME/...} 查的那本，两处同册防 exit 78 账本错位）
+  if (PROCESS_HOME !== "") {
+    process.env["HOME"] = PROCESS_HOME;
+    process.env["ATF_APPROVAL_LEDGER"] = join(PROCESS_HOME, ".atf", "approval-ledger", "training-release.jsonl");
+  }
+  // 桥/管线命令按产品单源形态整串重设——不对 dev.env 命令串做主检出路径字面替换
+  // （dev.env 经变量引用内核路径，展开值与锚字面不必相同）：管线=bootPreflight L1 派生
+  // 同款（PIPELINE_SCRIPT_RELPATH）；桥=mcpInvocation 同款——前导 PYTHONPATH= 词法由
+  // 桥装配链 parseCommandWithEnvPrefix 剥入子进程私有 env（src/mcp/bridgeCommand.ts）
+  process.env["ATF_DSH_PIPELINE_COMMAND"] = `python3 ${KERNEL}/tools/walkthrough_pipeline.py`;
+  process.env["ATF_DSH_BRIDGE_COMMAND"] = `PYTHONPATH=${KERNEL}/src python3 -m agentic_training_flow.mcp`;
+  console.log(`[rehearsal] 片内覆盖生效: worktree=${WORKTREE} kernel=${KERNEL} ws_root=${WS_ROOT}`);
+}
 
 // ---------------------------------------------------------------- 工具面装配（真 apply）
 
@@ -232,7 +276,9 @@ const reconcileOutputs = (decl: StageDecl, runDir: string, ws: string): void => 
     const pattern = rawPattern
       .replaceAll("<doc_type>", "(bl|ci)")
       .replaceAll("<dataset>", "[^/]+")
-      .replaceAll("<base_model_path>", "[^/]+");
+      .replaceAll("<base_model_path>", "[^/]+")
+      // 评估轮目录占位（eval/<N>-<日期>——stage_completion 选轮只认轮名形态，不点名轮号）
+      .replaceAll("<eval_round>", "[^/]+");
     const regex = new RegExp(`^${pattern}${out.path_pattern.endsWith("/") ? "/.+" : "$"}`);
     const found = walkMatch(runDir, regex) ?? walkMatch(ws, regex);
     if (found === null && DECLARATION_PATH_FIXES[out.name] !== undefined) {
@@ -497,13 +543,16 @@ const runJourney = async (): Promise<void> => {
   };
 
   try {
-    // 0) 工作区注册（真桥）
-    await runStep("00-workspace-register", async () => {
-      const receipt = await call("00-workspace-register", createExperiment!, {
+    // 0) 工作区初始化（产品入口真工具）——create_experiment 在工作区内建实验骨架
+    // （experiments/ 标记成立=段入口「已初始化工作区」校验通过；本工具不代建顶层工作区
+    // 目录，预演已 mkdir 裸根）。不写宿主注册表：按段推进的 run 目录解析已改为
+    // workspace_path 直传（P-修14），注册记录不再是依赖，上线门也不再追加 dev 注册表。
+    await runStep("00-workspace-init", async () => {
+      const receipt = await call("00-workspace-init", createExperiment!, {
         workspace_path: ws,
         experiment_name: "rehearsal-journey",
       });
-      assert(receiptText(receipt).includes("rehearsal-journey"), "工作区注册回执未确认实验名");
+      assert(receiptText(receipt).includes("rehearsal-journey"), "工作区初始化回执未确认实验名");
     });
 
     // 八坑③负向锚：链首段缺 source_root 必拦（walkthrough_contract_source_required）
@@ -945,9 +994,13 @@ const runJourney = async (): Promise<void> => {
       assert(existsSync(join(effRunDir(), "launch", "train.sh")), "launch/train.sh 不在盘（启动件缺失）");
     });
 
-    // 14) training_run——GPU 段启动闸验证（两态）：
-    //     a) 产物空=blocked walkthrough_training_pending（启动件齐、训练未执行的断点态）；
-    //     b) atf_run_training 到训练启动卡（GPU/时长显性化）→ 用户取消=不真占卡。
+    // 14) training_run——GPU 段启动闸验证（两态，均在按段推进入口上）：
+    //     a) 完成判据缺席（training/ 无完成记录）=blocked walkthrough_training_pending
+    //        （断点态）；入口并一后段分派在待启动码上直接走到启动确认卡、被卡替身取消
+    //        ——本步断言（不通过＋断点码）不变，卡面捕获计数含它；
+    //     b) 启动动作（atf_run_training start）退役——启动闸断言迁到同一按段推进入口：
+    //        prelaunch 报告闭合准入后调 training_run 段→训练启动卡→取消=不真占卡
+    //        （started:false 且段不 ok）。
     await runStep("14a-training-run-launch-gate", async () => {
       const receipt = await callStage("14a-training-run", { stage: "training_run", run_id: runId, workspace_path: ws });
       assert(!stageOk(receipt, "training_run"), "训练产物空时 training_run 不应 ok（启动闸断点态缺失）");
@@ -962,47 +1015,139 @@ const runJourney = async (): Promise<void> => {
       });
       const reportPath = String(report["report_path"] ?? report["path"] ?? "");
       assert(reportPath !== "", `prelaunch 报告未产出: ${receiptText(report).slice(0, 200)}`);
-      // danger 卡到达+取消=不真占卡：run_training 到训练启动卡被脚本取消（ASK_CANCELLED）
-      // → 结构化拒绝（started:false）——GPU 段启动闸语义=卡面人工确认后才启动
-      const trainSh = join(effRunDir(), "launch", "train.sh");
-      const started = await call("14b2-run-training", runTraining!, {
-        action: "start", train_sh: trainSh, run_id: runId, prelaunch_report: reportPath,
-      });
-      assert(started["started"] !== true, "取消卡后 atf_run_training 竟 started:true——启动闸失效");
-      const card = cards.find((c) => String(c["kind"] ?? "") !== "approval"
-        && (String(c["question"] ?? "").includes("训练") || String(c["header"] ?? "").includes("训练")));
+      // 启动闸（P-修17）：training_run 段判待启动→段分派到训练启动卡（launch-confirm-*
+      // /header 训练启动）→卡替身取消（ASK_CANCELLED）→结构化拒绝——GPU 段启动闸语义
+      // =卡面人工确认后才启动，回执 started!==true 且段不 ok
+      const receipt = await callStage("14b2-run-training", { stage: "training_run", run_id: runId, workspace_path: ws });
+      assert(receipt["started"] !== true && receipt["ok"] !== true,
+        `取消卡后启动回执竟放行（started=${String(receipt["started"])} ok=${String(receipt["ok"])}）——启动闸失效`);
+      const card = cards.find((c) => String(c["id"] ?? "").startsWith("launch-confirm-")
+        || String(c["header"] ?? "").includes("训练启动") || String(c["question"] ?? "").includes("训练启动"));
       assert(card !== undefined, "训练启动卡未出现（卡面交互点缺失——B9 面）");
     });
 
-    // 15-17) 分析段回放驱动（训练/评估/分析产物按回放资产置位→段闸 ok）
+    // 15-17) 训后四段：回放资产+完成判据夹具置位驱动（判据=内核 stage_completion.py 单源，
+    // 不再看「目录非空」；夹具只补预演任务目录，回放资产不动）
     await runStep("15-replay-training-products", async () => {
       cpSync(join(REPLAY_RUN, "training"), join(effRunDir(), "training"), { recursive: true });
+      // 完成判据夹具（照 training_run_completion 的读法补，stage_completion.py:71-109）：
+      // 回放 training/ 只有训练器自产件（trainer_state/train_results/checkpoint-*/根级
+      // 适配器 11 件），无完成记录/退出码文件/launch.json/训练日志——判据要的启动面
+      // 四件在预演任务目录补齐（completion status=ok+exit_code=0、launch.json 带
+      // log_dir、log_dir/train-stdout.log 含 Training completed 且无致命错）。
+      const trainDir = join(effRunDir(), "training");
+      const trainerState = JSON.parse(readFileSync(join(trainDir, "trainer_state.json"), "utf-8")) as { global_step?: number };
+      const stepsDone = trainerState["global_step"];
+      assert(typeof stepsDone === "number" && stepsDone > 0, `回放 trainer_state.json 无 global_step（夹具前提缺失）`);
+      writeFileSync(join(trainDir, "completion.json"), `${JSON.stringify({
+        status: "ok",
+        exit_code: 0,
+        checkpoint: "checkpoint-12",
+        started: `${ts.slice(0, 10)}T00:00:00Z`,
+        finished: `${ts.slice(0, 10)}T01:00:00Z`,
+      }, null, 1)}\n`, "utf-8");
+      writeFileSync(join(trainDir, "launch.json"), `${JSON.stringify({
+        schema_version: "TrainingLaunchFacts/v1",
+        run_id: runId,
+        launched_at: `${ts.slice(0, 10)}T00:00:00Z`,
+        log_dir: trainDir,
+        train_sh: join(effRunDir(), "launch", "train.sh"),
+      }, null, 1)}\n`, "utf-8");
+      // 日志面：含 Training completed、无致命特征（build_train_completion_check 的
+      // FATAL_PATTERN=Traceback/FileNotFoundError/RuntimeError/OutOfMemoryError/SIGSEGV）
+      writeFileSync(join(trainDir, "train-stdout.log"), [
+        `[rehearsal fixture] 训练回放日志（源 run run-ci-bl-joint-01 的完成态置位）`,
+        "num_examples=24 epochs=3.0 global_batch=256 max_steps=12",
+        " 12%|██        | 4/12 [00:02<00:06]",
+        " 100%|██████████| 12/12 [00:06<00:00] train_loss=0.4313",
+        "Training completed",
+      ].join("\n") + "\n", "utf-8");
+      // 预期步数=epochs×ceil(samples/global_batch)（stage_completion.py:231-268，取
+      // launch/launch_manifest.json）须与 trainer_state 的 global_step 严格相等
+      // （check_run actual==expected）——对不上就改预演任务目录里这份 manifest
+      // （argv 显式 --max_steps 在判据里优先，用同款口径对齐步数）
+      const manifestPath = join(effRunDir(), "launch", "launch_manifest.json");
+      assert(existsSync(manifestPath), "launch/launch_manifest.json 不在盘（步数对齐缺对象）");
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf-8")) as {
+        argv?: unknown; global_batch?: number;
+        summary_card?: { epochs?: number; train_samples?: number };
+      };
+      let expected: number | null = null;
+      const argvList = Array.isArray(manifest["argv"]) ? (manifest["argv"] as unknown[]) : null;
+      if (argvList !== null) {
+        for (let i = 0; i < argvList.length - 1; i += 1) {
+          if (argvList[i] === "--max_steps") { expected = Number(argvList[i + 1]); break; }
+        }
+      }
+      const card = manifest["summary_card"];
+      if (expected === null && card !== undefined && typeof manifest["global_batch"] === "number"
+        && typeof card["epochs"] === "number" && typeof card["train_samples"] === "number") {
+        expected = card["epochs"] * Math.ceil(card["train_samples"] / manifest["global_batch"]!);
+      }
+      if (expected !== stepsDone) {
+        const patched = { ...manifest, argv: [...(argvList ?? []), "--max_steps", String(stepsDone)] };
+        writeFileSync(manifestPath, `${JSON.stringify(patched, null, 1)}\n`, "utf-8");
+        journal.push({ step: "15-fixture-steps-align", ok: true,
+          note: `launch_manifest 预期步数对齐：判据算得 ${String(expected)}≠trainer_state ${String(stepsDone)}——预演任务目录 manifest 补 argv --max_steps（回放资产不动）`, cards: [] });
+      }
       const receipt = await callStage("15-training-run-ok", { stage: "training_run", run_id: runId, workspace_path: ws });
-      assert(stageOk(receipt, "training_run"), "训练产物置位后 training_run 应 ok（续链态）");
+      assert(stageOk(receipt, "training_run"), `完成夹具置位后 training_run 应 ok（完成判据续链态）: ${receiptText(receipt).slice(0, 300)}`);
+      reconcileOutputs(declOf("training_run"), runDir, ws);
     });
     await runStep("16-checkpoint-eval-replay", async () => {
       cpSync(join(REPLAY_RUN, "eval"), join(effRunDir(), "eval"), { recursive: true });
+      // 完成轮夹具（照 eval_round_completion→_round_ingest_rel 的读法，stage_completion.py:112-151/317-341）：
+      // 完成轮=轮目录 outputs/ 四件套全在＋回灌件 state=eval_complete；回放轮四件套在
+      // orch/eval/（生产者旧路径），outputs/ 顶位缺失＝判据不认——在预演任务目录把
+      // orch/eval/ 的四件套补进 outputs/ 并写回灌件（回放资产不动）
+      const evalDir = join(effRunDir(), "eval");
+      const rounds = readdirSync(evalDir).filter((n) => /^\d+-\d{8}$/.test(n)).sort();
+      assert(rounds.length > 0, "回放 eval 无编号轮目录（夹具前提缺失）");
+      const roundDir = join(evalDir, rounds[rounds.length - 1]!);
+      const orchEval = join(roundDir, "orch", "eval");
+      assert(existsSync(orchEval), "回放轮 orch/eval 不在盘（夹具前提缺失）");
+      const outputsDir = join(roundDir, "outputs");
+      mkdirSync(outputsDir, { recursive: true });
+      for (const f of ["raw_predictions.jsonl", "metrics_summary.json", "badcases.jsonl", "indexes.csv"]) {
+        cpSync(join(orchEval, f), join(outputsDir, f));
+      }
+      writeFileSync(join(outputsDir, "ingest.json"), `${JSON.stringify({ state: "eval_complete" }, null, 1)}\n`, "utf-8");
       const receipt = await callStage("16-checkpoint-eval", { stage: "checkpoint_eval", run_id: runId, workspace_path: ws });
-      assert(stageOk(receipt, "checkpoint_eval"), `checkpoint_eval 回放未 ok: ${receiptText(receipt).slice(0, 300)}`);
+      assert(stageOk(receipt, "checkpoint_eval"), `checkpoint_eval 完成轮置位未 ok: ${receiptText(receipt).slice(0, 300)}`);
       reconcileOutputs(declOf("checkpoint_eval"), runDir, ws);
     });
     await runStep("17a-badcase-analysis-replay", async () => {
       cpSync(join(REPLAY_RUN, "analysis"), join(effRunDir(), "analysis"), { recursive: true });
+      // 报告双件夹具（照 badcase_report_completion 的读法，stage_completion.py:154-171）：
+      // 任务级固定路径 analysis/report/report.md＋analysis/viewer/viewer.html 双件在场
+      // 才过；回放资产的逐类目录（analysis/bl|ci/）是旧口径不点亮本段——在预演任务
+      // 目录按任务级路径补双件（内容取回放逐类件，回放资产不动）
+      const analysisDir = join(effRunDir(), "analysis");
+      const blReport = join(REPLAY_RUN, "analysis", "bl", "report", "report.md");
+      const blViewer = join(REPLAY_RUN, "analysis", "bl", "viewer", "viewer.html");
+      assert(existsSync(blReport) && existsSync(blViewer), "回放逐类报告双件不在盘（夹具前提缺失）");
+      mkdirSync(join(analysisDir, "report"), { recursive: true });
+      mkdirSync(join(analysisDir, "viewer"), { recursive: true });
+      cpSync(blReport, join(analysisDir, "report", "report.md"));
+      cpSync(blViewer, join(analysisDir, "viewer", "viewer.html"));
       const receipt = await callStage("17a-badcase-analysis", { stage: "badcase_analysis", run_id: runId, workspace_path: ws });
-      assert(stageOk(receipt, "badcase_analysis"), `badcase_analysis 回放未 ok: ${receiptText(receipt).slice(0, 300)}`);
+      assert(stageOk(receipt, "badcase_analysis"), `badcase_analysis 报告双件置位未 ok: ${receiptText(receipt).slice(0, 300)}`);
       reconcileOutputs(declOf("badcase_analysis"), runDir, ws);
     });
     await runStep("17b-iteration-proposal-replay", async () => {
-      // propose 工作台内核单源真产（引擎替身形态，如实记录）：build_decisions_replay.py
-      // 从外部 fixture 产 IterationDecisionSet/v1 完整集（1109-4 回放源缺 C2 必件=先于
-      // C2 的产物，全实例无现实样本）
-      // 17a 回放拷入的旧 decisions（1109-4 先于 C2 的不完整集）清除后由内核单源重产
-      rmSync(join(effRunDir(), "analysis", "decisions"), { recursive: true, force: true });
-      execFileSync("python3", [`${WORKTREE}/deploy/verify/rehearsal/build_decisions_replay.py`,
-        join(effRunDir(), "analysis", "decisions")],
-        { stdio: "pipe", env: { ...process.env, PYTHONPATH: `${KERNEL}/src` } });
-      const receipt = await callStage("17b-iteration-proposal", { stage: "iteration_proposal", run_id: runId, workspace_path: ws });
-      assert(stageOk(receipt, "iteration_proposal"), `iteration_proposal 回放未 ok: ${receiptText(receipt).slice(0, 300)}`);
+      // 入口并一（P-修10/P-修17）：建议段不再看决策集目录（IterationDecisionSet 内容闸
+      // 从本段挪走，17a 拷入的回放 decisions 无人消费=原样保留）——段方法判回放的
+      // iteration-recommendations.md 为占位（无模型来源标记）→段分派出建议卡（三选项）
+      // →卡替身选「采纳」→落盘带来源标记并重判通过。
+      const proposalText = "下一轮迭代建议：编号字段漏检占坏例四成以上，建议在字段清单给编号类字段补自定义描述与逐页抽检样例，并把版式聚类粒度调细一档以减少跨簇混淆。";
+      const receipt = await callStage("17b-iteration-proposal", {
+        stage: "iteration_proposal", run_id: runId, workspace_path: ws, proposal: proposalText,
+      });
+      assert(stageOk(receipt, "iteration_proposal"), `iteration_proposal 建议卡采纳后未 ok: ${receiptText(receipt).slice(0, 300)}`);
+      const proposalPath = join(effRunDir(), "analysis", "iteration-recommendations.md");
+      assert(existsSync(proposalPath), "采纳后建议文件未落盘（analysis/iteration-recommendations.md 缺席）");
+      const firstLine = readFileSync(proposalPath, "utf-8").split("\n")[0] ?? "";
+      assert(firstLine.startsWith("<!-- atf-proposal source=model"), `建议文件首行无模型来源标记: ${firstLine}`);
       reconcileOutputs(declOf("iteration_proposal"), runDir, ws);
     });
 
@@ -1037,7 +1182,7 @@ const writeEvidence = (evidenceDir: string, ts: string): void => {
   const lines: string[] = [
     `# M6 预演证据（17 段全链旅程·${ts}）`,
     "",
-    `- 旅程闭集=17 段全链+全部卡面交互点；确定性段全真跑/GPU 段验证到启动闸不真占卡/分析段回放资产驱动`,
+    `- 旅程闭集=17 段全链+全部卡面交互点；确定性段全真跑/GPU 段按段推进到训练启动卡取消不真占卡、完成判据夹具置位/分析段回放资产+完成判据夹具驱动`,
     `- 八坑断言全量编织（A8 env/inspect 取键/source-root 矩阵/candidate 通道/挂卡 TDZ/覆写挤掉/digest 漂移/聚类文案）`,
     `- 段间 IO 三面对账（段×参数矩阵×StageIoContract×实际产物）逐段执行`,
     `- 步骤 ${okCount} PASS / ${failCount} FAIL；卡面捕获 ${cards.length} 次`,

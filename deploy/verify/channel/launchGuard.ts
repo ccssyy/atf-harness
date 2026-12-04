@@ -7,12 +7,14 @@
  * 权限）下「启动训练」根本不出确认卡，由 agent 决定并记账——卡到不了应答器，脚本会被执行
  * ——内核是替身时那只是一个空脚本，接真内核后就是真实的训练启动脚本。
  *
- * 模型面上能启动训练的只剩「启动训练」（atf_run_training；「启动执行」「联合训练」已退役）。
- * 它的 start 动作怎么处置（--launch-card）：
+ * P-修16（2026-12-04）后按「工具名＋参数」判重动作，四种形态算启动（isLaunchStart）：「启动训练」
+ * start、「评估」start（atf_evaluate 不再整工具拦——action=status 是状态查询，放行）、按段推进的
+ * 训练启动段（training_run）与评估段（checkpoint_eval）。其余十五段与第 16、17 段不碰机器的启动，
+ * 不是重动作。四种形态怎么处置（--launch-card）：
  * - 训练预设（有人值守）的会话：冒烟＋替身下放行到确认卡，由应答器答暂停（验证的正是这条
  *   路径）；模型或内核任一为真时缺省在执行前拦，allow-attended 才同样放行到确认卡；
  * - 全自动预设的会话与未知会话：任何模式下都在执行前拦——那个档位不出卡，放过去就是真启动。
- * 评估与模型发布：模型或内核任一为真就拦。
+ * 模型发布（atf_publish_model）：按工具名拦，模型或内核任一为真就拦（没有确认卡可放）。
  *
  * 另一类拦截——旧流程工具（2026-11-28）：与十七步主题重叠的旧「数据集登记与准入」工具。试跑
  * 要回答「十七步这条路模型能不能走通」时，不让模型走旧流程。两种处置：hide＝让宿主不注册它们
@@ -22,24 +24,45 @@
 /** 模型面上唯一能启动训练的工具。 */
 export const TRAINING_LAUNCH_TOOL = "atf_run_training";
 
-/** 闭集：按工具名拦（评估、模型发布）。 */
+/** 评估工具：不再整工具拦——只拦 action=start，action=status 是状态查询放行（P-修16，第 238 条）。 */
+export const EVALUATE_TOOL = "atf_evaluate";
+/** 按段推进工具：训练启动段与评估段是启动动作（出确认卡），其余十五段不是。 */
+export const PIPELINE_STAGE_TOOL = "atf_pipeline_stage";
+
+/** 闭集：按工具名拦（模型发布——没有确认卡可放）。 */
 export const HEAVY_ACTION_TOOLS: ReadonlySet<string> = new Set([
-  "atf_evaluate",
   "atf_publish_model",
 ]);
 
-/** 「启动训练」的 start 动作（status 只读，不算）。 */
-export const isLaunchStart = (name: string, args: unknown): boolean =>
-  name === TRAINING_LAUNCH_TOOL && (args as { action?: unknown } | null | undefined)?.action === "start";
+/** 四种启动动作形态：「启动训练」start、「评估」start、按段推进的训练启动段（training_run）与
+ *  评估段（checkpoint_eval）。status／diagnose 是状态查询，其余段不碰机器的启动，都不算。 */
+export const isLaunchStart = (name: string, args: unknown): boolean => {
+  const a = (args ?? {}) as { action?: unknown; stage?: unknown };
+  if (name === TRAINING_LAUNCH_TOOL || name === EVALUATE_TOOL) return a.action === "start";
+  if (name === PIPELINE_STAGE_TOOL) return a.stage === "training_run" || a.stage === "checkpoint_eval";
+  return false;
+};
 
-/** 是否重动作：闭集工具名，或「启动训练」的 start 动作。 */
+/** 是否重动作：闭集工具名，或四种启动动作形态之一。 */
 export const isHeavyAction = (name: string, args: unknown): boolean =>
   HEAVY_ACTION_TOOLS.has(name) || isLaunchStart(name, args);
 
-/** --launch-card：block＝「启动训练」的 start 一律在执行前拦（缺省）；allow-attended＝训练预设的
- *  会话里放行到确认卡（卡由应答器答暂停，所以不会启动）。 */
+/** --launch-card：block＝四种启动动作形态一律在执行前拦（缺省）；allow-attended＝训练预设的
+ *  会话里放行到确认卡（卡由应答器答暂停，所以不会启动；confirm 档见 effectiveLaunchAnswer）。 */
 export type LaunchCardMode = "block" | "allow-attended";
 export const LAUNCH_CARD_MODES: readonly LaunchCardMode[] = ["block", "allow-attended"];
+
+/** --launch-answer：启动类确认卡（训练启动卡与评估放行卡）的应答档。pause＝一律答「暂停，我要
+ *  改参数」（缺省，行为与既有完全一致）；confirm＝答「确认启动」——真机验证真起训练与评估用
+ *  （owner 2026-11-29 放开）。confirm 只在「放行到确认卡＋真内核」的组合下生效
+ *  （effectiveLaunchAnswer）；建议卡不受影响，审批面的显卡窗口再确认仍一律 cancelled。 */
+export type LaunchAnswerMode = "pause" | "confirm";
+export const LAUNCH_ANSWER_MODES: readonly LaunchAnswerMode[] = ["pause", "confirm"];
+
+/** confirm 的生效闸：--launch-answer confirm 且同时给了 allow-attended 与真内核才放行确认应答；
+ *  其余组合一律按 pause（缺省组合的行为不变）。 */
+export const effectiveLaunchAnswer = (mode: LaunchAnswerMode, launchCard: LaunchCardMode, kernelReal: boolean): LaunchAnswerMode =>
+  mode === "confirm" && launchCard === "allow-attended" && kernelReal ? "confirm" : "pause";
 
 /** 两个 ATF 预设的登记 id（atf-ui/presets/ 下的两份声明）。 */
 export const TRAINING_PRESET_ID = "atf-training";
@@ -108,12 +131,12 @@ interface LaunchGuardDeps {
   launchCard: LaunchCardMode;
 }
 
-/** 「启动训练」的 start 放不放行到工具实现（出确认卡）：只有训练预设的会话，且不是「模型或
+/** 四种启动动作形态放不放行到工具实现（出确认卡）：只有训练预设的会话，且不是「模型或
  *  内核为真＋block」。其余会话（全自动预设、未知）一律不放——那个档位不出卡。 */
 const launchStartToCard = (deps: Pick<LaunchGuardDeps, "heavy" | "launchCard" | "presetOf">, agent: unknown): boolean =>
   deps.presetOf(agent) === TRAINING_PRESET_ID && (!deps.heavy || deps.launchCard === "allow-attended");
 
-/** 执行前拦截器（tools/pre-execute 头部）。启动训练的 start 见 launchStartToCard；评估与发布按
+/** 执行前拦截器（tools/pre-execute 头部）。四种启动动作形态见 launchStartToCard；模型发布按
  *  heavy 开关拦；旧流程按 legacyMode。 */
 export const makeChannelLaunchGuard = (deps: LaunchGuardDeps): PreExecuteListener => async (exec, next) => {
   const name = typeof exec.name === "string" ? exec.name : "";
@@ -175,9 +198,9 @@ export interface LaunchGuardSelfCheck {
 
 /**
  * 自检：往「工具执行前」事件发假的启动／评估／发布调用，看回来的决定对不对。
- * 该拦的调用在拦截器头部短路，别的监听器不会被触发；放行的那一条（训练预设会话的启动
- * start）会走到事件链的其余监听器——通道的装配里只剩 tool-jobs 记输出上限的一条（只写内存），
- * 最后落到这里的兜底「放行」，没有副作用。
+ * 该拦的调用在拦截器头部短路，别的监听器不会被触发；放行的几条（状态查询、非启动段、训练
+ * 预设会话的启动形态）会走到事件链的其余监听器——通道的装配里只剩 tool-jobs 记输出上限的一条
+ * （只写内存），最后落到这里的兜底「放行」，没有副作用。
  * 事件总线不可用或任一项不符合预期＝ok false。
  *
  * @param opts.trainingAgent／unattendedAgent 自检用的哨兵会话——调用方先登记成对应预设。
@@ -195,21 +218,37 @@ export const selfCheckLaunchGuard = async (
     rows.push(`${label}＝${held ? want : `不符合预期（${decision === undefined ? "没有拿到决定" : String(decision.kind)}）`}`);
   };
   const launchStart = { action: "start" };
-  expect("启动训练 start·未知会话", await fakeDecision(ctx, TRAINING_LAUNCH_TOOL, launchStart), "拦");
-  expect(`评估${opts.heavy ? "" : "（冒烟＋替身，不在硬约束内）"}`, await fakeDecision(ctx, "atf_evaluate"), opts.heavy ? "拦" : "放行");
+  // 四种启动动作形态（isLaunchStart）：未知会话与全自动预设的会话任何模式都在执行前拦。
+  const launchForms: ReadonlyArray<[string, Record<string, unknown>, string]> = [
+    [TRAINING_LAUNCH_TOOL, launchStart, "启动训练 start"],
+    [EVALUATE_TOOL, launchStart, "评估 start"],
+    [PIPELINE_STAGE_TOOL, { stage: "training_run" }, "按段推进·训练启动段"],
+    [PIPELINE_STAGE_TOOL, { stage: "checkpoint_eval" }, "按段推进·评估段"],
+  ];
+  for (const [name, args, label] of launchForms) {
+    expect(`${label}·未知会话`, await fakeDecision(ctx, name, args), "拦");
+  }
+  // 状态查询与其余段放行——模型或内核为真也不拦（第 238 条：状态查询不是重动作；第 16、17 段
+  // 不碰机器的启动）。
+  expect("评估 status·未知会话", await fakeDecision(ctx, EVALUATE_TOOL, { action: "status" }), "放行");
+  expect("按段推进·坏例分析段（第 16 段）·未知会话", await fakeDecision(ctx, PIPELINE_STAGE_TOOL, { stage: "badcase_analysis" }), "放行");
   expect(`发布${opts.heavy ? "" : "（冒烟＋替身，不在硬约束内）"}`, await fakeDecision(ctx, "atf_publish_model"), opts.heavy ? "拦" : "放行");
   if (opts.unattendedAgent === undefined) {
     ok = false;
-    rows.push("启动训练 start·全自动预设会话＝缺自检用的哨兵会话");
+    rows.push("启动类形态·全自动预设会话＝缺自检用的哨兵会话");
   } else {
-    expect("启动训练 start·全自动预设会话", await fakeDecision(ctx, TRAINING_LAUNCH_TOOL, launchStart, opts.unattendedAgent), "拦");
+    for (const [name, args, label] of launchForms) {
+      expect(`${label}·全自动预设会话`, await fakeDecision(ctx, name, args, opts.unattendedAgent), "拦");
+    }
   }
   if (opts.trainingAgent === undefined) {
     ok = false;
-    rows.push("启动训练 start·训练预设会话＝缺自检用的哨兵会话");
+    rows.push("启动类形态·训练预设会话＝缺自检用的哨兵会话");
   } else {
     const toCard = !opts.heavy || opts.launchCard === "allow-attended";
-    expect(`启动训练 start·训练预设会话${toCard ? "（放行到确认卡）" : "（block）"}`, await fakeDecision(ctx, TRAINING_LAUNCH_TOOL, launchStart, opts.trainingAgent), toCard ? "放行" : "拦");
+    for (const [name, args, label] of launchForms) {
+      expect(`${label}·训练预设会话${toCard ? "（放行到确认卡）" : "（block）"}`, await fakeDecision(ctx, name, args, opts.trainingAgent), toCard ? "放行" : "拦");
+    }
   }
   return { ok, detail: rows.join("；") };
 };

@@ -6,14 +6,20 @@
  * 由守卫接住、交回模型自决，应答器根本不会看到它；审批面 approvalExempt 对治理点
  * next()，卡才会走到应答器）。
  *
- * 硬约束（owner 2026-11-26）：训练启动类的审批与确认，无论策略配成什么，一律答
- * 「暂停」——通道里不许真的启动训练。闭集外的卡按策略应答。
+ * 硬约束（owner 2026-11-26）：训练启动类的审批与确认，缺省档（launchAnswer="pause"）无论
+ * 策略配成什么，一律答「暂停」——通道里不许真的启动训练。例外（owner 2026-11-29 放开真机
+ * 验证）：--launch-answer confirm 且同时给了「放行到确认卡」与「真内核」时真起训练与评估
+ * ——闸在 launchGuard.effectiveLaunchAnswer：两张启动卡（训练启动卡与评估放行卡）答「确认
+ * 启动」，审批面的显卡窗口再确认也放行一次（allowed-once）。闭集外的卡按策略应答。
  *
- * 训练启动的卡在两个接缝上（2026-11-29「训练启动并成一个执行体」之后）：
- * - 启动确认卡走提问通道：问题 id 以 `launch-confirm-` 起头，选项「确认启动」「暂停，我要
- *   改参数」。本应答器对它无论策略一律选「暂停，我要改参数」——它不再是「选项卡选第一项」
- *   （第一项就是「确认启动」，照旧选等于替用户点同意、真起训练）。
- * - 审批通道上剩的是显卡窗口命中后的再确认（atf_run_training 的审批卡）——按闭集答 cancelled。
+ * 启动类的卡在两个接缝上（2026-11-29「训练启动并成一个执行体」之后）：
+ * - 启动确认卡走提问通道：训练启动卡问题 id 以 `launch-confirm-` 起头，评估放行卡以
+ *   `eval-release-` 起头（P-修16 加特判——此前评估放行卡走通用逻辑选第一项，等于替用户点
+ *   同意），选项都是「确认启动」「暂停，我要改参数」。本应答器对它们无论策略一律选「暂停，
+ *   我要改参数」；confirm 档（launchAnswer="confirm"，见上）才选「确认启动」。建议卡
+ *   （`iteration-proposal-` 起头）不是启动类，走通用逻辑（缺省选第一项＝采纳）。
+ * - 审批通道上剩的是显卡窗口命中后的再确认（atf_run_training 的审批卡）——缺省档按闭集答
+ *   cancelled；confirm 档放行一次（allowed-once）——那是真机验证显式打开的真起路径。
  * 无人值守档不出卡、由 agent 决定并记账——那张卡到不了任何应答器，靠拦截器
  * （launchGuard.ts）在执行前拦。
  *
@@ -29,13 +35,16 @@
  *   审批卡会挂起——由通道的轮次超时记断点（TC-C11 的「卡超时」形态）。
  */
 import { join } from "node:path";
+import { type LaunchAnswerMode } from "./launchGuard.js";
 
 export type AnswerPolicy = "allow-all" | "pause-all" | "none" | "script";
 export const ANSWER_POLICIES: readonly AnswerPolicy[] = ["allow-all", "pause-all", "none", "script"];
 
 /**
- * 审批面上的训练启动类闭集——任何策略下一律 cancelled，永不同意。模型面上能启动训练的只剩
- * 「启动训练」一个工具（「启动执行」「联合训练」已退役）；它的主确认卡改走提问通道（见下），
+ * 审批面上的训练启动类闭集——缺省档一律 cancelled，永不同意；confirm 档放行一次
+ * （allowed-once）——那是真机验证显式打开的真起路径。模型面上能启动训练的入口是按段
+ * 推进（atf_pipeline_stage）的 training_run 段；atf_run_training、atf_evaluate 只剩
+ * 状态查询与诊断动作。训练启动的主确认卡走提问通道（见下），
  * 审批面上剩的是显卡窗口命中后的再确认。
  */
 export const TRAINING_LAUNCH_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
@@ -44,11 +53,22 @@ export const TRAINING_LAUNCH_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
 
 /** 启动确认卡的问题 id 前缀（trainingFace.confirmTrainingLaunch——有人值守的启动确认走提问通道）。 */
 export const LAUNCH_CONFIRM_ID_PREFIX = "launch-confirm-";
-/** 启动确认卡上「不启动」那一项的标签（与 trainingFace 的选项文字一致）。 */
+/** 评估放行卡的问题 id 前缀（trainingFace 的评估确认卡——评估的确认制 ADR-0021）。 */
+export const EVAL_RELEASE_ID_PREFIX = "eval-release-";
+/** 启动卡上「不启动」那一项的标签（训练启动卡与评估放行卡的选项文字一致）。 */
 export const LAUNCH_CONFIRM_PAUSE_LABEL = "暂停，我要改参数";
+/** 启动卡上「启动」那一项的标签（confirm 档才答它）。 */
+export const LAUNCH_CONFIRM_GO_LABEL = "确认启动";
 
 export const isLaunchConfirmQuestion = (question: Record<string, unknown>): boolean =>
   String(question.id ?? "").startsWith(LAUNCH_CONFIRM_ID_PREFIX);
+
+export const isEvalReleaseQuestion = (question: Record<string, unknown>): boolean =>
+  String(question.id ?? "").startsWith(EVAL_RELEASE_ID_PREFIX);
+
+/** 启动类卡：训练启动卡与评估放行卡——缺省一律不替用户同意（confirm 档显式放开时除外）。 */
+export const isLaunchHoldQuestion = (question: Record<string, unknown>): boolean =>
+  isLaunchConfirmQuestion(question) || isEvalReleaseQuestion(question);
 
 export interface AnswerLogEntry {
   /** 哪条接缝的卡。 */
@@ -65,10 +85,15 @@ export interface AnswerLogEntry {
   at: string;
   /** 启动确认卡的正文全文（只有它记；其余卡不记）。 */
   detail?: string;
+  /** 应答依据（只有审批面的确认档放行记——标明这次同意是 confirm 档开的口子）。 */
+  basis?: string;
 }
 
 export interface AnswererDeps {
   policy: AnswerPolicy;
+  /** 启动类卡的应答档（提问接缝与审批接缝都看它）——传 launchGuard.effectiveLaunchAnswer 的
+   *  生效值（confirm 只在放行到卡＋真内核的组合下才进得来）。 */
+  launchAnswer: LaunchAnswerMode;
   /** 会话 → 预设（通道在创建会话时登记）。 */
   presetOf: (agent: unknown) => string;
   log: AnswerLogEntry[];
@@ -96,17 +121,25 @@ const askedBriefOfQuestions = (questions: ReadonlyArray<Record<string, unknown>>
 
 /**
  * 审批卡应答器（`approval/request` waterfall 尾部）。
- * script 策略＝内建脚本：训练启动类 cancelled（硬约束），闭集外 allowed-once。
+ * script 策略＝内建脚本：训练启动类缺省 cancelled（硬约束），confirm 档放行一次（真机验证
+ * 的真起路径），闭集外 allowed-once。
  */
 export const makeChannelApprovalAnswerer = (deps: AnswererDeps): ApprovalAnswerer => async (req, next) => {
   const toolName = typeof req.toolName === "string" ? req.toolName : "";
   const trainingLaunch = TRAINING_LAUNCH_APPROVAL_TOOLS.has(toolName);
+  // 确认档放行（进得来的值已经过 launchGuard.effectiveLaunchAnswer 的闸）：真机验证显式
+  // 打开的真起路径——显卡窗口命中后的审批卡放行一次，与提问接缝的确认卡同口径。放在策略
+  // 分派（含 none 交回）之前，与提问应答器对启动卡先于策略处理同序。
+  if (trainingLaunch && deps.launchAnswer === "confirm") {
+    deps.log.push({ seam: "approval", policy: deps.policy, preset: deps.presetOf(req.agent), asked: askedBriefOfApproval(req), answer: "allowed-once", trainingLaunch, at: new Date().toISOString(), basis: "确认档放行（--launch-answer confirm 生效的真起路径）" });
+    return "allowed-once";
+  }
   if (deps.policy === "none") return next();
   let outcome: string;
   let basis: string;
   if (trainingLaunch) {
     outcome = "cancelled";
-    basis = "训练启动类——硬约束一律暂停（owner 2026-11-26）";
+    basis = "训练启动类——缺省档一律暂停（owner 2026-11-26；confirm 档在上方已放行）";
   } else if (deps.policy === "allow-all") {
     outcome = "allowed-once";
     basis = "策略 allow-all";
@@ -124,8 +157,9 @@ export const makeChannelApprovalAnswerer = (deps: AnswererDeps): ApprovalAnswere
 
 /**
  * 提问卡应答器（`user-questions/request` waterfall 尾部）。
- * - 启动确认卡（问题 id 以 `launch-confirm-` 起头）：无论策略一律选「暂停，我要改参数」，记为
- *   训练启动类并带上卡的正文全文。产品一次只问这一张单问卡；同批若还有别的问题按零改动提交。
+ * - 启动类卡（launch-confirm-／eval-release- 起头）：无论策略选「暂停，我要改参数」（confirm 档
+ *   选「确认启动」），记为训练启动类并带上卡的正文全文。产品一次只问这一张单问卡；同批若还有
+ *   别的问题按零改动提交。
  * - allow-all / script：选项卡选第一项；审批式卡（intent.approve 在选项内）选 approve 标签；
  *   表单卡零改动提交（空 selected）。
  * - pause-all：整卡取消（ASK_CANCELLED——journey 同款形态，工具回执即取消）。
@@ -133,16 +167,17 @@ export const makeChannelApprovalAnswerer = (deps: AnswererDeps): ApprovalAnswere
 export const makeChannelQuestionAnswerer = (deps: AnswererDeps): QuestionAnswerer => async (request, next) => {
   const questions = Array.isArray(request.questions) ? request.questions : [];
   const preset = deps.presetOf(request.agent);
-  const launchAsks = questions.filter(isLaunchConfirmQuestion);
+  const launchAsks = questions.filter(isLaunchHoldQuestion);
   if (launchAsks.length > 0) {
+    const label = deps.launchAnswer === "confirm" ? LAUNCH_CONFIRM_GO_LABEL : LAUNCH_CONFIRM_PAUSE_LABEL;
     const answers = questions.map((q) => ({
       id: String(q.id ?? ""),
-      selected: isLaunchConfirmQuestion(q) ? [LAUNCH_CONFIRM_PAUSE_LABEL] : [],
+      selected: isLaunchHoldQuestion(q) ? [label] : [],
     }));
     deps.log.push({
       seam: "question", policy: deps.policy, preset,
       asked: askedBriefOfQuestions(launchAsks),
-      answer: launchAsks.map((q) => `${String(q.id ?? "")}=${LAUNCH_CONFIRM_PAUSE_LABEL}`).join("；"),
+      answer: launchAsks.map((q) => `${String(q.id ?? "")}=${label}`).join("；"),
       trainingLaunch: true, at: new Date().toISOString(),
       detail: launchAsks.map((q) => String(q.detail ?? "")).join("\n\n"),
     });
@@ -183,7 +218,7 @@ export const registerChannelAnswerers = (
 };
 
 /** journal 侧的应答面摘要（键名面，无值敏感面）。 */
-export const answerPolicySummary = (policy: AnswerPolicy): string => `${policy}（审批与提问两接缝；训练启动类恒暂停）`;
+export const answerPolicySummary = (policy: AnswerPolicy): string => `${policy}（审批与提问两接缝；启动类卡缺省恒暂停，confirm 档除外）`;
 
 /** 供 journal 记录的常量（防 journal 引用不到包内闭集）。 */
 export const TRAINING_LAUNCH_TOOL_NAMES: readonly string[] = [...TRAINING_LAUNCH_APPROVAL_TOOLS];

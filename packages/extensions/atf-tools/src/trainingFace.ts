@@ -255,7 +255,7 @@ export const registerCompletionWake = (
     if (completion?.status === "ok" && isAfterLaunch(completion.finished)) {
       safeFollowup({
         role: "user",
-        content: [{ type: "text", text: "训练已完成（完成文件落盘）。请继续走评估流程：出评估决策卡（环境档案/TP/轮次），确认后评估→badcase 分析→迭代建议自动推进。" }],
+        content: [{ type: "text", text: "训练已完成。调按段推进的 checkpoint_eval 段继续" }],
         source: { kind: "atf-training-complete-watcher" },
       });
       return;
@@ -289,6 +289,74 @@ export const registerCompletionWake = (
     }
   }, intervalMs);
   return () => clearInterval(timer);
+};
+
+/** 评估结束叫醒的活跃登记表（会话×任务——P-修12 去重面：同键再注册＝停旧换新，
+ *  保证同会话对同一任务重复起编排时只有一处在叫；触发或取消后出表，再启可重挂）。 */
+const evalWakeActive = new Map<string, () => void>();
+
+/** 评估编排结束叫醒（P-修12：照训练看门任务形态——每拍一查、最长 150 分钟、不看会话
+ *  存活）。三态：回灌件 outputs/ingest.json state=eval_complete → 叫醒说评估完成；失败块
+ *  在场，或回灌未完成而编排会话已不在 → 叫醒说评估没起来并带原因（失败块 detail）；其余
+ *  续等。轮询间隔经 EvalToolsConfig.evalWakePollMs 注入；编排探活复用执行体里现成的那次
+ *  tmux has-session（isOrchAlive 闭包——launch 域解析，与起编排同目标名）。 */
+export const registerEvalCompletionWake = (
+  runId: string,
+  roundDir: string,
+  exec: unknown,
+  isOrchAlive: () => boolean,
+  intervalMs = 60_000,
+  maxMinutes = 150,
+): (() => void) => {
+  const agent = (exec as { agent?: { followup(msg: unknown): unknown } }).agent;
+  if (!agent) return () => {};
+  const sessionKey = `${sessionIdOf(exec) ?? "no-session"}:${runId}`;
+  const previous = evalWakeActive.get(sessionKey);
+  if (previous !== undefined) previous();
+  const outputsDir = join(roundDir, "outputs");
+  const readJson = (name: string): Record<string, unknown> | null => {
+    try { return JSON.parse(readFileSync(join(outputsDir, name), "utf8")) as Record<string, unknown>; } catch { return null; }
+  };
+  let tries = 0;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const stop = (warnLeave: boolean): void => {
+    if (timer !== undefined) clearInterval(timer);
+    evalWakeActive.delete(sessionKey);
+    if (warnLeave) console.warn(`评估叫醒：发起会话已不在，停止唤醒（run=${runId}）`);
+  };
+  timer = setInterval(() => {
+    tries += 1;
+    const safeFollowup = (text: string, kind: string): void => {
+      stop(false);
+      try {
+        const res = agent.followup({ role: "user", content: [{ type: "text", text }], source: { kind } }) as { catch?: (fn: () => void) => void } | undefined;
+        if (typeof res?.catch === "function") res.catch(() => stop(true));
+      } catch {
+        stop(true);
+      }
+    };
+    const ingest = readJson("ingest.json");
+    if (ingest?.["state"] === "eval_complete") {
+      safeFollowup("评估完成。调按段推进的 badcase_analysis 段继续。", "atf-eval-complete-watcher");
+      return;
+    }
+    const block = readJson("orch-block.json");
+    if (block !== null) {
+      const detail = String(block["detail"] ?? "");
+      const nextAction = String(block["next_action"] ?? "");
+      safeFollowup(`评估没起来：编排失败退出（${String(block["block"] ?? "编排某一步失败")}）${detail !== "" ? `——${detail}` : ""}。${nextAction !== "" ? `失败块的下一步提示：${nextAction}。` : ""}排障后再调按段推进的 checkpoint_eval 段`, "atf-eval-failed-watcher");
+      return;
+    }
+    let alive = true;
+    try { alive = isOrchAlive(); } catch { alive = true; } // 探测异常按活着处理，宁可不叫也不误叫
+    if (!alive) {
+      safeFollowup("评估没起来：编排会话已退出，没留下完成回灌件也没有失败块（原因看编排日志）。排障后再调按段推进的 checkpoint_eval 段", "atf-eval-failed-watcher");
+      return;
+    }
+    if (tries * intervalMs >= maxMinutes * 60_000) stop(false);
+  }, intervalMs);
+  evalWakeActive.set(sessionKey, () => stop(false));
+  return () => stop(false);
 };
 
 
@@ -573,10 +641,11 @@ export const launchConfirmSectionsOf = (runDir: string, trainSh: string): Launch
   return { construction: lines.join("\n"), oversample, seeds, paramTable, scriptLink };
 };
 
-/** 启动确认的结果：通过时带「谁决定的」（有人值守＝用户在卡上确认；无人值守档＝agent）。 */
+/** 启动确认的结果：通过时带「谁决定的」（有人值守＝用户在卡上确认；无人值守档＝agent）。
+ *  answer＝卡上选的选项原文（提问卡答过才有——按段推进回执 card_answer 用；工具回执不带）。 */
 export type TrainingLaunchConfirm =
-  | { ok: true; decidedBy: TrainingReleaseDecider }
-  | { ok: false; outcome: "paused" | "cancelled" | "unavailable" | "failed"; note: string };
+  | { ok: true; decidedBy: TrainingReleaseDecider; answer?: string }
+  | { ok: false; outcome: "paused" | "cancelled" | "unavailable" | "failed"; note: string; answer?: string };
 
 /** 确认卡通道不可用时第二条改法（缺席与出错共用——换档是用户的界面动作，模型不得自行换档）。 */
 const LAUNCH_CONFIRM_CHANNEL_FIX =
@@ -592,7 +661,7 @@ const LAUNCH_CONFIRM_CHANNEL_FIX =
 export const confirmTrainingLaunch = async (
   ctx: { get(service: string): unknown },
   exec: { agent?: unknown; signal?: unknown },
-  input: { runId: string; runDir: string; trainSh: string; conflictNote: string },
+  input: { runId: string; runDir: string; trainSh: string; conflictNote: string; /** 上次训练未完成的事实段（第 14 段传入——卡面补显；工具入口不传＝卡面与现状一致） */ previousFailureNote?: string },
 ): Promise<TrainingLaunchConfirm> => {
   if (permissionTierOf(ctx, exec) === "unattended") return { ok: true, decidedBy: "agent" };
   const svc = ctx.get("userQuestions") as FormAskService | undefined;
@@ -616,6 +685,7 @@ export const confirmTrainingLaunch = async (
         effect: "占用 GPU 与写训练产物（卡数/时长以本次训练方案卡与 train.sh 为准）",
         reversible: "不可自动回滚（产物可人工清理）",
       }) + input.conflictNote,
+      ...(input.previousFailureNote !== undefined && input.previousFailureNote !== "" ? [input.previousFailureNote] : []),
       "确认后将写入放行记录并启动训练；暂停则不启动，可先改参数。",
     ].join("\n\n"),
     options: [
@@ -626,11 +696,14 @@ export const confirmTrainingLaunch = async (
   };
   try {
     const answers = await svc.ask({ questions: [question], agent: exec.agent, signal: exec.signal });
-    if (answers.answers[0]?.selected.includes("确认启动")) return { ok: true, decidedBy: "user" };
+    // 卡上选的选项原文（按段推进回执 card_answer 用——点选 label，自由输入兜底）
+    const picked = [...(answers.answers[0]?.selected ?? [])].join("") || (answers.answers[0]?.custom ?? "");
+    if (answers.answers[0]?.selected.includes("确认启动")) return { ok: true, decidedBy: "user", answer: picked };
     return {
       ok: false,
       outcome: "paused",
       note: "用户在启动确认卡上选了暂停——训练未启动，未登记放行记录。想改参数先在对话里说明，改完重新发起",
+      answer: picked,
     };
   } catch (cause) {
     // 卡通道失败落 run 目录诊断（双启请示闸同款——路径随 note 可定位）
@@ -1012,7 +1085,7 @@ export type EnvProfileResolution =
   | { ok: true; name: string; source: string }
   | { ok: false; payload: Record<string, unknown> };
 
-/** env_profile 解析（atf_evaluate action=start）：显式值＞实例目录派生。
+/** env_profile 解析（评估启动执行体——checkpoint_eval 段承接）：显式值＞实例目录派生。
  *  派生只在**目录内恰一份**含 eval_env 的档案时成立（回执带 instance_default(<名>)）；
  *  多份＝env_profile_ambiguous（列候选：文件名＋eval_env＋绑卡摘要，交上层出选项卡）；
  *  零份／无目录＝env_profile_not_found（列目录内**全部**档案名及各自 eval_env——
@@ -1395,21 +1468,504 @@ const parseLogRangeArg = (raw: string): { from: number; to: number } | null => {
   return { from: Number(m[1]), to: Number(m[2]) };
 };
 
-/** atf_run_training（action: start/status/diagnose）——启动确认卡必确认（有人值守；无人值守档由 agent 决定并记账）。
+/** 启动/分析执行体的返回（入口并一——工具入口薄壳与「按段推进」共用一份执行体）：
+ *  receipt＝工具回执原文（与旧执行分支逐键一致，薄壳原样回它）；card 两键＝确认卡事实，
+ *  供按段推进回执的新键 card_shown/card_answer（工具面自身回执不回显卡作答——形态与
+ *  pipelineFace 的 StageExecutorOutcome 结构对齐，两文件不互相 import，靠 index.ts 装配处
+ *  结构对账）。 */
+export interface LaunchExecutionOutcome {
+  receipt: Record<string, unknown>;
+  cardShown?: boolean;
+  cardAnswer?: string;
+}
+
+/** 上次训练未完成的事实（第 14 段从内核 raw_response 取——确认卡面补显用）。 */
+export interface TrainingPreviousFailure {
+  exit_code?: number | null;
+  log_dir?: string | null;
+  steps_done?: number | null;
+  steps_expected?: number | null;
+}
+
+/** 上次未完成事实 → 确认卡补显段（P-基5：卡面带上次失败的事实——退出码与日志路径）。 */
+const previousFailureCardNoteOf = (facts?: TrainingPreviousFailure): string => {
+  if (facts === undefined) return "";
+  const parts: string[] = [];
+  if (typeof facts.exit_code === "number") parts.push(`上次训练失败：退出码 ${String(facts.exit_code)}`);
+  if (typeof facts.log_dir === "string" && facts.log_dir !== "") parts.push(`训练日志目录：${facts.log_dir}`);
+  if (typeof facts.steps_done === "number" && typeof facts.steps_expected === "number") {
+    parts.push(`上次未跑够：已跑 ${String(facts.steps_done)}/预期 ${String(facts.steps_expected)} 步`);
+  }
+  return parts.length > 0 ? `\n\n### 上次训练未完成\n${parts.join("\n")}` : "";
+};
+
+/** 启动训练执行体（入口并一 P-修8：从 atf_run_training 的 start 分支抽出成导出函数——
+ *  「按段推进」的 training_run 段经 index.ts 装配注入调同一份；start 对模型退役（P-修9）
+ *  后工具入口不再有 start 分支，本执行体由装配与用例直接调。
+ *  previous_failure 只由第 14 段传入，卡面补显上次失败/未跑够的事实；run_dir 同由第 14 段
+ *  传入——它已解析出的任务目录，执行体不再按任务号解析第二遍；没带时回落既有三档解析）。 */
+export const executeTrainingStart = async (
+  ctx: { get(service: string): unknown },
+  cfg: TrainingToolsConfig,
+  args: { train_sh?: string; run_id: string; prelaunch_report?: string; previous_failure?: TrainingPreviousFailure; run_dir?: string },
+  exec: { agent?: unknown; callId?: string; signal?: unknown },
+): Promise<LaunchExecutionOutcome> => {
+  // 任务目录：第 14 段把它已解析出的目录带过来时直接用（不再按任务号解析第二遍——两边
+  // 解析口径不同，曾让通道冒烟在确认卡之前被路径校验拒）；没带时回落既有三档，行为与抽体前一致
+  const hintedRunDir = typeof args.run_dir === "string" ? args.run_dir.trim() : "";
+  const runDir = hintedRunDir !== "" ? hintedRunDir : resolveRunDir(cfg.runsRoot, args.run_id, { canonicalRoots: canonicalRunRootsOf(cfg) });
+  let cardShown = false;
+  let cardAnswer: string | undefined;
+  const receipt = await (async (): Promise<Record<string, unknown>> => {
+// —— start：路径校验 → 启动前报告在场 → 训练配置在场 → 模型复核 → 端口预检 → 启动确认卡 → DRY_RUN 校验
+//    → 方案确认值对账 → 显卡排队 → 双启请示 → 登记放行记录 → 启动 ——
+// 路径校验（审批前四项检查之首）：train_sh 必须绝对路径，且位于 run 树（runsRoot）或本
+// run 目录内（run_tree_escape）；相对路径一律拒（cwd 不可依赖）。确认前不执行模型指定的脚本。
+if (typeof args.train_sh !== "string" || args.train_sh.trim() === "") {
+  return ({
+    started: false,
+    error: "train_sh_missing",
+    note: "启动训练缺启动脚本路径。改法：① 用训练准备那一步装配产出的 launch/train.sh 的绝对路径重推；② 重新走 training_prep 段（带装配）生成 train.sh 再用回执里的绝对路径重推",
+  });
+}
+if (!isAbsolute(args.train_sh)) {
+  return ({
+    started: false, error: "run_tree_escape", train_sh: args.train_sh,
+    note: `train_sh 是相对路径——拒绝执行（训练脚本必须用绝对路径且位于 run 树 ${resolve(cfg.runsRoot)} 或本 run 目录内）。改法：① 重新走 training_prep 段生成 train.sh，用回执里的绝对路径重推；② 若脚本已在 run 树内，把路径补成绝对路径后重推。`,
+  });
+}
+// 启动件、runsRoot、runDir 三者统一按符号链接解析后的真实路径判树内——字面路径在
+// 树内、真身在树外的链接不放行（审批卡上显示的是链接路径，用户看不出它指向别处）；
+// 树根不同一归一会把经链接挂载的现场（如 /data/sam/atf-walkthrough → /data/atf/datasets/…）
+// 误判成越界。落盘前（或权限不可达）＝按字面路径判，后续 prelaunch/DRY_RUN 校验链照旧拦截。
+const realIfPresent = (path: string): string => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+};
+const trainShAbs = realIfPresent(args.train_sh);
+const inBounds = (rel: string): boolean => rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+if (!inBounds(relative(realIfPresent(cfg.runsRoot), trainShAbs)) && !inBounds(relative(realIfPresent(runDir), trainShAbs))) {
+  return ({
+    started: false, error: "run_tree_escape", train_sh: args.train_sh,
+    note: `train_sh 在 run 树（${resolve(cfg.runsRoot)}）与本 run 目录（${runDir}）之外——拒绝执行（审批前不碰模型指定的脚本）。改法：① 把脚本挪进本 run 目录（launch/train.sh）后用绝对路径重推；② 重新走 training_prep 段生成 train.sh 再重推。`,
+  });
+}
+// prelaunch 报告在场检查（批㉕B 段4——prepare SKILL.md:84「报告未生成视为训练放行准入未闭合」）
+const prelaunch = args.prelaunch_report ?? findPrelaunchReport(dirname(args.train_sh));
+if (prelaunch === null) {
+  return ({ started: false, error: "prelaunch_report_missing", train_sh: args.train_sh, note: "授权启动前必须产出 build_prelaunch_report.py 报告（prepare SKILL.md:84——报告未生成视为训练放行准入未闭合）" });
+}
+// 训练配置在场检查（确认之前——没有训练配置的启动到不了登记放行那一步，不让用户
+// 白确认一遍；登记函数内部仍自己再查一次）
+if (!iterationConfigCandidates(runDir).some((candidate) => existsSync(candidate))) {
+  return ({
+    started: false,
+    error: "iteration_config_missing",
+    run_id: args.run_id,
+    train_sh: args.train_sh,
+    note: "没找到训练配置（config/iteration-config/iteration-config.json 与存量 prep/iteration-config 两处候选路径均不在）——训练未启动，未登记放行记录",
+    how_to_fix: [
+      "重走训练准备段（带装配）生成训练配置与启动件后重推",
+      "核对任务目录（run_id 是否指向本次训练的任务）",
+    ],
+  });
+}
+// 批㊶R前置 防线③（start 面复核——纵深防御：内核旧版 skills 残留于某实例时仍拦截）：
+// 读 iteration-config 的 base_model.path 本地复核；失败秒拒＋本机可用模型清单回流
+// （payload 纯增量＝补登不 bump；不进审批、不进 tmux、不产任何训练进程）
+const startRunDir = runDir; // 同一份提示感知解析（不二次解析——与按段推进用的任务目录同一）
+const modelCheck = checkStartModelPath(startRunDir, process.env);
+if (!modelCheck.ok) {
+  return ({
+    started: false,
+    error: "model_path_missing",
+    reason: modelCheck.reason,
+    model_path: modelCheck.path ?? null,
+    models: modelCheck.models,
+    models_root: modelCheck.root,
+    train_sh: args.train_sh,
+    run_id: args.run_id,
+    note: `start 面复核拒绝：iteration-config 的 base_model.path（${modelCheck.path ?? "缺席"}）${modelCheck.reasonText}——不进训练进程。本机可用模型（${modelCheck.root}）：${modelCheck.models.length > 0 ? modelCheck.models.join("、") : "（清单为空）"}；请改用本地绝对路径后重推`,
+  });
+}
+// 端口预检：占用即根因上卡面；非训练进程占用 fail-closed 不自动清理。
+// 占用者是不是残留，取决于同一任务有没有训练会话在场——在场时端口多半是被正在跑的
+// 训练占着：卡面如实说，清不清留给后面的重复启动请示
+const port = extractMasterPort(readFileSync(args.train_sh, "utf8"));
+const occupant = await probePortOccupant(port);
+if (occupant !== null && !occupant.residueLike) {
+  return ({ started: false, error: "port_occupied_non_residue", port, occupant, note: formatPortConflictNote(port, occupant) });
+}
+// 批㊶-P1 S1：会话名走作用域基名＋命名域单源（launch 域不受 fail-closed 限制——pre-kill
+// 与 new-session 同目标名，天然不跨域）；命令构造走 tmuxCommand（D2① 测试 socket 注入点同源）。
+const sessionBase = trainingSessionBase(args.run_id);
+const sessionName = resolveLaunchSessionName(sessionBase);
+const conflictNote = occupant !== null ? `\n${formatPortConflictNote(port, occupant, probeSession(sessionBase).present)}` : "";
+// 训练自动驾驶（Agent 预设 = atf-training **且** 权限档 = danger-full-access）下，
+// 方案确认与段卡免逐段确认，显卡窗口命中后的再确认也免；启动确认卡不看预设——
+// 有人值守的两个档永远保留人工确认，由确认卡承载（真实 GPU 代价操作一次人工确认，
+// 产品纪律；atf_run_training 不进 chainTools）；无人值守档（全自动预设＋完全权限）
+// 不出卡，由 agent 决定并记账，放行记录写 agent。ADR-07 内核侧账本闸门不变
+// （train.sh 内放行记录校验原样保留，无记录 exit 78）。
+const launchConfirm = await confirmTrainingLaunch(ctx, exec, {
+  runId: args.run_id, runDir, trainSh: args.train_sh, conflictNote,
+  // 上次训练未完成的事实（第 14 段传入——卡面补显退出码与日志路径；工具入口不传＝卡面与现状一致）
+  previousFailureNote: previousFailureCardNoteOf(args.previous_failure),
+});
+// card 两键：出了确认卡才有（确认/暂停＝卡答过带原文；取消＝出了卡没答；无人值守/通道缺席＝没出卡）
+cardShown = launchConfirm.ok ? launchConfirm.decidedBy === "user" : launchConfirm.outcome === "paused" || launchConfirm.outcome === "cancelled";
+if (typeof launchConfirm.answer === "string" && launchConfirm.answer !== "") cardAnswer = launchConfirm.answer;
+if (!launchConfirm.ok) {
+  return ({
+    started: false,
+    error: "launch_not_confirmed",
+    outcome: launchConfirm.outcome,
+    run_id: args.run_id,
+    train_sh: args.train_sh,
+    note: launchConfirm.note,
+  });
+}
+const autoTierStart = isTrainingAutopilot(ctx, exec);
+// 无人值守档（确认环节按 permissionTierOf 判定——只有该档由 agent 决定）
+const unattendedLaunch = launchConfirm.decidedBy === "agent";
+// DRY_RUN 校验（带 DRY_RUN=1 的一遍）——owner 2026-11-24 裁定：审批前不执行模型指定
+// 的脚本（如今由确认卡承载）；校验在确认通过之后、启动紧前面，不过＝不启动＋指路
+// （不写任何启动产物）。
+const dryTrainSh = args.train_sh;
+const dry = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
+  const dryEnv = { ...process.env, DRY_RUN: "1" } as Record<string, string>;
+  execFile("bash", [dryTrainSh], { timeout: 60_000, env: dryEnv, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+    const raw = error === null ? 0 : (error as NodeJS.ErrnoException & { code?: number | string }).code;
+    resolve({ code: typeof raw === "number" ? raw : null, stdout: String(stdout) });
+  });
+});
+if (dry.code !== 0 || !dry.stdout.includes("ADMISSION=pass")) {
+  return ({
+    started: false,
+    error: "dry_run_check_failed",
+    reason: "确认已通过，但 DRY_RUN 校验未通过（数据准入/命令面校验失败）——训练未启动，未写入任何启动产物",
+    dry_stdout_head: dry.stdout.slice(0, 500),
+    how_to_fix: [
+      "按 dry_stdout_head 修正数据或脚本命令面后，重走 training_prep 段重新生成 train.sh，用同一 run_id 重推",
+      "数据未就绪时先补齐准入（ADMISSION=pass）再发起启动——不要绕过校验直接跑",
+    ],
+  });
+}
+// 批㊶-W F7：方案确认值 → train.sh 生成面逐键透传对账（start 面即拒——awb_r1
+// 首跑 nproc 确认 8 生成 1 被静默丢弃的回归锚）。对账基线＝config-snapshot.confirmed
+// ＞iteration-config training 段；两处皆缺＝无对账对象（存量 run 重跑兼容——账本
+// 闸门仍在 train.sh 内），跳过对账并在结果如实标注 reconcile: "skipped_no_baseline"。
+const confirmedBaseline = confirmedBaselineOf(
+  resolveRunDir(cfg.runsRoot, args.run_id, { canonicalRoots: canonicalRunRootsOf(cfg) }),
+);
+let reconcileSkipped = false;
+let requiredCards = 1;
+let reconcile: ReturnType<typeof reconcileConfirmedWithTrainSh> | null = null;
+if (confirmedBaseline === null) {
+  reconcileSkipped = true;
+} else {
+  reconcile = reconcileConfirmedWithTrainSh(confirmedBaseline, readFileSync(args.train_sh, "utf8"));
+  if (!reconcile.ok) {
+    return ({
+      started: false,
+      error: "train_sh_reconcile_failed",
+      train_sh: args.train_sh,
+      mismatches: reconcile.mismatches,
+      extracted: reconcile.extracted,
+      note: `透传对账失败（确认值与 train.sh 生成面不符——F7 拒绝，不静默换算）：${formatReconcileDiff(reconcile.mismatches)}——重新走 training_prep 生成 train.sh（或修正确认卡）后重推`,
+    });
+  }
+  // 批㊶-W F6 ③：整组判定所需卡数＝train.sh NPROC_PER_NODE ＞ 确认快照 nproc ＞ 1（保守）
+  requiredCards = Math.max(1, Number.parseInt(reconcile.extracted["nproc_per_node"] ?? confirmedBaseline["nproc_per_node"] ?? "1", 10) || 1);
+}
+// 批㊶-K 项 1：GPU 排队编排（确认之后、登记放行之前入队——批㊶-W F6 四合一：整组 nproc 卡
+// 空闲判定＋compute-apps 归属＋快速二次确认；命中→琥珀再确认卡人工放行（真跑守门不变）；
+// 无超时；编排器零启动调用。env ATF_GPU_POLL_MS 可配，缺省 30s）
+const gpuPollMs = gpuQueuePollMsFromEnv(process.env);
+if (gpuPollMs !== null) {
+  // 批㊶-W owner 反馈增补：排队即时反馈——首探即报「需 N 卡、空闲 M」，空闲数变化
+  // 再报（挂 alerts 通报面，聊天可见可决策：等或显式降档），不默默轮询。
+  let lastNotifiedIdle = -1;
+  const windowState = await (cfg.awaitGpuWindow ?? awaitGpuWindow)({
+    pollMs: gpuPollMs,
+    requiredCards,
+    signal: exec.signal as { aborted: boolean } | undefined,
+    onQueueStatus: (status) => {
+      if (status.idle === lastNotifiedIdle) return;
+      lastNotifiedIdle = status.idle;
+      const short = status.idle < status.required
+        ? `空闲不足（${status.required} 卡才能开跑）——等待释放，或在聊天显式降档 nproc 后重走确认卡`
+        : "整组空闲数已满足——复探后开跑";
+      appendNotification(runDir, {
+        level: status.idle < status.required ? "warn" : "info",
+        kind: "gpu_queue",
+        reason: `GPU 排队：需 ${status.required} 卡、现空闲 ${status.idle}（已等待 ${status.waitedText}）——${short}`,
+        since: new Date().toISOString(),
+      });
+    },
+  });
+  if (windowState.kind === "aborted") return approvalDeniedResult("atf_run_training", "cancelled");
+  // 批㊶-Q：训练自动驾驶免琥珀再确认（通报已覆盖放行事实；窗口命中即启动）；
+  // 无人值守档同样不出卡（没有人可问——由 agent 决定启动，放行记录写 agent）
+  if (!autoTierStart && !unattendedLaunch) {
+    const amber = await requestApproval(ctx, exec, "atf_run_training",
+      buildApprovalReason({
+        action: "GPU 窗口命中，启动训练",
+        target: `（GPU ${windowState.snapshot.gpuIndexes.join("、")}，已等待 ${windowState.snapshot.waitedText}；train.sh=${args.train_sh}）`,
+        effect: "占用 GPU 与写训练产物",
+        reversible: "不可自动回滚（产物可人工清理）",
+      }) + `\n${formatCardTable(windowState.snapshot.table)}`);
+    if (!amber.ok) return approvalDeniedResult("atf_run_training", amber.outcome);
+  }
+}
+// 清主端口上的疑似残留占用者，复探仍占用即保留现场停手。同一任务的训练会话在场时不清：
+// 占用者是正在跑的训练，不是残留——清不清由后面的重复启动请示决定（这里现探会话：
+// 端口预检到这里隔着用户看卡与显卡排队，预检时的会话状态可能已经变了）
+if (occupant !== null && !probeSession(sessionBase).present) {
+  const uncleared = await clearPortResidue(port, occupant, "清理后端口仍被占用——保留现场停手，请手动处理");
+  if (uncleared !== null) return (uncleared);
+}
+// tmux 常驻＋tee 日志＋tail 进料。建目录放得早：mkdirForce 是发出去就返回的，紧挨启动才调
+// 的话 tee 可能赶在目录建好之前写日志
+const logPath = join(cfg.logDir, "train-stdout.log");
+mkdirForce(cfg.logDir);
+// 批㊶Q增补三 段1③：生成面审计注释（幂等——生效账本路径写入脚本尾注释，便于事后审计）
+// 批甲-BUILD T3（D4=A）：写失败 fail-open 语义保留，但出启动日志告警（含账本路径与失败原因）
+const ledgerAudit = appendLedgerAuditComment(args.train_sh, process.env);
+if (ledgerAudit.warning !== null) console.error(`[atf-ledger] ${ledgerAudit.warning}`);
+// 段1① 检查器侧同源：旧 tmux 服务端不传播新 env 变量——账本路径显式前缀注入
+// （未设 ATF_APPROVAL_LEDGER 时为空串＝沿 train.sh 内 ${...:-$HOME/...} 缺省式）
+const ledgerPrefix = ledgerEnvPrefixForShell(process.env);
+const { execSync } = await import("node:child_process");
+// 批㊶-P1 S3：同 run_id 双启串行闸（防御纵深）——作用域会话在场＝同 run 已有训练，
+// 经请示卡问用户（确认词 yes 才清旧重启）；拒绝/取消/服务缺失一律不启动（不静默双启）。
+// 探测被命名域拒绝（前缀未设）＝存在性不可判——launch 域存量语义不变（闸不误伤）。
+// 会话名与作用域基名在端口预检处已取（sessionBase／sessionName）。
+let relaunchConfirmed = false;
+const sameTaskSession = probeSession(sessionBase);
+if (sameTaskSession.present) {
+  // 无人值守档：没有人可问——不终止在跑的训练，也不启动，把下一步交回模型
+  if (unattendedLaunch) {
+    return ({
+      started: false,
+      error: "double_launch_not_confirmed",
+      outcome: "unattended_session_present",
+      run_id: args.run_id,
+      tmux: sessionName,
+      note: "无人值守档：同一任务的训练会话已在场，未启动（不终止在跑的训练，也不问人；旧会话原样保留）。改法：① 另起一个任务发起；② 等当前训练结束后重试",
+    });
+  }
+  const gate = await confirmDoubleLaunch(ctx, exec, args.run_id, sessionName, runDir);
+  if (!gate.ok) {
+    return ({
+      started: false,
+      error: "double_launch_not_confirmed",
+      outcome: gate.outcome,
+      run_id: args.run_id,
+      tmux: sessionName,
+      note: gate.note,
+    });
+  }
+  relaunchConfirmed = true;
+}
+// 清旧会话：用户在重复启动请示里同意了清理重启；或会话存在性不可判（命名域拒绝）时，
+// 沿存量做法先杀同名会话，免得 new-session 撞重名
+if (relaunchConfirmed || sameTaskSession.refused !== null) {
+  try { execSync(tmuxCommand(`kill-session -t ${sessionName} 2>/dev/null`)); } catch { /* 无旧会话 */ }
+}
+// 旧会话是经重复启动请示同意后清掉的：它里面的训练占着的主端口要确认真的让出来了——
+// 还占着就是脱离会话的残留，按残留清；清不掉不启动
+if (relaunchConfirmed) {
+  const residue = await probePortOccupant(port);
+  if (residue !== null) {
+    const uncleared = await clearPortResidue(port, residue, "旧会话已清理，但主端口仍被占用——训练未启动、未登记放行记录，请手动处理后重试");
+    if (uncleared !== null) return (uncleared);
+  }
+}
+// 登记放行记录（确认之后、启动紧前面——对账、排队、双启闸、清端口任何一道拒绝都不在账本里
+// 留下放行记录）。内核训练脚本的放行闸查的就是这本账。「谁决定的」只取确认环节的结果，
+// 模型传不进来。清旧会话排在它前面（用户已在请示里同意清理），所以放行写不成时旧会话
+// 已经清了、新的没起来。
+const release = await recordTrainingRelease({
+  runDir, trainShAbs: args.train_sh, kernelDir: cfg.kernelDir, decidedBy: launchConfirm.decidedBy, env: process.env,
+});
+if (!release.ok) {
+  return ({
+    started: false,
+    error: release.reason,
+    run_id: args.run_id,
+    train_sh: args.train_sh,
+    note: `放行记录未写成，训练未启动——${release.message}`,
+    ...("manifest_sha256" in release ? { manifest_sha256: release.manifest_sha256, config_sha256: release.config_sha256 } : {}),
+    ...("exit_code" in release ? { exit_code: release.exit_code, stderr_tail: release.stderr_tail } : {}),
+    how_to_fix: releaseFailureFixesOf(release.reason),
+  });
+}
+// 首次放行时间（launch-kpi.json 的 first_launch_at——首写固定，重复启动不覆盖；写失败不阻塞启动）
+recordFirstLaunchAt(runDir, new Date().toISOString());
+// 批㊶-E-H 项 7a（P28）：启动轮转——旧 train-stdout.log 归档为带启动时间戳副本，
+// 当前日志只含本次尝试（tee -a 在新文件上追加；历史保留可追溯）。紧挨着启动做：
+// 在此之前任何一道拒绝（重复启动请示未通过等）都不能动在跑训练的日志
+const rotated = rotateTrainLog(logPath);
+// D50：spawn 面两件——started.at（completion.started 数据源）＋tmux 尾声真退出码捕获
+// （tee 管道下 $?＝tee 的；PIPESTATUS[0] 才是 train.sh 的）→ training/exit.code
+// （同步环 completion.json 的权威 exit_code 源；`\$` 经外层 sh 转义直达 tmux 内层 bash）。
+const launchedAt = new Date().toISOString();
+// 同任务失败后重跑时清理上一次尝试残留的 exit.code，避免看门表与状态查询误读旧退出码
+const prevExitCodePath = join(runDir, "training", "exit.code");
+if (existsSync(prevExitCodePath)) {
+  try {
+    rmSync(prevExitCodePath, { force: true });
+  } catch (err) {
+    console.warn(`[atf_run_training] 清理旧 exit.code 失败（${prevExitCodePath}）: ${String(err)}`);
+  }
+}
+writeTrainingStartedAt(runDir, launchedAt);
+let trainShRawForFacts = "";
+try { trainShRawForFacts = readFileSync(args.train_sh, "utf8"); } catch { /* 启动脚本在前面已核，读失败按空串 */ }
+writeTrainingLaunchFacts(runDir, {
+  schema_version: "TrainingLaunchFacts/v1",
+  run_id: args.run_id,
+  launched_at: launchedAt,
+  session_name: sessionName,
+  session_id: sessionIdOf(exec) ?? null,
+  log_dir: cfg.logDir,
+  train_sh: args.train_sh,
+  visible_devices: extractVisibleDevices(trainShRawForFacts),
+  master_port: port,
+});
+const exitCodeFile = join(runDir, "training", "exit.code").replaceAll("'", "'\\''");
+execSync(tmuxCommand(`new-session -d -s ${sessionName} "${ledgerPrefix}bash ${args.train_sh} 2>&1 | tee -a ${logPath}; ec=\\\${PIPESTATUS[0]}; printf %s \\\$ec > '${exitCodeFile}'"`));
+// 批㊶Q增补三 段2：启动探活（窗口内 tail train-stdout——终止特征/进程退出 → started:false
+// ＋exit＋stderr 摘要；SHA/ADMISSION 进料确认＋进程存活 → started:true；窗口耗尽仍存活
+// → started:true 但 note 如实标注未见进料。终结 started:true 假成功——cr_r2 三连败实锚）。
+const probe = await probeTrainingStartup({
+  logPath,
+  // 批㊶-ISO E1：探测被命名域拒绝（前缀未设）＝tmux 判据不可用——不以 tmux 判死
+  // （交由终止特征与窗口判；避免对自启会话误报「会话消失」），在场/缺席仍如实二态
+  sessionAlive: () => {
+    const p = probeSession(sessionBase);
+    return p.present || p.refused !== null;
+  },
+});
+if (probe.outcome === "dead") {
+  // D50：启动失败也落训练完成事实（status=failed——不伪装完成；exit.code 尾声件
+  // 优先（放行闸 78 等真实退出码），缺席回落探活面推断值；首写者胜/重训覆写同语义）
+  writeTrainingCompletion(runDir, {
+    status: "failed",
+    exit_code: readTrainingExitCode(runDir) ?? probe.exitCode ?? null,
+    checkpoint: latestCheckpointOf(runDir),
+    started: readTrainingStartedAt(runDir),
+    finished: new Date().toISOString(),
+  });
+  // 批次 R H1-3：内核错误码人话回流（提前接线——内核 v0.7.24b0 未发版，当前无真实
+  // 来源；发版后日志尾命中即转人话）。gpu_capacity_insufficient 附每卡 free 表
+  //（nvidia-smi 机器事实）；建议但不自动降档（降档是用户决策）。未命中＝既有 note。
+  let startupNote = probe.exitCode === 78
+    ? "启动探活：放行记录闸失败（exit 78——训练脚本查的账本里没有本配置的放行记录）。放行记录已由本次启动在确认之后登记；退出码 78 说明登记的账本与训练脚本查的账本不是同一本——核对 launch_manifest.json 里的 approval_ledger 与环境变量 ATF_APPROVAL_LEDGER 后重推"
+    : "启动探活发现终止特征——训练未启动成功；按 log_tail 摘要处理后重推";
+  // D77：内核四码命中只转人话 note——完整码不进模型可见返回体（对账面＝观测账）。
+  const kernelFaceHit = scanKernelErrorFace([probe.tail]);
+  if (kernelFaceHit !== null) {
+    const gpuRows = kernelFaceHit.code.startsWith("gpu_capacity_insufficient") ? await gpuFreeRowsForErrorFace() : undefined;
+    startupNote = humanizeKernelError(kernelFaceHit.code, { gpuFreeRows: gpuRows }) ?? startupNote;
+  }
+  let logErrorSection: Record<string, unknown> | null = null;
+  try {
+    if (existsSync(logPath)) {
+      const fullLog = readFileSync(logPath, "utf8");
+      // wholeLimitBytes=0 强制提取报错段，避免短崩溃日志走 whole 模式导致报错段为空
+      const excerpt = excerptTrainingLog(fullLog, { wholeLimitBytes: 0 });
+      if (excerpt.mode === "excerpt" && excerpt.error_section !== undefined) {
+        logErrorSection = excerpt.error_section as unknown as Record<string, unknown>;
+      }
+    }
+  } catch {
+    logErrorSection = null;
+  }
+  return ({
+    started: false,
+    error: "startup_failed",
+    reason: probe.reason ?? "终止特征",
+    exit_code: probe.exitCode ?? null,
+    run_id: args.run_id,
+    train_sh: args.train_sh,
+    log_tail: probe.tail.slice(-800),
+    log_error_section: logErrorSection,
+    diagnose_hint: "用 atf_run_training 的 action=diagnose 取失败诊断材料（完整日志、启动命令、参数）",
+    note: startupNote,
+  });
+}
+startLossIngest(logPath, join(runDir, "training", "loss-series.json"));
+// A3：启动放行后 progress 初帧（round=0）——无 loss-series 的启动早期，训练活跃
+// 判定（trainingActiveLive）有确定性信号源（progress fresh 窗口）；total_rounds 仅在
+// num_train_epochs 确定性可得时写（iteration-config 单源——缺源不造数）。既有的
+// status 写方仍是唯一进度推进源，初帧只占启动态（不引入第二状态源）。
+const startEpochs = readNumTrainEpochs(runDir);
+writeProgress(runDir, { round: 0, ...(startEpochs !== null ? { total_rounds: startEpochs } : {}), updated_at: new Date().toISOString() });
+// 批㊶-M M-3 段事实轨：训练启动确认后登记（training 段——探活 dead 不登记）
+appendSegmentFact(runDir, "training", "atf_run_training");
+// 批㊶-N N-5：会话绑定
+const sessionIdStart = sessionIdOf(exec);
+if (sessionIdStart !== undefined) appendBinding(runDir, sessionIdStart);
+// 批B1：会话账本绑定（source=created——新建实验即绑定，无需二次选择；fail-open）
+if (sessionIdStart !== undefined) {
+  bindSessionRun(resolveBindingsHome(process.env), sessionIdStart, {
+    runId: args.run_id,
+    workspace: workspaceOfRunDir(cfg.runsRoot, runDir),
+    source: "created",
+  });
+}
+// 批㊶-TRAIN-OBS-FIX2 T1：内核侧会话绑定（run 产生成功路径——宿主链对齐
+// runner.ts:391-395 形态；fail-open 沿 appendBinding 语义——闭包内已兜底，
+// 消费点再兜一道，任何注入形态都不阻塞启动主流程）
+try { if (cfg.bindRun !== undefined) await cfg.bindRun(args.run_id); } catch { /* fail-open */ }
+// 批㊶-S1 门2修复：围栏可写根随 run 切换更新（与 confirmFace 同 helper 语义）
+process.env["ATF_BASH_RUN_WORKSPACE"] = runDir;
+const feedNote = probe.outcome === "feed_ok"
+  ? "探活已确认进料（SHA=pass/ADMISSION=pass 且进程存活）"
+  : `探活窗口（${String(resolveStartupProbeMs(process.env))}ms）内未见进料行但进程存活（llamafactory 启动中）——status 跟进确认`;
+
+// 探测被命名域拒绝（refused !== null）时会话存亡未知，按活着处理：宁可不叫也不误报失败
+registerCompletionWake(runDir, exec, 60_000, 150, () => {
+  const p = probeSession(sessionBase);
+  return p.present || p.refused !== null;
+});
+return ({
+  started: true,
+  tmux: sessionName,
+  run_id: args.run_id,
+  log: logPath,
+  release: { result: release.result, decided_by: launchConfirm.decidedBy, ledger: release.ledger },
+  reconcile: reconcileSkipped ? "skipped_no_baseline" : "ok",
+  probe: { outcome: probe.outcome, feed_seen: probe.feedSeen },
+  ...(autoTierStart ? { auto: true, tier: ATF_TRAINING_PRESET } : {}),
+  ...(rotated !== null ? { previous_log: rotated } : {}),
+  note: `训练已启动（${unattendedLaunch ? "无人值守档：由 agent 决定启动" : autoTierStart ? "全自动档·确认卡已确认" : "确认卡已确认"}；${feedNote}）`
+    + `——放行记录：${release.result === "already_recorded" ? "同一配置已有记录，沿用既有（未新增行）" : "已新登记"}，决定方：${LAUNCH_DECIDER_TEXT[launchConfirm.decidedBy]}；status 查询进度与 ckpt；完成回报 ckpt 路径`,
+});
+  })();
+  return { receipt, cardShown, ...(cardAnswer !== undefined ? { cardAnswer } : {}) };
+};
+
+/** atf_run_training（action: status/diagnose）——训练状态查询与失败诊断（启动退役：训练启动走按段推进的 training_run 段——P-修9）。
  *  B3 起带终态回流（D5）。 */
 export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg: TrainingToolsConfig): ReturnType<typeof defineTool> =>
   instrumentTrainOutcome(defineTool({
     name: "atf_run_training",
     description:
-      "启动训练（在本工具的确认卡上确认后，由本工具登记放行记录并启动；启动件 train.sh 由训练准备那一步的装配产出，不论几类单据）：action=start 校验 train.sh（DRY_RUN 过）→prelaunch 报告在场检查（prepare SKILL.md:84 确认制——缺失拒绝）→base_model.path 本地复核（防线③——家族名/HF id 一律拒）→端口预检→确认卡确认→登记放行记录→tmux 会话常驻执行＋stdout tail 进料监控（loss-series）；action=status 查询运行状态并返回八段任务卡（chat 流可见的 checklist——训练推进期请周期调用 status，把最新任务卡呈现给用户）。异常即停即报，不静默重试。" +
+      "训练状态与诊断：action=status 查询运行状态并返回八段任务卡（chat 流可见的 checklist——训练推进期请周期调用 status，把最新任务卡呈现给用户）；action=diagnose 只读取失败诊断材料（日志、启动命令、参数、显卡——只读，不改现场）。训练的启动不在本工具——经按段推进 atf_pipeline_stage 的 training_run 段（启动件校验、确认卡、放行登记与 tmux 启动都在段内）。异常即停即报，不静默重试。" +
       (cfg.models !== undefined
         ? `本机可用模型清单（ATF_MODEL_ROOT=${cfg.models.root}）：${cfg.models.names.length > 0 ? cfg.models.names.join("、") : "（空）"}——iteration-config 的 base_model.path 必须是这些本地目录的绝对路径，禁止填 HF 家族名/仓库 id（如 qwen3_vl）。`
         : ""),
     parameters: {
-      action: { type: "string", required: true, enum: ["start", "status", "diagnose"], description: "start=放行后启动训练；status=查询状态与 ckpt；diagnose=只读取失败诊断材料（日志、启动命令、参数、显卡）" },
-      train_sh: { type: "string", description: "start 必填：train.sh 绝对路径（须已通过 DRY_RUN 校验）；status 与 diagnose 不需要" },
-      run_id: { type: "string", required: true, description: "新实验标识；创建成功后自动绑定本会话（监控数据/ckpt 归属）" },
-      prelaunch_report: { type: "string", description: "build_prelaunch_report.py 产物路径（缺省自动扫 train.sh 同目录 prelaunch*——两处皆无即拒绝启动）" },
+      action: { type: "string", required: true, enum: ["status", "diagnose"], description: "status=查询状态与 ckpt；diagnose=只读取失败诊断材料（日志、启动命令、参数、显卡）" },
+      train_sh: { type: "string", description: "状态查询不读；诊断可选：train.sh 绝对路径（缺省按 launch 记录与 run 目录内 launch/train.sh 解析）——启动件由按段推进的训练启动段承接" },
+      run_id: { type: "string", required: true, description: "实验标识（新实验标识——run 目录由训练准备段创建）；状态查询后自动绑定本会话（监控数据/ckpt 归属）" },
+      prelaunch_report: { type: "string", description: "状态查询与诊断不读——按段推进的训练启动段在用（报告由训练准备段产出，落 launch/prelaunch-report.md）" },
       log_range: { type: "string", description: 'diagnose 可选：按行区间再取日志，形态 "起行-止行"，行号从 1 起' },
       log_grep: { type: "string", description: "diagnose 可选：按关键词再取日志里命中的行，字面匹配" },
       log_bytes: { type: "number", description: "diagnose 可选：尾部字节数，缺省 8192，封顶 65536" },
@@ -1630,7 +2186,7 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
             field_config: readiness.field_config,
             split_manifest: readiness.split_manifest,
             note: readiness.training_done
-              ? "训练段产物在位——评估衔接参数（run_id/adapter_path 取上方实锚候选）已可直接用于 atf_evaluate start"
+              ? "训练段产物在位——评估衔接参数（run_id/adapter_path 取上方实锚候选）可直接用于按段推进的 checkpoint_eval 段"
               : "训练段产物未齐（无含 adapter 的 checkpoint）——无评估衔接事实",
           },
         });
@@ -1643,7 +2199,7 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
             action: "diagnose",
             run_id: args.run_id,
             started: false,
-            note: "这个任务还没起过训练。改法：① 先走训练准备（带装配）生成启动件，再用 action=start 启动；② 确认 run_id 是否正确",
+            note: "这个任务还没起过训练。改法：① 先走训练准备（带装配）生成启动件，再调按段推进的 training_run 段启动；② 确认 run_id 是否正确",
           });
         }
         const launchFacts = readTrainingLaunchFacts(runDir);
@@ -1806,431 +2362,10 @@ export const buildRunTrainingTool = (ctx: { get(service: string): unknown }, cfg
           },
         });
       }
-      // —— start：路径校验 → 启动前报告在场 → 训练配置在场 → 模型复核 → 端口预检 → 启动确认卡 → DRY_RUN 校验
-      //    → 方案确认值对账 → 显卡排队 → 双启请示 → 登记放行记录 → 启动 ——
-      // 路径校验（审批前四项检查之首）：train_sh 必须绝对路径，且位于 run 树（runsRoot）或本
-      // run 目录内（run_tree_escape）；相对路径一律拒（cwd 不可依赖）。确认前不执行模型指定的脚本。
-      if (typeof args.train_sh !== "string" || args.train_sh.trim() === "") {
-        return asToolValue({
-          started: false,
-          error: "train_sh_missing",
-          note: "启动训练缺启动脚本路径。改法：① 用训练准备那一步装配产出的 launch/train.sh 的绝对路径重推；② 重新走 training_prep 段（带装配）生成 train.sh 再用回执里的绝对路径重推",
-        });
-      }
-      if (!isAbsolute(args.train_sh)) {
-        return asToolValue({
-          started: false, error: "run_tree_escape", train_sh: args.train_sh,
-          note: `train_sh 是相对路径——拒绝执行（训练脚本必须用绝对路径且位于 run 树 ${resolve(cfg.runsRoot)} 或本 run 目录内）。改法：① 重新走 training_prep 段生成 train.sh，用回执里的绝对路径重推；② 若脚本已在 run 树内，把路径补成绝对路径后重推。`,
-        });
-      }
-      // 启动件、runsRoot、runDir 三者统一按符号链接解析后的真实路径判树内——字面路径在
-      // 树内、真身在树外的链接不放行（审批卡上显示的是链接路径，用户看不出它指向别处）；
-      // 树根不同一归一会把经链接挂载的现场（如 /data/sam/atf-walkthrough → /data/atf/datasets/…）
-      // 误判成越界。落盘前（或权限不可达）＝按字面路径判，后续 prelaunch/DRY_RUN 校验链照旧拦截。
-      const realIfPresent = (path: string): string => {
-        try {
-          return realpathSync(path);
-        } catch {
-          return resolve(path);
-        }
-      };
-      const trainShAbs = realIfPresent(args.train_sh);
-      const inBounds = (rel: string): boolean => rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
-      if (!inBounds(relative(realIfPresent(cfg.runsRoot), trainShAbs)) && !inBounds(relative(realIfPresent(runDir), trainShAbs))) {
-        return asToolValue({
-          started: false, error: "run_tree_escape", train_sh: args.train_sh,
-          note: `train_sh 在 run 树（${resolve(cfg.runsRoot)}）与本 run 目录（${runDir}）之外——拒绝执行（审批前不碰模型指定的脚本）。改法：① 把脚本挪进本 run 目录（launch/train.sh）后用绝对路径重推；② 重新走 training_prep 段生成 train.sh 再重推。`,
-        });
-      }
-      // prelaunch 报告在场检查（批㉕B 段4——prepare SKILL.md:84「报告未生成视为训练放行准入未闭合」）
-      const prelaunch = args.prelaunch_report ?? findPrelaunchReport(dirname(args.train_sh));
-      if (prelaunch === null) {
-        return asToolValue({ started: false, error: "prelaunch_report_missing", train_sh: args.train_sh, note: "授权启动前必须产出 build_prelaunch_report.py 报告（prepare SKILL.md:84——报告未生成视为训练放行准入未闭合）" });
-      }
-      // 训练配置在场检查（确认之前——没有训练配置的启动到不了登记放行那一步，不让用户
-      // 白确认一遍；登记函数内部仍自己再查一次）
-      if (!iterationConfigCandidates(runDir).some((candidate) => existsSync(candidate))) {
-        return asToolValue({
-          started: false,
-          error: "iteration_config_missing",
-          run_id: args.run_id,
-          train_sh: args.train_sh,
-          note: "没找到训练配置（config/iteration-config/iteration-config.json 与存量 prep/iteration-config 两处候选路径均不在）——训练未启动，未登记放行记录",
-          how_to_fix: [
-            "重走训练准备段（带装配）生成训练配置与启动件后重推",
-            "核对任务目录（run_id 是否指向本次训练的任务）",
-          ],
-        });
-      }
-      // 批㊶R前置 防线③（start 面复核——纵深防御：内核旧版 skills 残留于某实例时仍拦截）：
-      // 读 iteration-config 的 base_model.path 本地复核；失败秒拒＋本机可用模型清单回流
-      // （payload 纯增量＝补登不 bump；不进审批、不进 tmux、不产任何训练进程）
-      const startRunDir = resolveRunDir(cfg.runsRoot, args.run_id, { canonicalRoots: canonicalRunRootsOf(cfg) });
-      const modelCheck = checkStartModelPath(startRunDir, process.env);
-      if (!modelCheck.ok) {
-        return asToolValue({
-          started: false,
-          error: "model_path_missing",
-          reason: modelCheck.reason,
-          model_path: modelCheck.path ?? null,
-          models: modelCheck.models,
-          models_root: modelCheck.root,
-          train_sh: args.train_sh,
-          run_id: args.run_id,
-          note: `start 面复核拒绝：iteration-config 的 base_model.path（${modelCheck.path ?? "缺席"}）${modelCheck.reasonText}——不进训练进程。本机可用模型（${modelCheck.root}）：${modelCheck.models.length > 0 ? modelCheck.models.join("、") : "（清单为空）"}；请改用本地绝对路径后重推`,
-        });
-      }
-      // 端口预检：占用即根因上卡面；非训练进程占用 fail-closed 不自动清理。
-      // 占用者是不是残留，取决于同一任务有没有训练会话在场——在场时端口多半是被正在跑的
-      // 训练占着：卡面如实说，清不清留给后面的重复启动请示
-      const port = extractMasterPort(readFileSync(args.train_sh, "utf8"));
-      const occupant = await probePortOccupant(port);
-      if (occupant !== null && !occupant.residueLike) {
-        return asToolValue({ started: false, error: "port_occupied_non_residue", port, occupant, note: formatPortConflictNote(port, occupant) });
-      }
-      // 批㊶-P1 S1：会话名走作用域基名＋命名域单源（launch 域不受 fail-closed 限制——pre-kill
-      // 与 new-session 同目标名，天然不跨域）；命令构造走 tmuxCommand（D2① 测试 socket 注入点同源）。
-      const sessionBase = trainingSessionBase(args.run_id);
-      const sessionName = resolveLaunchSessionName(sessionBase);
-      const conflictNote = occupant !== null ? `\n${formatPortConflictNote(port, occupant, probeSession(sessionBase).present)}` : "";
-      // 训练自动驾驶（Agent 预设 = atf-training **且** 权限档 = danger-full-access）下，
-      // 方案确认与段卡免逐段确认，显卡窗口命中后的再确认也免；启动确认卡不看预设——
-      // 有人值守的两个档永远保留人工确认，由确认卡承载（真实 GPU 代价操作一次人工确认，
-      // 产品纪律；atf_run_training 不进 chainTools）；无人值守档（全自动预设＋完全权限）
-      // 不出卡，由 agent 决定并记账，放行记录写 agent。ADR-07 内核侧账本闸门不变
-      // （train.sh 内放行记录校验原样保留，无记录 exit 78）。
-      const launchConfirm = await confirmTrainingLaunch(ctx, exec, {
-        runId: args.run_id, runDir, trainSh: args.train_sh, conflictNote,
-      });
-      if (!launchConfirm.ok) {
-        return asToolValue({
-          started: false,
-          error: "launch_not_confirmed",
-          outcome: launchConfirm.outcome,
-          run_id: args.run_id,
-          train_sh: args.train_sh,
-          note: launchConfirm.note,
-        });
-      }
-      const autoTierStart = isTrainingAutopilot(ctx, exec);
-      // 无人值守档（确认环节按 permissionTierOf 判定——只有该档由 agent 决定）
-      const unattendedLaunch = launchConfirm.decidedBy === "agent";
-      // DRY_RUN 校验（带 DRY_RUN=1 的一遍）——owner 2026-11-24 裁定：审批前不执行模型指定
-      // 的脚本（如今由确认卡承载）；校验在确认通过之后、启动紧前面，不过＝不启动＋指路
-      // （不写任何启动产物）。
-      const dryTrainSh = args.train_sh;
-      const dry = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
-        const dryEnv = { ...process.env, DRY_RUN: "1" } as Record<string, string>;
-        execFile("bash", [dryTrainSh], { timeout: 60_000, env: dryEnv, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
-          const raw = error === null ? 0 : (error as NodeJS.ErrnoException & { code?: number | string }).code;
-          resolve({ code: typeof raw === "number" ? raw : null, stdout: String(stdout) });
-        });
-      });
-      if (dry.code !== 0 || !dry.stdout.includes("ADMISSION=pass")) {
-        return asToolValue({
-          started: false,
-          error: "dry_run_check_failed",
-          reason: "确认已通过，但 DRY_RUN 校验未通过（数据准入/命令面校验失败）——训练未启动，未写入任何启动产物",
-          dry_stdout_head: dry.stdout.slice(0, 500),
-          how_to_fix: [
-            "按 dry_stdout_head 修正数据或脚本命令面后，重走 training_prep 段重新生成 train.sh，用同一 run_id 重推",
-            "数据未就绪时先补齐准入（ADMISSION=pass）再发起启动——不要绕过校验直接跑",
-          ],
-        });
-      }
-      // 批㊶-W F7：方案确认值 → train.sh 生成面逐键透传对账（start 面即拒——awb_r1
-      // 首跑 nproc 确认 8 生成 1 被静默丢弃的回归锚）。对账基线＝config-snapshot.confirmed
-      // ＞iteration-config training 段；两处皆缺＝无对账对象（存量 run 重跑兼容——账本
-      // 闸门仍在 train.sh 内），跳过对账并在结果如实标注 reconcile: "skipped_no_baseline"。
-      const confirmedBaseline = confirmedBaselineOf(
-        resolveRunDir(cfg.runsRoot, args.run_id, { canonicalRoots: canonicalRunRootsOf(cfg) }),
-      );
-      let reconcileSkipped = false;
-      let requiredCards = 1;
-      let reconcile: ReturnType<typeof reconcileConfirmedWithTrainSh> | null = null;
-      if (confirmedBaseline === null) {
-        reconcileSkipped = true;
-      } else {
-        reconcile = reconcileConfirmedWithTrainSh(confirmedBaseline, readFileSync(args.train_sh, "utf8"));
-        if (!reconcile.ok) {
-          return asToolValue({
-            started: false,
-            error: "train_sh_reconcile_failed",
-            train_sh: args.train_sh,
-            mismatches: reconcile.mismatches,
-            extracted: reconcile.extracted,
-            note: `透传对账失败（确认值与 train.sh 生成面不符——F7 拒绝，不静默换算）：${formatReconcileDiff(reconcile.mismatches)}——重新走 training_prep 生成 train.sh（或修正确认卡）后重推`,
-          });
-        }
-        // 批㊶-W F6 ③：整组判定所需卡数＝train.sh NPROC_PER_NODE ＞ 确认快照 nproc ＞ 1（保守）
-        requiredCards = Math.max(1, Number.parseInt(reconcile.extracted["nproc_per_node"] ?? confirmedBaseline["nproc_per_node"] ?? "1", 10) || 1);
-      }
-      // 批㊶-K 项 1：GPU 排队编排（确认之后、登记放行之前入队——批㊶-W F6 四合一：整组 nproc 卡
-      // 空闲判定＋compute-apps 归属＋快速二次确认；命中→琥珀再确认卡人工放行（真跑守门不变）；
-      // 无超时；编排器零启动调用。env ATF_GPU_POLL_MS 可配，缺省 30s）
-      const gpuPollMs = gpuQueuePollMsFromEnv(process.env);
-      if (gpuPollMs !== null) {
-        // 批㊶-W owner 反馈增补：排队即时反馈——首探即报「需 N 卡、空闲 M」，空闲数变化
-        // 再报（挂 alerts 通报面，聊天可见可决策：等或显式降档），不默默轮询。
-        let lastNotifiedIdle = -1;
-        const windowState = await (cfg.awaitGpuWindow ?? awaitGpuWindow)({
-          pollMs: gpuPollMs,
-          requiredCards,
-          signal: exec.signal as { aborted: boolean } | undefined,
-          onQueueStatus: (status) => {
-            if (status.idle === lastNotifiedIdle) return;
-            lastNotifiedIdle = status.idle;
-            const short = status.idle < status.required
-              ? `空闲不足（${status.required} 卡才能开跑）——等待释放，或在聊天显式降档 nproc 后重走确认卡`
-              : "整组空闲数已满足——复探后开跑";
-            appendNotification(runDir, {
-              level: status.idle < status.required ? "warn" : "info",
-              kind: "gpu_queue",
-              reason: `GPU 排队：需 ${status.required} 卡、现空闲 ${status.idle}（已等待 ${status.waitedText}）——${short}`,
-              since: new Date().toISOString(),
-            });
-          },
-        });
-        if (windowState.kind === "aborted") return approvalDeniedResult("atf_run_training", "cancelled");
-        // 批㊶-Q：训练自动驾驶免琥珀再确认（通报已覆盖放行事实；窗口命中即启动）；
-        // 无人值守档同样不出卡（没有人可问——由 agent 决定启动，放行记录写 agent）
-        if (!autoTierStart && !unattendedLaunch) {
-          const amber = await requestApproval(ctx, exec, "atf_run_training",
-            buildApprovalReason({
-              action: "GPU 窗口命中，启动训练",
-              target: `（GPU ${windowState.snapshot.gpuIndexes.join("、")}，已等待 ${windowState.snapshot.waitedText}；train.sh=${args.train_sh}）`,
-              effect: "占用 GPU 与写训练产物",
-              reversible: "不可自动回滚（产物可人工清理）",
-            }) + `\n${formatCardTable(windowState.snapshot.table)}`);
-          if (!amber.ok) return approvalDeniedResult("atf_run_training", amber.outcome);
-        }
-      }
-      // 清主端口上的疑似残留占用者，复探仍占用即保留现场停手。同一任务的训练会话在场时不清：
-      // 占用者是正在跑的训练，不是残留——清不清由后面的重复启动请示决定（这里现探会话：
-      // 端口预检到这里隔着用户看卡与显卡排队，预检时的会话状态可能已经变了）
-      if (occupant !== null && !probeSession(sessionBase).present) {
-        const uncleared = await clearPortResidue(port, occupant, "清理后端口仍被占用——保留现场停手，请手动处理");
-        if (uncleared !== null) return asToolValue(uncleared);
-      }
-      // tmux 常驻＋tee 日志＋tail 进料。建目录放得早：mkdirForce 是发出去就返回的，紧挨启动才调
-      // 的话 tee 可能赶在目录建好之前写日志
-      const logPath = join(cfg.logDir, "train-stdout.log");
-      mkdirForce(cfg.logDir);
-      // 批㊶Q增补三 段1③：生成面审计注释（幂等——生效账本路径写入脚本尾注释，便于事后审计）
-      // 批甲-BUILD T3（D4=A）：写失败 fail-open 语义保留，但出启动日志告警（含账本路径与失败原因）
-      const ledgerAudit = appendLedgerAuditComment(args.train_sh, process.env);
-      if (ledgerAudit.warning !== null) console.error(`[atf-ledger] ${ledgerAudit.warning}`);
-      // 段1① 检查器侧同源：旧 tmux 服务端不传播新 env 变量——账本路径显式前缀注入
-      // （未设 ATF_APPROVAL_LEDGER 时为空串＝沿 train.sh 内 ${...:-$HOME/...} 缺省式）
-      const ledgerPrefix = ledgerEnvPrefixForShell(process.env);
-      const { execSync } = await import("node:child_process");
-      // 批㊶-P1 S3：同 run_id 双启串行闸（防御纵深）——作用域会话在场＝同 run 已有训练，
-      // 经请示卡问用户（确认词 yes 才清旧重启）；拒绝/取消/服务缺失一律不启动（不静默双启）。
-      // 探测被命名域拒绝（前缀未设）＝存在性不可判——launch 域存量语义不变（闸不误伤）。
-      // 会话名与作用域基名在端口预检处已取（sessionBase／sessionName）。
-      let relaunchConfirmed = false;
-      const sameTaskSession = probeSession(sessionBase);
-      if (sameTaskSession.present) {
-        // 无人值守档：没有人可问——不终止在跑的训练，也不启动，把下一步交回模型
-        if (unattendedLaunch) {
-          return asToolValue({
-            started: false,
-            error: "double_launch_not_confirmed",
-            outcome: "unattended_session_present",
-            run_id: args.run_id,
-            tmux: sessionName,
-            note: "无人值守档：同一任务的训练会话已在场，未启动（不终止在跑的训练，也不问人；旧会话原样保留）。改法：① 另起一个任务发起；② 等当前训练结束后重试",
-          });
-        }
-        const gate = await confirmDoubleLaunch(ctx, exec, args.run_id, sessionName, runDir);
-        if (!gate.ok) {
-          return asToolValue({
-            started: false,
-            error: "double_launch_not_confirmed",
-            outcome: gate.outcome,
-            run_id: args.run_id,
-            tmux: sessionName,
-            note: gate.note,
-          });
-        }
-        relaunchConfirmed = true;
-      }
-      // 清旧会话：用户在重复启动请示里同意了清理重启；或会话存在性不可判（命名域拒绝）时，
-      // 沿存量做法先杀同名会话，免得 new-session 撞重名
-      if (relaunchConfirmed || sameTaskSession.refused !== null) {
-        try { execSync(tmuxCommand(`kill-session -t ${sessionName} 2>/dev/null`)); } catch { /* 无旧会话 */ }
-      }
-      // 旧会话是经重复启动请示同意后清掉的：它里面的训练占着的主端口要确认真的让出来了——
-      // 还占着就是脱离会话的残留，按残留清；清不掉不启动
-      if (relaunchConfirmed) {
-        const residue = await probePortOccupant(port);
-        if (residue !== null) {
-          const uncleared = await clearPortResidue(port, residue, "旧会话已清理，但主端口仍被占用——训练未启动、未登记放行记录，请手动处理后重试");
-          if (uncleared !== null) return asToolValue(uncleared);
-        }
-      }
-      // 登记放行记录（确认之后、启动紧前面——对账、排队、双启闸、清端口任何一道拒绝都不在账本里
-      // 留下放行记录）。内核训练脚本的放行闸查的就是这本账。「谁决定的」只取确认环节的结果，
-      // 模型传不进来。清旧会话排在它前面（用户已在请示里同意清理），所以放行写不成时旧会话
-      // 已经清了、新的没起来。
-      const release = await recordTrainingRelease({
-        runDir, trainShAbs: args.train_sh, kernelDir: cfg.kernelDir, decidedBy: launchConfirm.decidedBy, env: process.env,
-      });
-      if (!release.ok) {
-        return asToolValue({
-          started: false,
-          error: release.reason,
-          run_id: args.run_id,
-          train_sh: args.train_sh,
-          note: `放行记录未写成，训练未启动——${release.message}`,
-          ...("manifest_sha256" in release ? { manifest_sha256: release.manifest_sha256, config_sha256: release.config_sha256 } : {}),
-          ...("exit_code" in release ? { exit_code: release.exit_code, stderr_tail: release.stderr_tail } : {}),
-          how_to_fix: releaseFailureFixesOf(release.reason),
-        });
-      }
-      // 首次放行时间（launch-kpi.json 的 first_launch_at——首写固定，重复启动不覆盖；写失败不阻塞启动）
-      recordFirstLaunchAt(runDir, new Date().toISOString());
-      // 批㊶-E-H 项 7a（P28）：启动轮转——旧 train-stdout.log 归档为带启动时间戳副本，
-      // 当前日志只含本次尝试（tee -a 在新文件上追加；历史保留可追溯）。紧挨着启动做：
-      // 在此之前任何一道拒绝（重复启动请示未通过等）都不能动在跑训练的日志
-      const rotated = rotateTrainLog(logPath);
-      // D50：spawn 面两件——started.at（completion.started 数据源）＋tmux 尾声真退出码捕获
-      // （tee 管道下 $?＝tee 的；PIPESTATUS[0] 才是 train.sh 的）→ training/exit.code
-      // （同步环 completion.json 的权威 exit_code 源；`\$` 经外层 sh 转义直达 tmux 内层 bash）。
-      const launchedAt = new Date().toISOString();
-      // 同任务失败后重跑时清理上一次尝试残留的 exit.code，避免看门表与状态查询误读旧退出码
-      const prevExitCodePath = join(runDir, "training", "exit.code");
-      if (existsSync(prevExitCodePath)) {
-        try {
-          rmSync(prevExitCodePath, { force: true });
-        } catch (err) {
-          console.warn(`[atf_run_training] 清理旧 exit.code 失败（${prevExitCodePath}）: ${String(err)}`);
-        }
-      }
-      writeTrainingStartedAt(runDir, launchedAt);
-      let trainShRawForFacts = "";
-      try { trainShRawForFacts = readFileSync(args.train_sh, "utf8"); } catch { /* 启动脚本在前面已核，读失败按空串 */ }
-      writeTrainingLaunchFacts(runDir, {
-        schema_version: "TrainingLaunchFacts/v1",
-        run_id: args.run_id,
-        launched_at: launchedAt,
-        session_name: sessionName,
-        session_id: sessionIdOf(exec) ?? null,
-        log_dir: cfg.logDir,
-        train_sh: args.train_sh,
-        visible_devices: extractVisibleDevices(trainShRawForFacts),
-        master_port: port,
-      });
-      const exitCodeFile = join(runDir, "training", "exit.code").replaceAll("'", "'\\''");
-      execSync(tmuxCommand(`new-session -d -s ${sessionName} "${ledgerPrefix}bash ${args.train_sh} 2>&1 | tee -a ${logPath}; ec=\\\${PIPESTATUS[0]}; printf %s \\\$ec > '${exitCodeFile}'"`));
-      // 批㊶Q增补三 段2：启动探活（窗口内 tail train-stdout——终止特征/进程退出 → started:false
-      // ＋exit＋stderr 摘要；SHA/ADMISSION 进料确认＋进程存活 → started:true；窗口耗尽仍存活
-      // → started:true 但 note 如实标注未见进料。终结 started:true 假成功——cr_r2 三连败实锚）。
-      const probe = await probeTrainingStartup({
-        logPath,
-        // 批㊶-ISO E1：探测被命名域拒绝（前缀未设）＝tmux 判据不可用——不以 tmux 判死
-        // （交由终止特征与窗口判；避免对自启会话误报「会话消失」），在场/缺席仍如实二态
-        sessionAlive: () => {
-          const p = probeSession(sessionBase);
-          return p.present || p.refused !== null;
-        },
-      });
-      if (probe.outcome === "dead") {
-        // D50：启动失败也落训练完成事实（status=failed——不伪装完成；exit.code 尾声件
-        // 优先（放行闸 78 等真实退出码），缺席回落探活面推断值；首写者胜/重训覆写同语义）
-        writeTrainingCompletion(runDir, {
-          status: "failed",
-          exit_code: readTrainingExitCode(runDir) ?? probe.exitCode ?? null,
-          checkpoint: latestCheckpointOf(runDir),
-          started: readTrainingStartedAt(runDir),
-          finished: new Date().toISOString(),
-        });
-        // 批次 R H1-3：内核错误码人话回流（提前接线——内核 v0.7.24b0 未发版，当前无真实
-        // 来源；发版后日志尾命中即转人话）。gpu_capacity_insufficient 附每卡 free 表
-        //（nvidia-smi 机器事实）；建议但不自动降档（降档是用户决策）。未命中＝既有 note。
-        let startupNote = probe.exitCode === 78
-          ? "启动探活：放行记录闸失败（exit 78——训练脚本查的账本里没有本配置的放行记录）。放行记录已由本次启动在确认之后登记；退出码 78 说明登记的账本与训练脚本查的账本不是同一本——核对 launch_manifest.json 里的 approval_ledger 与环境变量 ATF_APPROVAL_LEDGER 后重推"
-          : "启动探活发现终止特征——训练未启动成功；按 log_tail 摘要处理后重推";
-        // D77：内核四码命中只转人话 note——完整码不进模型可见返回体（对账面＝观测账）。
-        const kernelFaceHit = scanKernelErrorFace([probe.tail]);
-        if (kernelFaceHit !== null) {
-          const gpuRows = kernelFaceHit.code.startsWith("gpu_capacity_insufficient") ? await gpuFreeRowsForErrorFace() : undefined;
-          startupNote = humanizeKernelError(kernelFaceHit.code, { gpuFreeRows: gpuRows }) ?? startupNote;
-        }
-        let logErrorSection: Record<string, unknown> | null = null;
-        try {
-          if (existsSync(logPath)) {
-            const fullLog = readFileSync(logPath, "utf8");
-            // wholeLimitBytes=0 强制提取报错段，避免短崩溃日志走 whole 模式导致报错段为空
-            const excerpt = excerptTrainingLog(fullLog, { wholeLimitBytes: 0 });
-            if (excerpt.mode === "excerpt" && excerpt.error_section !== undefined) {
-              logErrorSection = excerpt.error_section as unknown as Record<string, unknown>;
-            }
-          }
-        } catch {
-          logErrorSection = null;
-        }
-        return asToolValue({
-          started: false,
-          error: "startup_failed",
-          reason: probe.reason ?? "终止特征",
-          exit_code: probe.exitCode ?? null,
-          run_id: args.run_id,
-          train_sh: args.train_sh,
-          log_tail: probe.tail.slice(-800),
-          log_error_section: logErrorSection,
-          diagnose_hint: "用 atf_run_training 的 action=diagnose 取失败诊断材料（完整日志、启动命令、参数）",
-          note: startupNote,
-        });
-      }
-      startLossIngest(logPath, join(runDir, "training", "loss-series.json"));
-      // A3：启动放行后 progress 初帧（round=0）——无 loss-series 的启动早期，训练活跃
-      // 判定（trainingActiveLive）有确定性信号源（progress fresh 窗口）；total_rounds 仅在
-      // num_train_epochs 确定性可得时写（iteration-config 单源——缺源不造数）。既有的
-      // status 写方仍是唯一进度推进源，初帧只占启动态（不引入第二状态源）。
-      const startEpochs = readNumTrainEpochs(runDir);
-      writeProgress(runDir, { round: 0, ...(startEpochs !== null ? { total_rounds: startEpochs } : {}), updated_at: new Date().toISOString() });
-      // 批㊶-M M-3 段事实轨：训练启动确认后登记（training 段——探活 dead 不登记）
-      appendSegmentFact(runDir, "training", "atf_run_training");
-      // 批㊶-N N-5：会话绑定
-      const sessionIdStart = sessionIdOf(exec);
-      if (sessionIdStart !== undefined) appendBinding(runDir, sessionIdStart);
-      // 批B1：会话账本绑定（source=created——新建实验即绑定，无需二次选择；fail-open）
-      if (sessionIdStart !== undefined) {
-        bindSessionRun(resolveBindingsHome(process.env), sessionIdStart, {
-          runId: args.run_id,
-          workspace: workspaceOfRunDir(cfg.runsRoot, runDir),
-          source: "created",
-        });
-      }
-      // 批㊶-TRAIN-OBS-FIX2 T1：内核侧会话绑定（run 产生成功路径——宿主链对齐
-      // runner.ts:391-395 形态；fail-open 沿 appendBinding 语义——闭包内已兜底，
-      // 消费点再兜一道，任何注入形态都不阻塞启动主流程）
-      try { if (cfg.bindRun !== undefined) await cfg.bindRun(args.run_id); } catch { /* fail-open */ }
-      // 批㊶-S1 门2修复：围栏可写根随 run 切换更新（与 confirmFace 同 helper 语义）
-      process.env["ATF_BASH_RUN_WORKSPACE"] = runDir;
-      const feedNote = probe.outcome === "feed_ok"
-        ? "探活已确认进料（SHA=pass/ADMISSION=pass 且进程存活）"
-        : `探活窗口（${String(resolveStartupProbeMs(process.env))}ms）内未见进料行但进程存活（llamafactory 启动中）——status 跟进确认`;
-
-      // 探测被命名域拒绝（refused !== null）时会话存亡未知，按活着处理：宁可不叫也不误报失败
-      registerCompletionWake(runDir, exec, 60_000, 150, () => {
-        const p = probeSession(sessionBase);
-        return p.present || p.refused !== null;
-      });
-      return asToolValue({
-        started: true,
-        tmux: sessionName,
-        run_id: args.run_id,
-        log: logPath,
-        release: { result: release.result, decided_by: launchConfirm.decidedBy, ledger: release.ledger },
-        reconcile: reconcileSkipped ? "skipped_no_baseline" : "ok",
-        probe: { outcome: probe.outcome, feed_seen: probe.feedSeen },
-        ...(autoTierStart ? { auto: true, tier: ATF_TRAINING_PRESET } : {}),
-        ...(rotated !== null ? { previous_log: rotated } : {}),
-        note: `训练已启动（${unattendedLaunch ? "无人值守档：由 agent 决定启动" : autoTierStart ? "全自动档·确认卡已确认" : "确认卡已确认"}；${feedNote}）`
-          + `——放行记录：${release.result === "already_recorded" ? "同一配置已有记录，沿用既有（未新增行）" : "已新登记"}，决定方：${LAUNCH_DECIDER_TEXT[launchConfirm.decidedBy]}；status 查询进度与 ckpt；完成回报 ckpt 路径`,
-      });
+      // start 分支已删（P-修9——动作枚举去 start 后宿主按枚举拒；训练启动走按段推进的
+      // training_run 段，经 index.ts 装配注入的 executeTrainingStart 承接）。到这里＝绕过
+      // 宿主枚举校验的动作值（预演直调形态）——结构化拒绝，不留任何启动通路。
+      return asToolValue({ action: args.action, run_id: args.run_id, error: "unsupported_action", note: "action 只支持 status 与 diagnose——训练启动走按段推进的 training_run 段" });
     },
   }));
 
@@ -2453,7 +2588,7 @@ export async function evalStatus(runId: string, cfg: { runsRoot: string; kernelD
     const noteByState = evalState === "blocked"
       ? `评估编排失败退出：${String(blockFile?.["detail"] ?? "原因见失败块")}`
       : evalState === "waiting_for_release"
-        ? `编排在等放行：登记的和编排查的可能不是同一本账。放行记录已登记（写的是 ${recordedLedgerNone}）；编排查的是 ${orchestrationLedgerNone}。两个路径不同＝不是同一本账，对齐后重推 start 重走确认，不要手工补录账本`
+        ? `编排在等放行：登记的和编排查的可能不是同一本账。放行记录已登记（写的是 ${recordedLedgerNone}）；编排查的是 ${orchestrationLedgerNone}。两个路径不同＝不是同一本账，对齐后再调一次按段推进的 checkpoint_eval 段重走确认，不要手工补录账本`
         : evalState === "running"
           ? "评估正在跑——还没有完成的评估轮"
           : "尚无完成的评估轮";
@@ -2462,9 +2597,9 @@ export async function evalStatus(runId: string, cfg: { runsRoot: string; kernelD
         ? "同一环节已失败两次，不再重试；把失败情况交给用户决定"
         : `按失败块的下一步提示处理（${String(blockFile?.["next_action"] ?? "见编排日志")}）后重跑评估`
       : evalState === "waiting_for_release"
-        ? "核对回执里两处账本路径是不是同一本账；一致就重推 start 重走确认，不要手工补录账本"
+        ? "核对回执里两处账本路径是不是同一本账；一致就再调一次按段推进的 checkpoint_eval 段重走确认，不要手工补录账本"
         : readinessNone.four_set_ready
-          ? "四件套齐——坏例分析（atf_analyze_badcases）与模型发布（atf_publish_model）前置事实在位"
+          ? "四件套齐——模型发布（atf_publish_model）前置事实在位"
           : "四件套未齐——分析/发布前置事实未满足";
     return asToolValue({
       action: "status", run_id: runId, eval_round: null,
@@ -2540,12 +2675,12 @@ export async function evalStatus(runId: string, cfg: { runsRoot: string; kernelD
       latest_checkpoint: readiness.latest_checkpoint,
       publish_prereq_met: checkModelPublishPrereq(runDirEval).ok,
       note: readiness.four_set_ready
-        ? "四件套齐——坏例分析（atf_analyze_badcases）与模型发布（atf_publish_model）前置事实在位"
+        ? "四件套齐——模型发布（atf_publish_model）前置事实在位"
         : "四件套未齐——分析/发布前置事实未满足",
       // A-C3b E9 收口提示：仅四件套在位时出现（不预告未发生的事）——会话 agent 下一步可跑
       // badcase 分析（工具返回面指引，非用户可见卡片文案）
       ...(readiness.four_set_ready
-        ? { analyze_guidance: "评估已完成——可调 atf_analyze_badcases 生成 badcase viewer（产物可经任务卡 viewer 面板打开）" }
+        ? { analyze_guidance: "评估已完成——调按段推进的 badcase_analysis 段生成 badcase viewer（产物可经任务卡 viewer 面板打开）" }
         : {}),
     },
   });
@@ -3343,6 +3478,22 @@ const retiredInputsOf = (args: Record<string, unknown>, names: readonly string[]
 const EVAL_BLOCK_HINTS: Record<string, string> = { service_not_ready: "评估服务没就绪" };
 const evalBlockHumanOf = (code: string): string => EVAL_BLOCK_HINTS[code] ?? "编排某一步失败";
 
+/** P-修14：闭集码 → 用户面三句（每个码一句说清缺什么——不再一律落「评估没有启动成功」
+ *  缺省；note 的人话全文在 humanizeKernelError／atf-core 单源，这里给用户面骨架）。
+ *  闭集见 atf-core KERNEL_ERROR_FACE_CODES；这里没配的闭集码回落缺省话术。 */
+const EVAL_KERNEL_CODE_SUMMARY: Record<string, UserSummary> = {
+  token_budget_missing: { conclusion: "评估还缺 Token 预算", stage: "还没开始跑（未消耗审批与显卡）", next: "先走实验配置确认落 TokenBudget 三要素（预算/训练截断/推理窗口），预算文件补齐后再调一次评估" },
+  token_budget_inconsistent: { conclusion: "Token 预算三要素不一致", stage: "还没开始跑（未消耗审批与显卡）", next: "回训练方案卡核对 max_total_tokens/cutoff_len/max_model_len 三条不变式，改好后重试" },
+  token_budget_provenance_missing: { conclusion: "Token 预算缺来源标注", stage: "还没开始跑（未消耗审批与显卡）", next: "预算文件里各主键要带 provenance 来源标注（谁定的、引哪条惯例），补齐后再调一次评估" },
+  token_gate_not_configured: { conclusion: "评估服务生成缺 token 审计", stage: "还没开始跑（未消耗审批与显卡）", next: "token 审计不再可选——按回执补齐 token provider 配置后再试" },
+  gpu_capacity_insufficient: { conclusion: "GPU 显存/算力不足", stage: "还没开始跑（未消耗审批与显卡）", next: "按回执的每卡 free 表换空闲卡，或由你显式决定降档后重试" },
+  walkthrough_run_dir_not_empty: { conclusion: "任务落点目录异常", stage: "还没开始跑（未消耗审批与显卡）", next: "落点非空但缺 run 身份文件——核对目录来历补齐 run.json 后重试" },
+  field_config_invalid: { conclusion: "字段配置不合契约", stage: "还没开始跑（未消耗审批与显卡）", next: "按回执 field_config 键的清单一次补齐后再试" },
+  exec_source_unmarked: { conclusion: "段执行来源标记缺失", stage: "还没开始跑（未消耗审批与显卡）", next: "工具链路出现即桥面装配缺陷——升级处理，不要自查内核源码或绕行" },
+  exec_source_invalid: { conclusion: "段执行来源标记值非法", stage: "还没开始跑（未消耗审批与显卡）", next: "工具链路出现即桥面装配缺陷——升级处理，不要自查内核源码或绕行" },
+  eval_iteration_config_missing: { conclusion: "评估缺训练确认值记录", stage: "还没开始跑（未消耗审批与显卡）", next: "config/iteration-config/iteration-config.json（训练确认值：mm 像素对与 LoRA 秩）不在——评估的 mm 像素对必须与训练同一对值，补齐记录后再调一次评估" },
+};
+
 /** 评估回执 → 用户面三句话（业务语言、零内部码；码本身仍留在回执机器面）。 */
 export const evalUserSummaryOf = (receipt: Record<string, unknown>, ok: boolean, action?: string): UserSummary => {
   if (ok) {
@@ -3386,7 +3537,7 @@ export const evalUserSummaryOf = (receipt: Record<string, unknown>, ok: boolean,
     case "adapter_path_missing":
     case "service_config_missing":
     case "eval_assets_missing":
-      return { conclusion: "评估还缺必要的输入件", stage: gate, next: "按回执点名的那一项补齐后重推 start" };
+      return { conclusion: "评估还缺必要的输入件", stage: gate, next: "按回执点名的那一项补齐后再调一次按段推进的 checkpoint_eval 段" };
     case "env_profile_not_found":
     case "env_profile_ambiguous":
       return { conclusion: "评估环境档案需要你指定一份", stage: gate, next: "从回执列出的档案里挑一个，再说一次要用的档案名" };
@@ -3409,7 +3560,7 @@ export const evalUserSummaryOf = (receipt: Record<string, unknown>, ok: boolean,
     case "eval_inputs_not_needed":
       return { conclusion: "评估参数里有已经不用的项", stage: gate, next: "去掉回执点名的那几个参数后重推——评估输入现在由内核按单据类型自动带" };
     case "eval_orchestration_waiting_for_release":
-      return { conclusion: "评估没起来：编排在等放行", stage: "放行记录已登记，但编排脚本在它查的账本里没找到", next: "核对回执里两处账本路径是不是同一本账；一致就重推 start 重走确认，不要手工补录账本" };
+      return { conclusion: "评估没起来：编排在等放行", stage: "放行记录已登记，但编排脚本在它查的账本里没找到", next: "核对回执里两处账本路径是不是同一本账；一致就再调一次按段推进的 checkpoint_eval 段重走确认，不要手工补录账本" };
     case "eval_orchestration_exited_early":
       return { conclusion: "评估没起来：编排启动后就退出了", stage: "没有发出任何评估请求", next: "看回执里的失败块或编排日志尾部，按里面的提示处理后重推" };
     case "concurrency_invalid":
@@ -3417,8 +3568,12 @@ export const evalUserSummaryOf = (receipt: Record<string, unknown>, ok: boolean,
       return { conclusion: "评估并发值不合要求", stage: gate, next: "按回执给的容量值收紧并发后重推" };
     case "approval_denied":
       return { conclusion: "评估放行未获批准", stage: "停在确认卡（服务未启动）", next: "说明要调整的项后重推；审批只能由有权限的人点" };
-    default:
-      return { conclusion: "评估没有启动成功", stage: "停在准备阶段", next: "按回执里的提示补齐后重试；连着两次不成功会升级给你" };
+    default: {
+      // P-修14：闭集码走各自的三句（每个码说清缺什么——不再一律落缺省）；未命中闭集的
+      // 保持缺省（机器事实不全面，stderr 尾部随回执）。
+      const closed = EVAL_KERNEL_CODE_SUMMARY[code];
+      return closed ?? { conclusion: "评估没有启动成功", stage: "停在准备阶段", next: "按回执里的提示补齐后重试；连着两次不成功会升级给你" };
+    }
   }
 };
 
@@ -3442,13 +3597,6 @@ const trainUserSummaryOf = (receipt: Record<string, unknown>, ok: boolean, actio
       conclusion: `训练没跑成（${runId || "本 run"}）`,
       stage: "停在启动前或执行中，前面的产物没有被改",
       next: "失败原因已写在回执里（可直接查看）；连续两次没成功会升级给你处理",
-    };
-  }
-  if (action === "start") {
-    return {
-      conclusion: `训练已启动（${runId || "本 run"}）——进程常驻推进,不再需要你盯着`,
-      stage: "训练执行中;用 status 可随时查进度(八段任务卡)",
-      next: "训练完成或失败时会自动通知你;也可以随时问进度",
     };
   }
   if (action === "diagnose") {
@@ -3478,7 +3626,7 @@ export const trainTerminalNoticeOf = (value: TrainingStatusValue): UserSummary |
   return {
     conclusion: `训练进程已结束（${value.run_id ?? "本 run"}）——结果已就绪,无需再等`,
     stage: "训练段产物已落盘(ckpt/loss 随回执可见)",
-    next: "下一步可进评估环节(atf_evaluate);若这是意外中断,查看回执里的失败原因",
+    next: "下一步调按段推进的 checkpoint_eval 段继续;若这是意外中断,查看回执里的失败原因",
   };
 };
 
@@ -3537,7 +3685,7 @@ const instrumentTrainOutcome = <T>(tool: T): T => {
           const wakeAgent = (exec as { agent?: { followup(msg: unknown): void } }).agent;
           wakeAgent?.followup({
             role: "user",
-            content: [{ type: "text", text: "训练已完成（trainer_state 终态）。请继续走评估流程：出评估决策卡（环境档案/TP/轮次），确认后评估→badcase 分析→迭代建议自动推进（只读分析免逐段确认）。" }],
+            content: [{ type: "text", text: "训练已完成。调按段推进的 checkpoint_eval 段继续" }],
             source: { kind: "atf-training-complete" },
           });
         }
@@ -3554,45 +3702,51 @@ const instrumentTrainOutcome = <T>(tool: T): T => {
   return tool;
 };
 
-/** atf_evaluate 外层包装：所有返回出口统一记成败＋挂 user_summary；升级时直投会话通知。 */
+/** atf_evaluate 回执的用户面加工（导出——evalUserSummary 用例与消费方直接复用）：调原
+ *  execute 之后的全部加工都在这里——记成败＋挂 user_summary；连续两次失败升级并改 next；
+ *  L 层投影通知进会话流。start 对模型退役（P-修9）后工具面只剩 status 查询：成功不投；
+ *  失败按「升级或 blocked／等放行直投」投影（同一次失败只投一次）。 */
+export const decorateEvalReceipt = (receipt: unknown, args: unknown, exec: unknown): unknown => {
+  if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt)) return receipt;
+  const payload = receipt as Record<string, unknown>;
+  const rawAction = (args as { action?: unknown } | null | undefined)?.action;
+  const action = typeof rawAction === "string" ? rawAction : undefined;
+  const ok = !receiptIsFailure(payload);
+  const decorated = decorateOutcome(
+    payload, sessionIdOf(exec) ?? null, EVAL_TOOL_NAME, ok, evalUserSummaryOf(payload, ok, action),
+  );
+  const escalated = decorated.escalate_to_user === true;
+  // 批 5 3c:eval 面接码级分类器(恒强文案退役——1112 稀释形态与 train/pipeline
+  // 同源终结;need_user 强文案,self_heal 软文案继续处理)。
+  if (escalated) {
+    decorated.user_summary = { ...decorated.user_summary, next: receiptNeedsUser(payload)
+      ? "连续两次没成功——需要你介入：失败原因属于需要你决定/提供的条件（只有你能解），已写在回执里"
+      : "连续两次没成功——失败原因已写在回执里；我先按它继续处理，若卡住会再向你报告" };
+  }
+  // L 层投影：通知进会话流（status 查询且未升级时不投——免噪声）。批20261204 S-修3：
+  // status 且现状 blocked/waiting_for_release 时即使没升级也直投一次；同一次失败只投
+  // 一次——键＝会话×run×轮×失败块 ts（等放行态无失败块 ts，按轮目录去重）
+  const evalStateNow = typeof payload["eval_state"] === "string" ? payload["eval_state"] : "";
+  const directNotice = action === "status" && (evalStateNow === "blocked" || evalStateNow === "waiting_for_release");
+  const blockAny = directNotice ? payload["orchestration_block"] as Record<string, unknown> | undefined : undefined;
+  const noticeKey = directNotice
+    ? `${sessionIdOf(exec) ?? "anon"}:${String(payload["run_id"] ?? "")}:${String(payload["latest_round"] ?? "")}:${typeof blockAny?.["ts"] === "string" ? blockAny["ts"] as string : ""}`
+    : null;
+  const noticeSeen = noticeKey !== null && evalStatusNoticesSeen.has(noticeKey);
+  if (noticeKey !== null && !noticeSeen) evalStatusNoticesSeen.add(noticeKey);
+  if (!ok && (escalated || directNotice) && !noticeSeen) {
+    projectUserNotice(exec as { deferContext?: (context: unknown) => void } | undefined, decorated.user_summary);
+  }
+  // D223(lossless 吞单):出口统一清洗——装饰链改写夹带的 undefined 会让 vendor 拒收回执
+  return asToolValue(decorated);
+};
+
+/** atf_evaluate 外层包装：所有返回出口统一记成败＋挂 user_summary；升级时直投会话通知
+ *  （加工体在导出的 decorateEvalReceipt——包装器只剩「调原 execute → 调加工函数」）。 */
 const instrumentEvalOutcome = <T extends { execute: (args: unknown, exec: unknown) => Promise<unknown> }>(tool: T): T => {
   const inner = tool.execute.bind(tool);
-  (tool as unknown as { execute: (args: unknown, exec: unknown) => Promise<unknown> }).execute = async (args: unknown, exec: unknown) => {
-    const receipt = await inner(args, exec);
-    if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt)) return receipt;
-    const payload = receipt as Record<string, unknown>;
-    const rawAction = (args as { action?: unknown } | null | undefined)?.action;
-    const action = typeof rawAction === "string" ? rawAction : undefined;
-    const ok = !receiptIsFailure(payload);
-    const decorated = decorateOutcome(
-      payload, sessionIdOf(exec) ?? null, EVAL_TOOL_NAME, ok, evalUserSummaryOf(payload, ok, action),
-    );
-    const escalated = decorated.escalate_to_user === true;
-    // 批 5 3c:eval 面接码级分类器(恒强文案退役——1112 稀释形态与 train/pipeline
-    // 同源终结;need_user 强文案,self_heal 软文案继续处理)。
-    const summary: UserSummary = escalated
-      ? { ...decorated.user_summary, next: receiptNeedsUser(payload)
-          ? "连续两次没成功——需要你介入：失败原因属于需要你决定/提供的条件（只有你能解），已写在回执里"
-          : "连续两次没成功——失败原因已写在回执里；我先按它继续处理，若卡住会再向你报告" }
-      : decorated.user_summary;
-    if (escalated) decorated.user_summary = summary;
-    // L 层投影：通知进会话流（status 查询且未升级时不投——免噪声）。批20261204 S-修3：
-    // status 且现状 blocked/waiting_for_release 时即使没升级也直投一次；同一次失败只投
-    // 一次——键＝会话×run×轮×失败块 ts（等放行态无失败块 ts，按轮目录去重）
-    const evalStateNow = typeof payload["eval_state"] === "string" ? payload["eval_state"] : "";
-    const directNotice = action === "status" && (evalStateNow === "blocked" || evalStateNow === "waiting_for_release");
-    const blockAny = directNotice ? payload["orchestration_block"] as Record<string, unknown> | undefined : undefined;
-    const noticeKey = directNotice
-      ? `${sessionIdOf(exec) ?? "anon"}:${String(payload["run_id"] ?? "")}:${String(payload["latest_round"] ?? "")}:${typeof blockAny?.["ts"] === "string" ? blockAny["ts"] as string : ""}`
-      : null;
-    const noticeSeen = noticeKey !== null && evalStatusNoticesSeen.has(noticeKey);
-    if (noticeKey !== null && !noticeSeen) evalStatusNoticesSeen.add(noticeKey);
-    if (ok ? action !== "status" : (escalated || directNotice) && !noticeSeen) {
-      projectUserNotice(exec as { deferContext?: (context: unknown) => void } | undefined, summary);
-    }
-    // D223(lossless 吞单):出口统一清洗——装饰链改写夹带的 undefined 会让 vendor 拒收回执
-    return asToolValue(decorated);
-  };
+  (tool as unknown as { execute: (args: unknown, exec: unknown) => Promise<unknown> }).execute = async (args: unknown, exec: unknown) =>
+    decorateEvalReceipt(await inner(args, exec), args, exec);
   return tool;
 };
 
@@ -3661,6 +3815,25 @@ export const reviewCoverageOf = (stdout: string): {
   };
 };
 
+/** 评估/坏例分析两工具的装配配置（原 buildEvalTools 的内联形——启动执行体抽成导出函数后
+ *  与「按段推进」的装配注入共用一份）。 */
+export interface EvalToolsConfig {
+  runsRoot: string;
+  logDir: string;
+  kernelDir: string;
+  resolveEvalRound?: EvalRoundResolver;
+  bindRun?: (runId: string) => Promise<void>;
+  /** D49：canonical 解析种子（与 TrainingToolsConfig 同键——canonicalRunRootsOf(cfg) 注入面；缺省注册表实例态）。 */
+  canonicalRoots?: readonly string[];
+  /** F11-2：档案清单读取面（缺省 process.env——测试注入用）。 */
+  env?: Readonly<Record<string, string | undefined>>;
+  /** 起编排后等它落状态件再探活的时间（毫秒；缺省 3000——测试注入缩短）。 */
+  evalLaunchSettleMs?: number;
+  /** 评估结束叫醒的轮询间隔（毫秒；缺省 60000＝训练看门同款一拍——用例注入短间隔，
+   *  否则「同一会话同一任务只投一次」的观察窗要等几分钟）。 */
+  evalWakePollMs?: number;
+}
+
 /** atf_evaluate / atf_analyze_badcases 构造（评估与两步链——start/status 与轻量直跑）。 */
 
 /** D208 评估放行确认卡：完全权限档下替代 DSH 审批卡（owner 2026-11-05 反验收，
@@ -3672,10 +3845,10 @@ const evalReleaseConfirmCardOf = async (
   exec: { agent?: unknown; signal?: unknown },
   runId: string,
   detailText: string,
-): Promise<{ ok: boolean; fallback: boolean; note: string }> => {
+): Promise<{ ok: boolean; fallback: boolean; note: string; cardShown?: boolean; answer?: string }> => {
   const svc = ctx.get("userQuestions") as { ask?: (payload: unknown) => Promise<{ answers: Array<{ selected?: string[]; custom?: string }> }> } | undefined;
   if (svc === undefined || typeof svc.ask !== "function") {
-    return { ok: false, fallback: true, note: "确认卡通道缺席——回退审批轨" };
+    return { ok: false, fallback: true, note: "确认卡通道缺席——回退审批轨", cardShown: false };
   }
   try {
     const answers = await svc.ask({
@@ -3696,13 +3869,14 @@ const evalReleaseConfirmCardOf = async (
     const first = answers.answers[0];
     const picked = [...(first?.selected ?? [])].join("") || (first?.custom ?? "");
     const confirmed = picked.includes("确认启动");
-    return { ok: confirmed, fallback: false, note: confirmed ? "用户已确认放行（确认卡留痕）" : "用户暂停放行（可在对话里说想改什么）" };
+    // card 两键（按段推进回执 card_shown/card_answer 用——工具回执不带）
+    return { ok: confirmed, fallback: false, note: confirmed ? "用户已确认放行（确认卡留痕）" : "用户暂停放行（可在对话里说想改什么）", cardShown: true, answer: picked };
   } catch {
-    return { ok: false, fallback: true, note: "确认卡通道异常——回退审批轨" };
+    return { ok: false, fallback: true, note: "确认卡通道异常——回退审批轨", cardShown: false };
   }
 };
 
-export function buildEvalTools(ctx: { get(service: string): unknown }, cfg: { runsRoot: string; logDir: string; kernelDir: string; resolveEvalRound?: EvalRoundResolver; bindRun?: (runId: string) => Promise<void>; /** D49：canonical 解析种子（与 TrainingToolsConfig 同键——canonicalRunRootsOf(cfg) 注入面；缺省注册表实例态）。 */ canonicalRoots?: readonly string[]; /** F11-2：档案清单读取面（缺省 process.env——测试注入用）。 */ env?: Readonly<Record<string, string | undefined>>; /** 起编排后等它落状态件再探活的时间（毫秒；缺省 3000——测试注入缩短）。 */ evalLaunchSettleMs?: number }): unknown[] {
+export function buildEvalTools(ctx: { get(service: string): unknown }, cfg: EvalToolsConfig): unknown[] {
   // F11-2：env_profile 参数描述里的实例档案清单——**启动时**读一次实例 env-profiles 目录，
   // 把实际档案名与各自 eval_env 摘要写进工具描述（T 面可发现性）；目录不可得／无档案＝
   // 保留原文案并标「目录不可得」（运行时读，源码不写死任何实例的档案名）。
@@ -3710,18 +3884,18 @@ export function buildEvalTools(ctx: { get(service: string): unknown }, cfg: { ru
   const evaluate = defineTool({
     name: "atf_evaluate",
     description:
-      "评估触发（正道链——确认制＋EVAL_RELEASE 审批账本）：action=start 编排 pin 内正道链 generate_eval_service（vllm serve＋AWQ base）→build_service_prelaunch_report（九必报项确认报告）→用户确认（确认卡＝EVAL_RELEASE 放行，--record-eval-release 落账本）→generate_eval_orchestration（tmux 后台：服务自启→staging→run_formal_eval→回灌）；action=status 查询服务 receipt/编排状态/四件套与 model 标签。评估输入（每类的评估资产、字段配置、分区清单）由内核按单据类型从槽位自动带，不再作为参数。双段式：确认卡前先以问题卡呈九必报项值清单＋改参指引（可调＝adapter_path/service_config 各项；改参回复聊天，重推 start 重走链）；机器事实三件（eval_env/awq_base/cuda_visible_devices）一律来自 deploy/env-profile，缺即 MissingFactsBlock 停下问用户。评估轮目录＝runs/<run_id>/eval/<N>-<日期>/{service,ckpt-plan,orch,outputs}（评估产物与状态件在 outputs/）。",
+      "评估状态查询：action=status 查询服务 receipt/编排状态/四件套与 model 标签。评估的触发不在本工具——经按段推进 atf_pipeline_stage 的 checkpoint_eval 段（正道链编排、确认制与 EVAL_RELEASE 审批账本都在段内：确认卡前先以问题卡呈九必报项值清单＋改参指引，可调＝adapter_path/service_config 各项；确认卡＝EVAL_RELEASE 放行并落账本，编排 tmux 后台跑服务自启→staging→run_formal_eval→回灌）。评估输入（每类的评估资产、字段配置、分区清单）由内核按单据类型从槽位自动带，不再作为参数；机器事实三件（eval_env/awq_base/cuda_visible_devices）一律来自 deploy/env-profile，缺即 MissingFactsBlock 停下问用户。评估轮目录＝runs/<run_id>/eval/<N>-<日期>/{service,ckpt-plan,orch,outputs}（评估产物与状态件在 outputs/）。",
     parameters: {
-      action: { type: "string", required: true, enum: ["start", "status"], description: "start=确认并启动正道链（后台编排）；status=查询进度与四件套" },
+      action: { type: "string", required: true, enum: ["status"], description: "status=查询进度与四件套（评估触发经按段推进的 checkpoint_eval 段）" },
       run_id: { type: "string", description: "可选；省略时使用本会话当前绑定的实验。无绑定会返回 run_binding_required 与候选（含实验名与工作区），不要自行猜一个 id" },
       // D32：start 四参降 optional——status 只按 run/轮次查询（不传 start 参数可查）；
       // start 路径 execute 内逐参验证（缺即结构化 *_missing，先于一切产物生成）
-      adapter_path: { type: "string", description: "adapter checkpoint 目录绝对路径（仅 action=start 必填；status 省略）——固定编号（checkpoint-<数字>），拒 latest/符号链接/缺省猜测（SKILL.md 环节④条款）" },
+      adapter_path: { type: "string", description: "adapter checkpoint 目录绝对路径（状态查询不读）——固定编号（checkpoint-<数字>），拒 latest/符号链接/缺省猜测（SKILL.md 环节④条款）；评估启动经按段推进的 checkpoint_eval 段" },
       // D91：评估 lane 判定失败停下问时的显式覆盖通道（缺省从任务事实取——不设缺省 goods）
       lane: { type: "string", description: "评估 lane（可选——缺省从任务事实取 run 内训练数据 lane 记录；判定不了会停下来问；显式给值可覆盖）" },
       prompt_mode: { type: "string", enum: ["mode0", "mode1"], description: "抽取方式（可选——缺省继承训练声明，无声明即每页一条全字段）：每页一条全字段＝每页一次、全字段抽取；按分组逐组各一条＝按字段分组、每页×每组，适合字段多/相互干扰时。默认跟训练一致，不要自行切换" },
-      service_config: { type: "string", description: "EvalServiceConfig/v1 JSON 路径（仅 action=start 必填；status 省略。按 SKILL.md 作者声明：port/TP/gpu_memory_utilization/max_model_len/mm 像素对/adapters 挂载表——adapters[].path 即本次 staging 的 adapter 源）" },
-      env_profile: { type: "string", description: `环境档案名（仅 action=start 需要，可省略；status 省略）——评估环境配置层，确认报告九必报项⑤端口/连接的数据源。省略时按实例目录 <ATF_INSTANCE_ROOT|ATF_HOME>/.atf/env-profiles 自动派生：目录内恰一份含 eval_env 的档案即自动选用（回执带 env_profile_source=instance_default(<名>)）；多份＝返回 env_profile_ambiguous 列候选（让用户选），此时不要自拟档案名——${envProfileCatalog}` },
+      service_config: { type: "string", description: "EvalServiceConfig/v1 JSON 路径（状态查询不读。按 SKILL.md 作者声明：port/TP/gpu_memory_utilization/max_model_len/mm 像素对/adapters 挂载表——adapters[].path 即本次 staging 的 adapter 源；checkpoint_eval 段的 eval_config 参数承接）" },
+      env_profile: { type: "string", description: `环境档案名（状态查询不读——checkpoint_eval 段同名参数承接）——评估环境配置层，确认报告九必报项⑤端口/连接的数据源。省略时按实例目录 <ATF_INSTANCE_ROOT|ATF_HOME>/.atf/env-profiles 自动派生：目录内恰一份含 eval_env 的档案即自动选用（回执带 env_profile_source=instance_default(<名>)）；多份＝返回 env_profile_ambiguous 列候选（让用户选），此时不要自拟档案名——${envProfileCatalog}` },
       deploy: { type: "string", description: "可选 deploy.local.yaml 路径（显式机器事实，优先于环境档案）" },
       // 批D17：并发参数（透传 prelaunch --concurrency/--concurrency-recommended/--concurrency-reason
       // 与编排 --concurrency；容量门＝service_config.max_num_seqs，超容量零落盘零审批快败）
@@ -3852,308 +4026,11 @@ export function buildEvalTools(ctx: { get(service: string): unknown }, cfg: { ru
       if (!runResolution.ok) return asToolValue(runResolution.payload);
       const runId = runResolution.runId;
       const runDir = runResolution.runDir;
-      const skill = (name: string, script: string): string => join(cfg.kernelDir, "skills", name, "scripts", script);
-      const genService = skill("atf-evaluate-checkpoints", "generate_eval_service.py");
-      const prelaunch = skill("atf-evaluate-checkpoints", "build_service_prelaunch_report.py");
-      const ckptPlanGen = skill("atf-evaluate-checkpoints", "generate_checkpoint_plan.py");
-      const orchestration = skill("atf-evaluate-checkpoints", "generate_eval_orchestration.py");
-      const runner = skill("atf-evaluate-checkpoints", "run_formal_eval.py");
       if (args.action === "status") return evalStatus(runId, cfg);
-      // 评估输入（评估资产／字段配置／分区清单）一律由内核按单据类型从槽位派生，不再作为参数：
-      // 这几个入参已退役，传了就拒——不论几类单据都是这一套入参。
-      const retiredInputs = retiredInputsOf(args as Record<string, unknown>, ["eval_assets_dir", "field_config", "assets_split_manifest", "accept_template_drift", "assets_external_confirm"]);
-      if (retiredInputs.length > 0) {
-        return asToolValue({
-          started: false, error: "eval_inputs_not_needed", run_id: runId, retired_inputs: retiredInputs,
-          note: `${retiredInputs.join("／")} 不再需要：评估输入由内核按单据类型自动带（每类的评估资产、字段配置、分区清单都从该类的槽位取）。去掉这些参数后重推 start`,
-        });
-      }
-      const evalDocTypes = listDocSlots(runDir).map((slot) => slot.doc_type);
-      // D32：status 只按 run/轮次查询（start 的 adapter_path／service_config 降 optional）；start 路径
-      // 逐参验证（缺即结构化 *_missing——先于一切产物生成与审批，零消耗放行）
-      if (typeof args.adapter_path !== "string" || args.adapter_path.trim() === "") {
-        return asToolValue({ started: false, error: "adapter_path_missing", note: "action=start 必填 adapter_path（status 查询只按 run/轮次——无需 start 参数）" });
-      }
-      if (typeof args.service_config !== "string" || args.service_config.trim() === "") {
-        return asToolValue({ started: false, error: "service_config_missing", note: "action=start 必填 service_config（status 查询只按 run/轮次——无需 start 参数）" });
-      }
-      // env_profile 由必填降为可选：省略时按实例档案目录派生（ATF_INSTANCE_ROOT／ATF_HOME，
-      // **不读 HOME**）——恰一份可用即自动选用并回报来源；多份＝env_profile_ambiguous（列候选
-      // 交上层出选项卡）；零份＝env_profile_not_found（列全量档案名＋eval_env，禁编名字）。
-      const envProfileResolved = resolveEvalEnvProfile(args.env_profile);
-      if (!envProfileResolved.ok) return asToolValue(envProfileResolved.payload);
-      const envProfile = envProfileResolved.name;
-      const envProfileSource = envProfileResolved.source;
-      // D263-K1：服务配置必需键前置校验——base_model_name 缺失此前在内核运行时才炸
-      // （1109-4 实锚：agent 首份配置缺该键，报错晚于配置生成）。fail-closed 前置+指路。
-      try {
-        const svcConfig = JSON.parse(readFileSync(args.service_config as string, "utf8")) as Record<string, unknown>;
-        if (typeof svcConfig["base_model_name"] !== "string" || (svcConfig["base_model_name"] as string).trim() === "") {
-          return asToolValue({
-            started: false, error: "base_model_name_missing",
-            note: "service_config 缺 base_model_name 键（基模型服务名——vLLM served model name，基线对照按它点名裸基座）。在服务配置 JSON 里补该键后重推。",
-          });
-        }
-      } catch (svcReadErr) {
-        return asToolValue({
-          started: false, error: "service_config_unreadable",
-          note: `service_config 不可读（${String(svcReadErr).slice(0, 120)}）——核对路径与 JSON 形态后重推`,
-        });
-      }
-      for (const script of [genService, prelaunch, ckptPlanGen, orchestration, runner]) {
-        if (!existsSync(script)) return asToolValue({ started: false, error: "skill_script_missing", script, note: "pin 内技能脚本缺失——核 kernelDir 装配" });
-      }
-      // —— start：固定编号 adapter 校验 → 生成服务件 → 确认报告 → EVAL_RELEASE 确认卡 → 账本登记 → 编排（tmux 后台） ——
-      const adapterCheck = validateFixedCheckpoint(args.adapter_path);
-      if (!adapterCheck.ok) return asToolValue({ started: false, error: adapterCheck.reason, adapter_path: args.adapter_path, note: "SKILL.md 环节④：固定编号显式声明——latest/符号链接/最大编号推断一律拒绝" });
-      // 批㊶Q增补三 段3：run 目录已由 resolveToolRun 双形态解析（显式/绑定 run 均须已存在）
-      if (!existsSync(args.service_config)) return asToolValue({ started: false, error: "service_config_missing", path: args.service_config });
-      // —— 批D17：并发参数门（先于一切产物生成——超容量零落盘零审批；容量单源＝
-      // service_config.max_num_seqs。prelaunch 既有推荐值≤容量校验不在此重复——本处只做
-      // 参数门快败；容量不可读不猜，交 prelaunch 机械核对）——
-      const concurrencyGate = resolveEvalConcurrency(readFileSync(args.service_config, "utf8"), args.concurrency);
-      if (!concurrencyGate.ok) {
-        return asToolValue({
-          started: false, error: concurrencyGate.error, concurrency: concurrencyGate.concurrency,
-          ...(concurrencyGate.max_num_seqs !== undefined ? { max_num_seqs: concurrencyGate.max_num_seqs, suggested_concurrency: concurrencyGate.suggested_concurrency } : {}),
-          note: concurrencyGate.note,
-        });
-      }
-      const concurrency = concurrencyGate.concurrency;
-      // —— D14：评测参数继承（prompt_mode 缺省继承训练声明，显式传入即覆盖；先于一切产物生成——
-      // 解析失败零编排启动零落盘）。字段配置不再由 harness 解析出单份——逐类由内核派生。——
-      const promptMode = resolveEvalPromptMode(runDir, args.prompt_mode);
-      // checkpoint staging 的 lane 标签：显式给值即用（用户指路语义），否则 joint（同一 adapter
-      // 服务全体类；lane 本身逐类，见 doc_slots lanes）
-      const evalLane = typeof args.lane === "string" && args.lane.trim() !== "" ? args.lane.trim() : "joint";
-      // 评估轮号＝内核单源（resolve-eval-round：E5 复评复用判定在内核；harness 不再自建
-      // maxN+1——那会每次评估新派一轮）。checkpoints 传入本次 adapter 的固定编号，
-      // 供内核按「同一批判档」判定复用/递增；三子步 --out 全落在同一 roundDir 下。
-      const checkpoints = [basename(args.adapter_path)];
-      // F2：生产走内核 CLI（单源）；测试经 cfg.resolveEvalRound 注入 stub。
-      const roundResolution = cfg.resolveEvalRound !== undefined
-        ? await cfg.resolveEvalRound(runDir, checkpoints)
-        : await resolveEvalRoundDir(runDir, cfg, checkpoints);
-      if (!roundResolution.ok) return asToolValue(roundResolution.payload);
-      const roundDir = roundResolution.roundDir;
-      const serviceDir = join(roundDir, "service");
-      const deployArgs = args.deploy !== undefined ? ["--deploy", args.deploy] : [];
-      // ① 生成服务件（机器事实 fail-closed 在脚本内：exit 2＝MissingFactsBlock——停下问用户，不进确认卡）
-      // E5·H2：env 显式传（HOME＝实例根单源——子步内 Path.home() 解析不随继承面漂移）
-      const generated = await runCapture("python3", [genService, "--config", args.service_config, "--env-profile", envProfile, ...deployArgs, "--out", serviceDir], 120_000, evalChildEnvOf());
-      const blockPath = join(serviceDir, "machine-facts-block.json");
-      if (generated.code !== 0) {
-        // 批次R H1-3 补面（R-H 实锚）：eval 服务件生成失败输出先扫内核四码
-        // （token_budget_missing 等——预算缺失的 run 在服务件生成期即 fail，GPU 前零写入）。
-        // 命中即 note 人话回流；未命中保持既有机器事实缺形态（machine_facts_missing）。
-        // D77：完整码不进模型可见返回体——对账面＝scratch 观测账。
-        const kernelFace = scanKernelErrorFace([generated.stderr, generated.stdout]);
-        if (kernelFace !== null) {
-          return asToolValue({
-            started: false, error: kernelFace.code.split(":")[0], eval_round: roundDir,
-            note: kernelFace.note,
-          });
-        }
-        const block = existsSync(blockPath) ? JSON.parse(readFileSync(blockPath, "utf8")) as Record<string, unknown> : null;
-        return asToolValue({
-          started: false, error: "machine_facts_missing", eval_round: roundDir,
-          ...(block !== null ? { missing_facts_block: block } : { stderr_tail: generated.stderr.slice(-800) }),
-          note: "机器事实不设默认值：缺事实停下来问用户（ask_user_for_input），禁止猜测继续——补 deploy/env-profile 后重试",
-        });
-      }
-      const manifest = JSON.parse(readFileSync(join(serviceDir, "service_manifest.json"), "utf8")) as Record<string, unknown>;
-      const expectedModels = (manifest["expected_model_names"] as string[] | undefined) ?? [];
-      const leaking = expectedModels.filter((m) => modelLabelLooksDefault(m));
-      if (leaking.length > 0) return asToolValue({ started: false, error: "serving_model_label_default_leak", models: leaking, note: "service manifest 期望模型名含 OpenAI 风格缺省名——gpt-*/claude-* 前缀拒收（防线）" });
-      // ② 确认报告（九必报项，产物反生成自 service_manifest）
-      // 批D17：并发三参透传——实际值恒传（缺省 1）；推荐值/理由仅显式传参时给（推荐＝agent
-      // 主动推理域，串行缺省无推荐；内核校验推荐值 ≤ max_num_seqs——harness 不设第二套）
-      const reportPath = join(serviceDir, "service-prelaunch-report.md");
-      const reported = await runCapture("python3", [prelaunch, "--service-dir", serviceDir, "--env-profile", envProfile, "--out", reportPath,
-        "--prompt-renderer", skill("atf-admit-training-data", "render_prompt.py"),
-        "--concurrency", String(concurrency),
-        ...(args.concurrency !== undefined ? ["--concurrency-recommended", String(concurrency)] : []),
-        ...(args.concurrency_reason !== undefined && args.concurrency_reason.trim() !== "" ? ["--concurrency-reason", args.concurrency_reason.trim()] : [])], 120_000, evalChildEnvOf());
-      if (reported.code !== 0 || !existsSync(reportPath)) {
-        return asToolValue({ started: false, error: "prelaunch_report_failed", eval_round: roundDir, stderr_tail: reported.stderr.slice(-800), note: "确认报告未产出＝EVAL_RELEASE 准入未闭合（SKILL.md 确认制）" });
-      }
-      // ③ EVAL_RELEASE 确认卡：卡面摘要化（批㊶-EVALCARD，owner 裁 A 案——确认制语义
-      // 不弱化：九必报项全文落盘可达（路径行），卡面只上 headline/metrics 摘要），
-      // Allow once＝确认并落放行账本
-      const reportText = readFileSync(reportPath, "utf8");
-      const summary = summarizeEvalPrelaunchReport(reportText, runId);
-      // 批㊶-U §五：评估卡改参收集走聊天回复、审批卡落账本（EVAL_RELEASE 账本语义不动）；
-      // E5 模板四行＋确认摘要续行。D14 卡面修复：headline＝评估放行、无参数名/绝对路径、
-      // cost＝占卡实况。字段配置与评估口径逐类由内核派生，卡面只报一句来源。
-      // D208（owner 2026-11-05 反验收，沿 D186 语义）：完全权限档不弹审批卡——
-      // 停等「评估放行确认卡」（问题卡载体）；确认即用户决定，放行账本照旧落。
-      // guarded 档审批卡照旧。
-      const reasonText = buildApprovalReason({
-          action: "放行评估服务编排",
-          target: `（run ${runId}）`,
-          effect: `登记放行账本（config sha256）并启动评估编排——${evalGpuCostText(args.service_config, manifest)}`,
-          reversible: "不可自动回滚（评估产物可人工清理）",
-        }) + "\n" + [
-          `确认摘要：${summary.headline}`,
-          ...summary.metrics,
-          `字段配置：逐类派生（${String(evalDocTypes.length)} 类单据，由内核按槽位表各取各的配置）`,
-          "详细报告已生成（评估轮目录内）",
-          "如需调整评估数据、adapter 或服务参数，直接回复要改的项；不改直接回复「按现值确认」",
-        ].join("\n");
-      // ADR-0022：评估 release 确认卡恒走（B 层——原 guarded 档审批面板分支退役）；
-      // 提问卡通道异常 fallback 保留审批面板（确认卡兜底）。
-      {
-        const card = await evalReleaseConfirmCardOf(ctx, exec, runId, reasonText);
-        if (card.fallback) {
-          const verdict = await requestApproval(ctx, exec, "atf_evaluate", reasonText);
-          if (!verdict.ok) return approvalDeniedResult("atf_evaluate", verdict.outcome);
-        } else if (!card.ok) {
-          return asToolValue({ started: false, error: "eval_release_paused_by_user", note: card.note });
-        }
-      }
-      // D20h：放行登记带会话身份与 ui 模式（actor＝会话 id，缺失＝unattributed——不伪造 owner）；
-      // 账本 approval_id 回传返回体（解析失败省略键不阻断——stderr 记一条）
-      // E5·H2：账本登记子步 env 显式传（HOME＝实例根——record 写 Path.home() 推导位
-      // 的 eval-release.jsonl，落点不随继承面漂移）
-      const recorded = await runCapture("python3", [genService, "--record-eval-release", "--config", args.service_config, "--service-dir", serviceDir, "--note", "atf_evaluate 确认卡放行（九必报项报告已确认）",
-        "--actor", sessionIdOf(exec) ?? "unattributed", "--approval-mode", "ui", "--round-dir", roundDir], 60_000, evalChildEnvOf());
-      if (recorded.code !== 0) {
-        return asToolValue({ started: false, error: "eval_release_record_failed", stderr_tail: recorded.stderr.slice(-800), note: "放行登记失败——不启动编排，账本唯一真相不造假" });
-      }
-      let approvalEntryId: string | undefined;
-      try { approvalEntryId = JSON.parse(recorded.stdout)["approval_id"]; } catch { console.error("[atf-evaluate] 放行账本 stdout 非 JSON——返回体省略 approval_entry_id（不阻断评估启动）"); }
-      // D203: 放行后账本对账——编排闸按 service_manifest.config_sha256 查 approval-ledger，
-      // record 写的是 --config 的 subject SHA；两者不一致(service_config 在放行前被重生成)
-      // 则编排必然永久 waiting_for_start(两轮复现根因)。启动前对账，不盲启编排。
-      try {
-        const manifestSha = String((JSON.parse(readFileSync(join(serviceDir, "service_manifest.json"), "utf8")) as { config_sha256?: string }).config_sha256 ?? "");
-        const recordedSha = String((JSON.parse(recorded.stdout) as { subject_sha256?: string }).subject_sha256 ?? "");
-        if (manifestSha !== "" && recordedSha !== "" && manifestSha !== recordedSha) {
-          return asToolValue({ started: false, error: "eval_release_ledger_mismatch",
-            manifest_sha: manifestSha.slice(0, 16), recorded_sha: recordedSha.slice(0, 16),
-            note: "放行记录 SHA 与服务清单不一致（service_config 在放行前被重生成）——how_to_fix:重推 atf_evaluate start 重走确认链（九必报项→确认卡→放行→编排），不要手工补录账本" });
-        }
-      } catch (e) { console.error("[atf-evaluate] D203 账本对账异常(不阻断):", e); }
-      // ④ checkpoint staging 计划（selections 由已确认的 adapter_path 编译，非猜测）
-      const ckptPlanDir = join(roundDir, "ckpt-plan");
-      mkdirSync(ckptPlanDir, { recursive: true });
-      const ckptPlanPath = join(ckptPlanDir, "CheckpointPlan.v1.json");
-      writeFileSync(ckptPlanPath, JSON.stringify({
-        schema_version: "CheckpointPlan/v1",
-        run_id: runId,
-        staging_root: join(roundDir, "staging"),
-        selections: [{ lane: evalLane, checkpoint_dir: args.adapter_path, staged_name: `${runId}_eval` }],
-      }, null, 1) + "\n", "utf8");
-      const planned = await runCapture("python3", [ckptPlanGen, "--config", ckptPlanPath, "--out", ckptPlanDir], 120_000, evalChildEnvOf());
-      if (planned.code !== 0) {
-        return asToolValue({ started: false, error: "checkpoint_plan_failed", eval_round: roundDir, stderr_tail: planned.stderr.slice(-800) });
-      }
-      // ⑤ 编排件（base_url 显式取自 service manifest 端口——G11 收口：编排/runner 端口缺省分歧在产品路径不生效）
-      // 批C2 E6 卡点修复②：--prompt-renderer 生成期注入（内核 generate_eval_orchestration 在 --eval-runner
-      // 在场时必填〔D58 生成期即拒〕。渲染器与执行链同值单源：pin 内 atf-admit-training-data）
-      const port = Number((manifest["request_defaults"] as Record<string, unknown> | undefined)?.["port"] ?? (JSON.parse(readFileSync(args.service_config, "utf8")) as Record<string, unknown>)["port"] ?? 8322); // D219: 双缺席兜底(manifest 无 port 键时 undefined 拼出 NaN 端口,32 请求全挂实锚)
-      const orchDir = join(roundDir, "orch");
-      const promptRendererPath = skill("atf-admit-training-data", "render_prompt.py");
-      // 组装单点 buildEvalOrchArgs——只有「把任务目录交给内核」一种形态（逐类输入由内核按槽位表派生）
-      const orchArgs = buildEvalOrchArgs({
-        orchestration, serviceDir, ckptPlanDir, orchDir, runner, promptRenderer: promptRendererPath,
-        port, envProfile, concurrency, runDir,
-      });
-      // 内核逐类检查评估资产／分区清单／字段配置：哪一类缺什么由内核原话带回（stderr_tail）
-      const orchPlanned = await runCapture("python3", orchArgs, 120_000, evalChildEnvOf());
-      if (orchPlanned.code !== 0) {
-        return asToolValue({ started: false, error: "orchestration_plan_failed", eval_round: roundDir, stderr_tail: orchPlanned.stderr.slice(-800) });
-      }
-      // ⑥ tmux 后台执行编排（服务自启→健康等待→staging→runner→回灌）；runner 附加参数经 $@ 透传
-      mkdirForce(cfg.logDir);
-      const { execSync } = await import("node:child_process");
-      // 批㊶-ISO E1：编排会话同入命名域（launch 域——pre-kill/new-session 同目标名）；命令走 tmuxCommand
-      // 批㊶-P1 S1：编排基名作用域化（run_id 入名——并发 run 各占各的编排会话）
-      // D14：--prompt-mode 单源传解析值（继承训练/显式——不再硬编码 mode0；eval_orchestration.sh 经 "$@" 转发 runner）
-      const orchSessionName = resolveLaunchSessionName(evalOrchSessionBase(runId));
-      try { execSync(tmuxCommand(`kill-session -t ${orchSessionName} 2>/dev/null`)); } catch { /* 无旧 */ }
-      // E5·H2：编排会话命令 env 前缀注入（HOME＝实例根＋ATF_APPROVAL_LEDGER 若设）——
-      // 编排脚本内 ${ATF_APPROVAL_LEDGER:-${HOME}/...} 运行时解析不随 tmux 旧服务端
-      // env 分轴漂移（训练链 ledgerEnvPrefixForShell 同构扩展）
-      // D263-K5：tee 目标父目录预建——目录缺失时 tee -a 开文件即败→SIGPIPE 杀编排→
-      // tmux 秒退零产物零日志（1109-4 实锚）。
-      mkdirSync(cfg.logDir, { recursive: true });
-      execSync(tmuxCommand(`new-session -d -s ${orchSessionName} "${evalTmuxEnvPrefixOf()}bash ${orchDir}/eval_orchestration.sh --prompt-renderer ${skill("atf-admit-training-data", "render_prompt.py")} --coordinate qwen3_vl --prompt-mode ${promptMode.mode} 2>&1 | tee -a ${cfg.logDir}/eval-orchestration.log"`));
-      // 起编排后读它写下的状态并探活，再回执——不恒报「已启动」。编排脚本查不到放行记录时会写
-      // 「等待放行」的状态件并以 0 退出；首步即败时会话秒退、不留状态与产物（1109-4 实锚）。
-      const orchLogPath = join(cfg.logDir, "eval-orchestration.log");
-      await new Promise((r) => setTimeout(r, cfg.evalLaunchSettleMs ?? 3_000));
-      const sessionAlive = (() => {
-        try { execSync(tmuxCommand(`has-session -t ${orchSessionName}`), { timeout: 10_000 }); return true; }
-        catch { return false; }
-      })();
-      const outputsDir = evalOutputsDirOf(roundDir);
-      const readOutputJson = <T>(name: string): T | null => {
-        try { return JSON.parse(readFileSync(join(outputsDir, name), "utf8")) as T; } catch { return null; }
-      };
-      const orchestrationState = readOutputJson<Record<string, unknown>>("state.json");
-      const orchestrationBlock = readOutputJson<Record<string, unknown>>("orch-block.json");
-      const ingest = readOutputJson<{ state?: unknown }>("ingest.json");
-      const completed = ingest?.state === "eval_complete";
-      const logTail = (() => {
-        try { return readFileSync(orchLogPath, "utf8").trim().split("\n").slice(-40).join("\n"); } catch { return ""; }
-      })();
-      // 远端容器执行时放行记录没登记：编排脚本打印 eval_release_not_recorded 后以 78 退出（不写状态件）
-      const waitingForRelease = orchestrationState?.["state"] === "waiting_for_start" || logTail.includes("eval_release_not_recorded");
-      // 放行账本两处路径：登记时内核固定写 <实例根>/.atf/approval-ledger/eval-release.jsonl；编排脚本查的是
-      // ${ATF_APPROVAL_LEDGER:-$HOME/.atf/...}——实例另设了 ATF_APPROVAL_LEDGER 时两边就不是同一本账
-      const recordedLedger = join(resolveEvalInstanceRoot().root, ".atf", "approval-ledger", "eval-release.jsonl");
-      const releaseLedger = {
-        recorded: recordedLedger,
-        orchestration: process.env["ATF_APPROVAL_LEDGER"]?.trim() || recordedLedger,
-      };
-      const launchFacts = {
-        eval_round: roundDir, run_id: runId, tmux: orchSessionName,
-        serving_models: expectedModels, service_manifest: join(serviceDir, "service_manifest.json"),
-        prelaunch_report: reportPath,
-        env_profile: envProfile, env_profile_source: envProfileSource,
-        ...(approvalEntryId !== undefined ? { approval_entry_id: approvalEntryId } : {}),
-        prompt_mode: promptMode.mode, prompt_mode_source: promptMode.source,
-        concurrency,
-        ...(args.concurrency_reason !== undefined ? { concurrency_reason: args.concurrency_reason } : {}),
-      };
-      if (waitingForRelease) {
-        return asToolValue({
-          ...launchFacts, started: false, error: "eval_orchestration_waiting_for_release",
-          release_ledger: releaseLedger, orchestration_state: orchestrationState, log_tail: logTail,
-          note: `评估没起来：编排在等放行——它在 ${releaseLedger.orchestration} 里没找到这次的放行记录。放行记录已登记（登记时写的是 ${releaseLedger.recorded}）。两个路径不同＝登记与编排查的不是同一本账，对齐后重推 start；路径相同＝账本里没有这次的记录，或服务配置在放行后被重新生成（SHA 对不上）——重推 start 重走确认链，不要手工补录账本`,
-        });
-      }
-      if (!sessionAlive && !completed) {
-        return asToolValue({
-          ...launchFacts, started: false, error: "eval_orchestration_exited_early",
-          ...(orchestrationBlock !== null ? { orchestration_block: orchestrationBlock } : {}),
-          log_tail: logTail,
-          note: orchestrationBlock !== null
-            ? `评估没起来：编排启动后在「${String(orchestrationBlock["block"] ?? "")}」这一步失败退出了。失败块里的下一步提示：${String(orchestrationBlock["next_action"] ?? "")}。按提示处理后重推 start；同一环节连着两次失败要把失败块原文发给用户，由用户决定`
-            : "评估没起来：编排启动后马上退出了，没有留下任何状态与产物。看回执里的编排日志尾部定位原因（常见：日志目录不可写、编排脚本首步报错），处理后重推 start",
-        });
-      }
-      // 批㊶-M M-3 段事实轨：编排确实起来了才登记（evaluate 段）
-      appendSegmentFact(runDir, "evaluate", "atf_evaluate");
-      // 批㊶-N N-5：会话绑定
-      const sessionIdEval = sessionIdOf(exec);
-      if (sessionIdEval !== undefined) appendBinding(runDir, sessionIdEval);
-      // 批B1：会话账本绑定（auto_tool——显式传入与当前绑定不同时返回体带 rebound_from；fail-open）
-      const rebound = bindToolRunSuccess(exec, runId, runResolution.workspace, "auto_tool", args.run_id);
-      // 批㊶-TRAIN-OBS-FIX2 T1：内核侧会话绑定（评估接管成功路径——评估类一并覆盖；
-      // fail-open 沿 appendBinding 语义——消费点兜底，不阻塞编排启动主流程）
-      try { if (cfg.bindRun !== undefined) await cfg.bindRun(runId); } catch { /* fail-open */ }
-      return asToolValue({
-        ...launchFacts, started: true,
-        release: "eval-release 账本已登记（config sha256）",
-        // 字段配置逐类由内核派生，harness 侧不再持有一份，也就不再计算口径
-        field_config: null, field_config_source: "per_doc_derived", eval_caliber: null,
-        ...rebound,
-        note: completed
-          ? "评估编排已启动并已完成（评估轮的 outputs/ 下已有回灌件）——用 atf_evaluate status 查四件套与指标"
-          : "编排后台执行中（服务自启→staging→run_formal_eval→回灌，runner --model 取 manifest 期望名）——status 查询 receipt/四件套/model 标签",
-      });
+      // start 分支已删（P-修9——动作枚举去 start 后宿主按枚举拒；评估触发走按段推进的
+      // checkpoint_eval 段，经 index.ts 装配注入的 executeEvalStart 承接）。到这里＝绕过
+      // 宿主枚举校验的动作值（预演直调形态）——结构化拒绝，不留任何启动通路。
+      return asToolValue({ action: args.action, run_id: runId, error: "unsupported_action", note: "action 只支持 status——评估触发走按段推进的 checkpoint_eval 段" });
     },
   });
 
@@ -4223,76 +4100,423 @@ export function buildEvalTools(ctx: { get(service: string): unknown }, cfg: { ru
       return { card: "generic" as const, title: `badcase 分析 — ${args.run_id ?? "会话绑定实验"}`, kind: "other" as const }
     },
     async execute(args: { run_id?: string; lane?: string; cluster_reviews?: string; review_check?: string } & Record<string, unknown>, exec: { agent?: unknown; callId?: string; signal?: unknown }) {
-      // 批B1：run_id 缺省解析（显式＞会话绑定；无绑定＝run_binding_required＋候选）
-      const runResolution = resolveToolRun(cfg.runsRoot, exec, args.run_id, canonicalRunRootsOf(cfg), (args as { workspace_path?: unknown }).workspace_path as string | undefined);
-      if (!runResolution.ok) return asToolValue(runResolution.payload);
-      const runId = runResolution.runId;
-      const runDir = runResolution.runDir;
-      // 坏例分析一律走内核联合入口（评估输入按单据类型从槽位取）：单类专用的五个入参已退役，传了就拒
-      const retiredInputs = retiredInputsOf(args, ["eval_assets_dir", "doc_type", "style_cluster_manifest", "coordinate_space", "gt_coordinate_space"]);
-      if (retiredInputs.length > 0) {
-        return asToolValue({
-          ok: false, error: "analyze_inputs_not_needed", run_id: runId, retired_inputs: retiredInputs,
-          note: `${retiredInputs.join("／")} 不再需要：坏例分析不论几类单据都走内核联合入口，评估输入按单据类型从槽位取。去掉这些参数后重推`,
-        });
-      }
-      const jointScript = join(cfg.kernelDir, "skills", "atf-analyze-badcases", "scripts", "run_joint_analysis.py");
-      if (!existsSync(jointScript)) {
-        return asToolValue({ ok: false, error: "skill_script_missing", script: jointScript, note: "pin 内技能脚本缺失——核 kernelDir 装配" });
-      }
-      const docTypes = listDocSlots(runDir).map((slot) => slot.doc_type);
-      const jointOut = join(runDir, "analysis");
-      // 审阅件的相对路径按会话工作区解析（模型的文件工具都以它为基准；原样交给内核脚本会按脚本自己的
-      // 工作目录找——2026-12-03 回放实测报找不到文件）。取不到会话工作区时原样透传
-      const sessionCwd = sessionCwdOfExec(exec);
-      const reviewPathOf = (value: unknown): string | null => {
-        const text = typeof value === "string" ? value.trim() : "";
-        return text === "" ? null : (isAbsolute(text) || sessionCwd === undefined ? text : resolve(sessionCwd, text));
-      };
-      const clusterReviews = reviewPathOf(args.cluster_reviews);
-      const reviewCheck = reviewPathOf(args.review_check);
-      const jointArgs = [jointScript, "--run", runDir, "--output-dir", jointOut,
-        ...(typeof args.lane === "string" && args.lane.trim() !== "" ? ["--lane", args.lane.trim()] : []),
-        // 审阅件入口：联合链本身支持 --cluster-reviews/--review-check，此处只是把它接到工具面
-        ...(clusterReviews !== null ? ["--cluster-reviews", clusterReviews] : []),
-        ...(reviewCheck !== null ? ["--review-check", reviewCheck] : [])];
-      const joint = await runCapture("python3", jointArgs, 600_000, evalChildEnvOf());
-      if (joint.code !== 0) {
-        return asToolValue({
-          ok: false, step: "joint_analysis", exit_code: joint.code, analysis_dir: jointOut,
-          stderr_tail: joint.stderr.slice(-800),
-          doc_types: docTypes,
-          note: "坏例分析失败（内核联合入口非零退出）——按 stderr 修正后重试；输入缺失时内核以 joint_slot_labels_missing 列出候选路径",
-        });
-      }
-      const viewerPath = join(jointOut, "viewer", "viewer.html");
-      // 批B1：会话账本绑定（auto_tool——成功动作才绑定，显式传入与绑定不同带 rebound_from）
-      const rebound = bindToolRunSuccess(exec, runId, runResolution.workspace, "auto_tool", args.run_id);
-      return asToolValue({
-        ok: true,
-        run_id: runId,
-        doc_types: docTypes,
-        analysis_dir: jointOut,
-        report: join(jointOut, "report", "report.md"),
-        viewer: viewerPath,
-        // F7：回执必须给可点开的 URL——首选 viewer 走 /atf-ui/viewer/<runId>/（路由自己发现现役 viewer 清单）
-        ...(existsSync(viewerPath)
-          ? {
-              viewer_url: `/atf-ui/viewer/${encodeURIComponent(runId)}/`,
-              viewer_url_note: "viewer_url 原样打开即可（在已登录的 dsh web 会话里，不要再往后拼子路径）；不要取磁盘路径在本地打开，否则相对图片路径会裂",
-            }
-          : {}),
-        // F8：审阅覆盖透传（内核 stdout 顶层 review_coverage/incomplete；解析不到＝null＋
-        // incomplete_reason=chain_output_missing——覆盖度未知时不假装已审阅完整）
-        ...reviewCoverageOf(joint.stdout),
-        ...rebound,
-        note: `逐类分析完成（${docTypes.join("、")}）：一份报告＋一个查看器，按单据/模式可筛选`,
-      });
+      // 入口薄壳——执行体抽成导出函数（入口并一：「按段推进」的 badcase_analysis 段经装配注入调同一份）
+      return asToolValue((await executeJointAnalysis(cfg, args, exec)).receipt);
     },
   });
 
   return [evaluate, analyze];
 }
+/** 启动评估执行体（入口并一：从 atf_evaluate 的 start 主路抽出成导出函数——「按段推进」
+ *  的 checkpoint_eval 段经 index.ts 装配注入调同一份；start 对模型退役（P-修9）后工具
+ *  入口不再有 start 分支，本执行体由装配与用例直接调）。
+ *  入参照评估工具 start 的参数面（run_id／adapter_path／lane／prompt_mode／service_config／
+ *  env_profile／deploy／concurrency／concurrency_reason）。 */
+export const executeEvalStart = async (
+  ctx: { get(service: string): unknown },
+  cfg: EvalToolsConfig,
+  args: { run_id?: string; adapter_path?: string; lane?: string; prompt_mode?: string; service_config?: string; env_profile?: string; deploy?: string; concurrency?: number; concurrency_reason?: string; workspace_path?: string },
+  exec: { agent?: unknown; callId?: string; signal?: unknown },
+): Promise<LaunchExecutionOutcome> => {
+  const skill = (name: string, script: string): string => join(cfg.kernelDir, "skills", name, "scripts", script);
+  const genService = skill("atf-evaluate-checkpoints", "generate_eval_service.py");
+  const prelaunch = skill("atf-evaluate-checkpoints", "build_service_prelaunch_report.py");
+  const ckptPlanGen = skill("atf-evaluate-checkpoints", "generate_checkpoint_plan.py");
+  const orchestration = skill("atf-evaluate-checkpoints", "generate_eval_orchestration.py");
+  const runner = skill("atf-evaluate-checkpoints", "run_formal_eval.py");
+  // 批B1：run_id 缺省解析（显式＞会话绑定；无绑定＝run_binding_required＋候选）——与工具入口
+  // 同源单值（resolveToolRun 只读；入口薄壳那条为 status 分支保留，独立执行体自解析）
+  const runResolution = resolveToolRun(cfg.runsRoot, exec, args.run_id, canonicalRunRootsOf(cfg), args.workspace_path);
+  if (!runResolution.ok) return { receipt: runResolution.payload, cardShown: false };
+  const runId = runResolution.runId;
+  const runDir = runResolution.runDir;
+  let cardShown = false;
+  let cardAnswer: string | undefined;
+  const receipt = await (async (): Promise<Record<string, unknown>> => {
+// 评估输入（评估资产／字段配置／分区清单）一律由内核按单据类型从槽位派生，不再作为参数：
+// 这几个入参已退役，传了就拒——不论几类单据都是这一套入参。
+const retiredInputs = retiredInputsOf(args as Record<string, unknown>, ["eval_assets_dir", "field_config", "assets_split_manifest", "accept_template_drift", "assets_external_confirm"]);
+if (retiredInputs.length > 0) {
+  return ({
+    started: false, error: "eval_inputs_not_needed", run_id: runId, retired_inputs: retiredInputs,
+    note: `${retiredInputs.join("／")} 不再需要：评估输入由内核按单据类型自动带（每类的评估资产、字段配置、分区清单都从该类的槽位取）。去掉这些参数后重调一次`,
+  });
+}
+const evalDocTypes = listDocSlots(runDir).map((slot) => slot.doc_type);
+// D32：status 只按 run/轮次查询（start 的 adapter_path／service_config 降 optional）；start 路径
+// 逐参验证（缺即结构化 *_missing——先于一切产物生成与审批，零消耗放行）
+if (typeof args.adapter_path !== "string" || args.adapter_path.trim() === "") {
+  return ({ started: false, error: "adapter_path_missing", note: "缺 adapter_path——评估启动段必带（固定编号 checkpoint；status 查询只按 run/轮次，无需启动参数）" });
+}
+if (typeof args.service_config !== "string" || args.service_config.trim() === "") {
+  return ({ started: false, error: "service_config_missing", note: "缺 service_config——评估启动段必带（EvalServiceConfig/v1 路径；status 查询只按 run/轮次，无需启动参数）" });
+}
+// env_profile 由必填降为可选：省略时按实例档案目录派生（ATF_INSTANCE_ROOT／ATF_HOME，
+// **不读 HOME**）——恰一份可用即自动选用并回报来源；多份＝env_profile_ambiguous（列候选
+// 交上层出选项卡）；零份＝env_profile_not_found（列全量档案名＋eval_env，禁编名字）。
+const envProfileResolved = resolveEvalEnvProfile(args.env_profile);
+if (!envProfileResolved.ok) return (envProfileResolved.payload);
+const envProfile = envProfileResolved.name;
+const envProfileSource = envProfileResolved.source;
+// D263-K1：服务配置必需键前置校验——base_model_name 缺失此前在内核运行时才炸
+// （1109-4 实锚：agent 首份配置缺该键，报错晚于配置生成）。fail-closed 前置+指路。
+try {
+  const svcConfig = JSON.parse(readFileSync(args.service_config as string, "utf8")) as Record<string, unknown>;
+  if (typeof svcConfig["base_model_name"] !== "string" || (svcConfig["base_model_name"] as string).trim() === "") {
+    return ({
+      started: false, error: "base_model_name_missing",
+      note: "service_config 缺 base_model_name 键（基模型服务名——vLLM served model name，基线对照按它点名裸基座）。在服务配置 JSON 里补该键后重推。",
+    });
+  }
+} catch (svcReadErr) {
+  return ({
+    started: false, error: "service_config_unreadable",
+    note: `service_config 不可读（${String(svcReadErr).slice(0, 120)}）——核对路径与 JSON 形态后重推`,
+  });
+}
+for (const script of [genService, prelaunch, ckptPlanGen, orchestration, runner]) {
+  if (!existsSync(script)) return ({ started: false, error: "skill_script_missing", script, note: "pin 内技能脚本缺失——核 kernelDir 装配" });
+}
+// —— start：固定编号 adapter 校验 → 生成服务件 → 确认报告 → EVAL_RELEASE 确认卡 → 账本登记 → 编排（tmux 后台） ——
+const adapterCheck = validateFixedCheckpoint(args.adapter_path);
+if (!adapterCheck.ok) return ({ started: false, error: adapterCheck.reason, adapter_path: args.adapter_path, note: "SKILL.md 环节④：固定编号显式声明——latest/符号链接/最大编号推断一律拒绝" });
+// 批㊶Q增补三 段3：run 目录已由 resolveToolRun 双形态解析（显式/绑定 run 均须已存在）
+if (!existsSync(args.service_config)) return ({ started: false, error: "service_config_missing", path: args.service_config });
+// —— 批D17：并发参数门（先于一切产物生成——超容量零落盘零审批；容量单源＝
+// service_config.max_num_seqs。prelaunch 既有推荐值≤容量校验不在此重复——本处只做
+// 参数门快败；容量不可读不猜，交 prelaunch 机械核对）——
+const concurrencyGate = resolveEvalConcurrency(readFileSync(args.service_config, "utf8"), args.concurrency);
+if (!concurrencyGate.ok) {
+  return ({
+    started: false, error: concurrencyGate.error, concurrency: concurrencyGate.concurrency,
+    ...(concurrencyGate.max_num_seqs !== undefined ? { max_num_seqs: concurrencyGate.max_num_seqs, suggested_concurrency: concurrencyGate.suggested_concurrency } : {}),
+    note: concurrencyGate.note,
+  });
+}
+const concurrency = concurrencyGate.concurrency;
+// —— D14：评测参数继承（prompt_mode 缺省继承训练声明，显式传入即覆盖；先于一切产物生成——
+// 解析失败零编排启动零落盘）。字段配置不再由 harness 解析出单份——逐类由内核派生。——
+const promptMode = resolveEvalPromptMode(runDir, args.prompt_mode);
+// checkpoint staging 的 lane 标签：显式给值即用（用户指路语义），否则 joint（同一 adapter
+// 服务全体类；lane 本身逐类，见 doc_slots lanes）
+const evalLane = typeof args.lane === "string" && args.lane.trim() !== "" ? args.lane.trim() : "joint";
+// 评估轮号＝内核单源（resolve-eval-round：E5 复评复用判定在内核；harness 不再自建
+// maxN+1——那会每次评估新派一轮）。checkpoints 传入本次 adapter 的固定编号，
+// 供内核按「同一批判档」判定复用/递增；三子步 --out 全落在同一 roundDir 下。
+const checkpoints = [basename(args.adapter_path)];
+// F2：生产走内核 CLI（单源）；测试经 cfg.resolveEvalRound 注入 stub。
+const roundResolution = cfg.resolveEvalRound !== undefined
+  ? await cfg.resolveEvalRound(runDir, checkpoints)
+  : await resolveEvalRoundDir(runDir, cfg, checkpoints);
+if (!roundResolution.ok) return (roundResolution.payload);
+const roundDir = roundResolution.roundDir;
+const serviceDir = join(roundDir, "service");
+const deployArgs = args.deploy !== undefined ? ["--deploy", args.deploy] : [];
+// ① 生成服务件（机器事实 fail-closed 在脚本内：exit 2＝MissingFactsBlock——停下问用户，不进确认卡）
+// E5·H2：env 显式传（HOME＝实例根单源——子步内 Path.home() 解析不随继承面漂移）
+const generated = await runCapture("python3", [genService, "--config", args.service_config, "--env-profile", envProfile, ...deployArgs, "--out", serviceDir], 120_000, evalChildEnvOf());
+const blockPath = join(serviceDir, "machine-facts-block.json");
+if (generated.code !== 0) {
+  // 批次R H1-3 补面（R-H 实锚）：eval 服务件生成失败输出先扫内核四码
+  // （token_budget_missing 等——预算缺失的 run 在服务件生成期即 fail，GPU 前零写入）。
+  // 命中即 note 人话回流；未命中保持既有机器事实缺形态（machine_facts_missing）。
+  // D77：完整码不进模型可见返回体——对账面＝scratch 观测账。
+  const kernelFace = scanKernelErrorFace([generated.stderr, generated.stdout]);
+  if (kernelFace !== null) {
+    return ({
+      started: false, error: kernelFace.code.split(":")[0], eval_round: roundDir,
+      note: kernelFace.note,
+    });
+  }
+  const block = existsSync(blockPath) ? JSON.parse(readFileSync(blockPath, "utf8")) as Record<string, unknown> : null;
+  return ({
+    started: false, error: "machine_facts_missing", eval_round: roundDir,
+    ...(block !== null ? { missing_facts_block: block } : { stderr_tail: generated.stderr.slice(-800) }),
+    note: "机器事实不设默认值：缺事实停下来问用户（ask_user_for_input），禁止猜测继续——补 deploy/env-profile 后重试",
+  });
+}
+const manifest = JSON.parse(readFileSync(join(serviceDir, "service_manifest.json"), "utf8")) as Record<string, unknown>;
+const expectedModels = (manifest["expected_model_names"] as string[] | undefined) ?? [];
+const leaking = expectedModels.filter((m) => modelLabelLooksDefault(m));
+if (leaking.length > 0) return ({ started: false, error: "serving_model_label_default_leak", models: leaking, note: "service manifest 期望模型名含 OpenAI 风格缺省名——gpt-*/claude-* 前缀拒收（防线）" });
+// ② 确认报告（九必报项，产物反生成自 service_manifest）
+// 批D17：并发三参透传——实际值恒传（缺省 1）；推荐值/理由仅显式传参时给（推荐＝agent
+// 主动推理域，串行缺省无推荐；内核校验推荐值 ≤ max_num_seqs——harness 不设第二套）
+const reportPath = join(serviceDir, "service-prelaunch-report.md");
+const reported = await runCapture("python3", [prelaunch, "--service-dir", serviceDir, "--env-profile", envProfile, "--out", reportPath,
+  "--prompt-renderer", skill("atf-admit-training-data", "render_prompt.py"),
+  "--concurrency", String(concurrency),
+  ...(args.concurrency !== undefined ? ["--concurrency-recommended", String(concurrency)] : []),
+  ...(args.concurrency_reason !== undefined && args.concurrency_reason.trim() !== "" ? ["--concurrency-reason", args.concurrency_reason.trim()] : [])], 120_000, evalChildEnvOf());
+if (reported.code !== 0 || !existsSync(reportPath)) {
+  return ({ started: false, error: "prelaunch_report_failed", eval_round: roundDir, stderr_tail: reported.stderr.slice(-800), note: "确认报告未产出＝EVAL_RELEASE 准入未闭合（SKILL.md 确认制）" });
+}
+// ③ EVAL_RELEASE 确认卡：卡面摘要化（批㊶-EVALCARD，owner 裁 A 案——确认制语义
+// 不弱化：九必报项全文落盘可达（路径行），卡面只上 headline/metrics 摘要），
+// Allow once＝确认并落放行账本
+const reportText = readFileSync(reportPath, "utf8");
+const summary = summarizeEvalPrelaunchReport(reportText, runId);
+// 批㊶-U §五：评估卡改参收集走聊天回复、审批卡落账本（EVAL_RELEASE 账本语义不动）；
+// E5 模板四行＋确认摘要续行。D14 卡面修复：headline＝评估放行、无参数名/绝对路径、
+// cost＝占卡实况。字段配置与评估口径逐类由内核派生，卡面只报一句来源。
+// D208（owner 2026-11-05 反验收，沿 D186 语义）：完全权限档不弹审批卡——
+// 停等「评估放行确认卡」（问题卡载体）；确认即用户决定，放行账本照旧落。
+// guarded 档审批卡照旧。
+const reasonText = buildApprovalReason({
+    action: "放行评估服务编排",
+    target: `（run ${runId}）`,
+    effect: `登记放行账本（config sha256）并启动评估编排——${evalGpuCostText(args.service_config, manifest)}`,
+    reversible: "不可自动回滚（评估产物可人工清理）",
+  }) + "\n" + [
+    `确认摘要：${summary.headline}`,
+    ...summary.metrics,
+    `字段配置：逐类派生（${String(evalDocTypes.length)} 类单据，由内核按槽位表各取各的配置）`,
+    "详细报告已生成（评估轮目录内）",
+    "如需调整评估数据、adapter 或服务参数，直接回复要改的项；不改直接回复「按现值确认」",
+  ].join("\n");
+// ADR-0022：评估 release 确认卡恒走（B 层——原 guarded 档审批面板分支退役）；
+// 提问卡通道异常 fallback 保留审批面板（确认卡兜底）。
+{
+  const card = await evalReleaseConfirmCardOf(ctx, exec, runId, reasonText);
+  if (card.fallback) {
+    const verdict = await requestApproval(ctx, exec, "atf_evaluate", reasonText);
+    if (!verdict.ok) return approvalDeniedResult("atf_evaluate", verdict.outcome);
+  } else if (!card.ok) {
+    return ({ started: false, error: "eval_release_paused_by_user", note: card.note });
+  }
+  // card 两键：提问卡出了才有（fallback 走审批面板＝卡没出）
+  cardShown = card.cardShown === true;
+  if (typeof card.answer === "string" && card.answer !== "") cardAnswer = card.answer;
+}
+// D20h：放行登记带会话身份与 ui 模式（actor＝会话 id，缺失＝unattributed——不伪造 owner）；
+// 账本 approval_id 回传返回体（解析失败省略键不阻断——stderr 记一条）
+// E5·H2：账本登记子步 env 显式传（HOME＝实例根——record 写 Path.home() 推导位
+// 的 eval-release.jsonl，落点不随继承面漂移）
+const recorded = await runCapture("python3", [genService, "--record-eval-release", "--config", args.service_config, "--service-dir", serviceDir, "--note", "atf_evaluate 确认卡放行（九必报项报告已确认）",
+  "--actor", sessionIdOf(exec) ?? "unattributed", "--approval-mode", "ui", "--round-dir", roundDir], 60_000, evalChildEnvOf());
+if (recorded.code !== 0) {
+  return ({ started: false, error: "eval_release_record_failed", stderr_tail: recorded.stderr.slice(-800), note: "放行登记失败——不启动编排，账本唯一真相不造假" });
+}
+let approvalEntryId: string | undefined;
+try { approvalEntryId = JSON.parse(recorded.stdout)["approval_id"]; } catch { console.error("[atf-evaluate] 放行账本 stdout 非 JSON——返回体省略 approval_entry_id（不阻断评估启动）"); }
+// D203: 放行后账本对账——编排闸按 service_manifest.config_sha256 查 approval-ledger，
+// record 写的是 --config 的 subject SHA；两者不一致(service_config 在放行前被重生成)
+// 则编排必然永久 waiting_for_start(两轮复现根因)。启动前对账，不盲启编排。
+try {
+  const manifestSha = String((JSON.parse(readFileSync(join(serviceDir, "service_manifest.json"), "utf8")) as { config_sha256?: string }).config_sha256 ?? "");
+  const recordedSha = String((JSON.parse(recorded.stdout) as { subject_sha256?: string }).subject_sha256 ?? "");
+  if (manifestSha !== "" && recordedSha !== "" && manifestSha !== recordedSha) {
+    return ({ started: false, error: "eval_release_ledger_mismatch",
+      manifest_sha: manifestSha.slice(0, 16), recorded_sha: recordedSha.slice(0, 16),
+      note: "放行记录 SHA 与服务清单不一致（service_config 在放行前被重生成）——how_to_fix:重调一次按段推进的 checkpoint_eval 段重走确认链（九必报项→确认卡→放行→编排），不要手工补录账本" });
+  }
+} catch (e) { console.error("[atf-evaluate] D203 账本对账异常(不阻断):", e); }
+// ④ checkpoint staging 计划（selections 由已确认的 adapter_path 编译，非猜测）
+const ckptPlanDir = join(roundDir, "ckpt-plan");
+mkdirSync(ckptPlanDir, { recursive: true });
+const ckptPlanPath = join(ckptPlanDir, "CheckpointPlan.v1.json");
+writeFileSync(ckptPlanPath, JSON.stringify({
+  schema_version: "CheckpointPlan/v1",
+  run_id: runId,
+  staging_root: join(roundDir, "staging"),
+  selections: [{ lane: evalLane, checkpoint_dir: args.adapter_path, staged_name: `${runId}_eval` }],
+}, null, 1) + "\n", "utf8");
+const planned = await runCapture("python3", [ckptPlanGen, "--config", ckptPlanPath, "--out", ckptPlanDir], 120_000, evalChildEnvOf());
+if (planned.code !== 0) {
+  return ({ started: false, error: "checkpoint_plan_failed", eval_round: roundDir, stderr_tail: planned.stderr.slice(-800) });
+}
+// ⑤ 编排件（base_url 显式取自 service manifest 端口——G11 收口：编排/runner 端口缺省分歧在产品路径不生效）
+// 批C2 E6 卡点修复②：--prompt-renderer 生成期注入（内核 generate_eval_orchestration 在 --eval-runner
+// 在场时必填〔D58 生成期即拒〕。渲染器与执行链同值单源：pin 内 atf-admit-training-data）
+const port = Number((manifest["request_defaults"] as Record<string, unknown> | undefined)?.["port"] ?? (JSON.parse(readFileSync(args.service_config, "utf8")) as Record<string, unknown>)["port"] ?? 8322); // D219: 双缺席兜底(manifest 无 port 键时 undefined 拼出 NaN 端口,32 请求全挂实锚)
+const orchDir = join(roundDir, "orch");
+const promptRendererPath = skill("atf-admit-training-data", "render_prompt.py");
+// 组装单点 buildEvalOrchArgs——只有「把任务目录交给内核」一种形态（逐类输入由内核按槽位表派生）
+const orchArgs = buildEvalOrchArgs({
+  orchestration, serviceDir, ckptPlanDir, orchDir, runner, promptRenderer: promptRendererPath,
+  port, envProfile, concurrency, runDir,
+});
+// 内核逐类检查评估资产／分区清单／字段配置：哪一类缺什么由内核原话带回（stderr_tail）
+const orchPlanned = await runCapture("python3", orchArgs, 120_000, evalChildEnvOf());
+if (orchPlanned.code !== 0) {
+  return ({ started: false, error: "orchestration_plan_failed", eval_round: roundDir, stderr_tail: orchPlanned.stderr.slice(-800) });
+}
+// ⑥ tmux 后台执行编排（服务自启→健康等待→staging→runner→回灌）；runner 附加参数经 $@ 透传
+mkdirForce(cfg.logDir);
+const { execSync } = await import("node:child_process");
+// 批㊶-ISO E1：编排会话同入命名域（launch 域——pre-kill/new-session 同目标名）；命令走 tmuxCommand
+// 批㊶-P1 S1：编排基名作用域化（run_id 入名——并发 run 各占各的编排会话）
+// D14：--prompt-mode 单源传解析值（继承训练/显式——不再硬编码 mode0；eval_orchestration.sh 经 "$@" 转发 runner）
+const orchSessionName = resolveLaunchSessionName(evalOrchSessionBase(runId));
+try { execSync(tmuxCommand(`kill-session -t ${orchSessionName} 2>/dev/null`)); } catch { /* 无旧 */ }
+// E5·H2：编排会话命令 env 前缀注入（HOME＝实例根＋ATF_APPROVAL_LEDGER 若设）——
+// 编排脚本内 ${ATF_APPROVAL_LEDGER:-${HOME}/...} 运行时解析不随 tmux 旧服务端
+// env 分轴漂移（训练链 ledgerEnvPrefixForShell 同构扩展）
+// D263-K5：tee 目标父目录预建——目录缺失时 tee -a 开文件即败→SIGPIPE 杀编排→
+// tmux 秒退零产物零日志（1109-4 实锚）。
+mkdirSync(cfg.logDir, { recursive: true });
+execSync(tmuxCommand(`new-session -d -s ${orchSessionName} "${evalTmuxEnvPrefixOf()}bash ${orchDir}/eval_orchestration.sh --prompt-renderer ${skill("atf-admit-training-data", "render_prompt.py")} --coordinate qwen3_vl --prompt-mode ${promptMode.mode} 2>&1 | tee -a ${cfg.logDir}/eval-orchestration.log"`));
+// 起编排后读它写下的状态并探活，再回执——不恒报「已启动」。编排脚本查不到放行记录时会写
+// 「等待放行」的状态件并以 0 退出；首步即败时会话秒退、不留状态与产物（1109-4 实锚）。
+const orchLogPath = join(cfg.logDir, "eval-orchestration.log");
+await new Promise((r) => setTimeout(r, cfg.evalLaunchSettleMs ?? 3_000));
+// P-修12：探活闭包供启动结算与结束叫醒两处共用（launch 域解析——与起编排同目标名）
+const isOrchAlive = (): boolean => {
+  try { execSync(tmuxCommand(`has-session -t ${orchSessionName}`), { timeout: 10_000 }); return true; }
+  catch { return false; }
+};
+const sessionAlive = isOrchAlive();
+const outputsDir = evalOutputsDirOf(roundDir);
+const readOutputJson = <T>(name: string): T | null => {
+  try { return JSON.parse(readFileSync(join(outputsDir, name), "utf8")) as T; } catch { return null; }
+};
+const orchestrationState = readOutputJson<Record<string, unknown>>("state.json");
+const orchestrationBlock = readOutputJson<Record<string, unknown>>("orch-block.json");
+const ingest = readOutputJson<{ state?: unknown }>("ingest.json");
+const completed = ingest?.state === "eval_complete";
+const logTail = (() => {
+  try { return readFileSync(orchLogPath, "utf8").trim().split("\n").slice(-40).join("\n"); } catch { return ""; }
+})();
+// 远端容器执行时放行记录没登记：编排脚本打印 eval_release_not_recorded 后以 78 退出（不写状态件）
+const waitingForRelease = orchestrationState?.["state"] === "waiting_for_start" || logTail.includes("eval_release_not_recorded");
+// 放行账本两处路径：登记时内核固定写 <实例根>/.atf/approval-ledger/eval-release.jsonl；编排脚本查的是
+// ${ATF_APPROVAL_LEDGER:-$HOME/.atf/...}——实例另设了 ATF_APPROVAL_LEDGER 时两边就不是同一本账
+const recordedLedger = join(resolveEvalInstanceRoot().root, ".atf", "approval-ledger", "eval-release.jsonl");
+const releaseLedger = {
+  recorded: recordedLedger,
+  orchestration: process.env["ATF_APPROVAL_LEDGER"]?.trim() || recordedLedger,
+};
+const launchFacts = {
+  eval_round: roundDir, run_id: runId, tmux: orchSessionName,
+  serving_models: expectedModels, service_manifest: join(serviceDir, "service_manifest.json"),
+  prelaunch_report: reportPath,
+  env_profile: envProfile, env_profile_source: envProfileSource,
+  ...(approvalEntryId !== undefined ? { approval_entry_id: approvalEntryId } : {}),
+  prompt_mode: promptMode.mode, prompt_mode_source: promptMode.source,
+  concurrency,
+  ...(args.concurrency_reason !== undefined ? { concurrency_reason: args.concurrency_reason } : {}),
+};
+if (waitingForRelease) {
+  return ({
+    ...launchFacts, started: false, error: "eval_orchestration_waiting_for_release",
+    release_ledger: releaseLedger, orchestration_state: orchestrationState, log_tail: logTail,
+    note: `评估没起来：编排在等放行——它在 ${releaseLedger.orchestration} 里没找到这次的放行记录。放行记录已登记（登记时写的是 ${releaseLedger.recorded}）。两个路径不同＝登记与编排查的不是同一本账，对齐后再调一次按段推进的 checkpoint_eval 段；路径相同＝账本里没有这次的记录，或服务配置在放行后被重新生成（SHA 对不上）——重调一次重走确认链，不要手工补录账本`,
+  });
+}
+if (!sessionAlive && !completed) {
+  return ({
+    ...launchFacts, started: false, error: "eval_orchestration_exited_early",
+    ...(orchestrationBlock !== null ? { orchestration_block: orchestrationBlock } : {}),
+    log_tail: logTail,
+    note: orchestrationBlock !== null
+      ? `评估没起来：编排启动后在「${String(orchestrationBlock["block"] ?? "")}」这一步失败退出了。失败块里的下一步提示：${String(orchestrationBlock["next_action"] ?? "")}。按提示处理后再调一次；同一环节连着两次失败要把失败块原文发给用户，由用户决定`
+      : "评估没起来：编排启动后马上退出了，没有留下任何状态与产物。看回执里的编排日志尾部定位原因（常见：日志目录不可写、编排脚本首步报错），处理后再调一次",
+  });
+}
+// 批㊶-M M-3 段事实轨：编排确实起来了才登记（evaluate 段）
+appendSegmentFact(runDir, "evaluate", "atf_evaluate");
+// 批㊶-N N-5：会话绑定
+const sessionIdEval = sessionIdOf(exec);
+if (sessionIdEval !== undefined) appendBinding(runDir, sessionIdEval);
+// 批B1：会话账本绑定（auto_tool——显式传入与当前绑定不同时返回体带 rebound_from；fail-open）
+const rebound = bindToolRunSuccess(exec, runId, runResolution.workspace, "auto_tool", args.run_id);
+// 批㊶-TRAIN-OBS-FIX2 T1：内核侧会话绑定（评估接管成功路径——评估类一并覆盖；
+// fail-open 沿 appendBinding 语义——消费点兜底，不阻塞编排启动主流程）
+try { if (cfg.bindRun !== undefined) await cfg.bindRun(runId); } catch { /* fail-open */ }
+// P-修12：评估结束叫醒挂在成功出口（按段推进与直接调执行体都经本函数——同一处挂）
+registerEvalCompletionWake(runId, roundDir, exec, isOrchAlive, cfg.evalWakePollMs ?? 60_000);
+return ({
+  ...launchFacts, started: true,
+  release: "eval-release 账本已登记（config sha256）",
+  // 字段配置逐类由内核派生，harness 侧不再持有一份，也就不再计算口径
+  field_config: null, field_config_source: "per_doc_derived", eval_caliber: null,
+  ...rebound,
+  note: completed
+    ? "评估编排已启动并已完成（评估轮的 outputs/ 下已有回灌件）——用 atf_evaluate status 查四件套与指标"
+    : "编排后台执行中（服务自启→staging→run_formal_eval→回灌，runner --model 取 manifest 期望名）——status 查询 receipt/四件套/model 标签",
+});
+  })();
+  return { receipt, cardShown, ...(cardAnswer !== undefined ? { cardAnswer } : {}) };
+};
+
+/** 跑联合分析执行体（入口并一：从 atf_analyze_badcases 的执行体抽出成导出函数——「按段推进」
+ *  的 badcase_analysis 段经 index.ts 装配注入调同一份；工具入口改薄壳调它，回执逐键不变。
+ *  600 秒同步、一律走内核联合入口的现行为原样搬入）。 */
+export const executeJointAnalysis = async (
+  cfg: EvalToolsConfig,
+  args: { run_id?: string; lane?: string; cluster_reviews?: string; review_check?: string; workspace_path?: string },
+  exec: { agent?: unknown; callId?: string; signal?: unknown },
+): Promise<LaunchExecutionOutcome> => {
+  const receipt = await (async (): Promise<Record<string, unknown>> => {
+// 批B1：run_id 缺省解析（显式＞会话绑定；无绑定＝run_binding_required＋候选）
+const runResolution = resolveToolRun(cfg.runsRoot, exec, args.run_id, canonicalRunRootsOf(cfg), (args as { workspace_path?: unknown }).workspace_path as string | undefined);
+if (!runResolution.ok) return (runResolution.payload);
+const runId = runResolution.runId;
+const runDir = runResolution.runDir;
+// 坏例分析一律走内核联合入口（评估输入按单据类型从槽位取）：单类专用的五个入参已退役，传了就拒
+const retiredInputs = retiredInputsOf(args, ["eval_assets_dir", "doc_type", "style_cluster_manifest", "coordinate_space", "gt_coordinate_space"]);
+if (retiredInputs.length > 0) {
+  return ({
+    ok: false, error: "analyze_inputs_not_needed", run_id: runId, retired_inputs: retiredInputs,
+    note: `${retiredInputs.join("／")} 不再需要：坏例分析不论几类单据都走内核联合入口，评估输入按单据类型从槽位取。去掉这些参数后重推`,
+  });
+}
+const jointScript = join(cfg.kernelDir, "skills", "atf-analyze-badcases", "scripts", "run_joint_analysis.py");
+if (!existsSync(jointScript)) {
+  return ({ ok: false, error: "skill_script_missing", script: jointScript, note: "pin 内技能脚本缺失——核 kernelDir 装配" });
+}
+const docTypes = listDocSlots(runDir).map((slot) => slot.doc_type);
+const jointOut = join(runDir, "analysis");
+// 审阅件的相对路径按会话工作区解析（模型的文件工具都以它为基准；原样交给内核脚本会按脚本自己的
+// 工作目录找——2026-12-03 回放实测报找不到文件）。取不到会话工作区时原样透传
+const sessionCwd = sessionCwdOfExec(exec);
+const reviewPathOf = (value: unknown): string | null => {
+  const text = typeof value === "string" ? value.trim() : "";
+  return text === "" ? null : (isAbsolute(text) || sessionCwd === undefined ? text : resolve(sessionCwd, text));
+};
+const clusterReviews = reviewPathOf(args.cluster_reviews);
+const reviewCheck = reviewPathOf(args.review_check);
+const jointArgs = [jointScript, "--run", runDir, "--output-dir", jointOut,
+  ...(typeof args.lane === "string" && args.lane.trim() !== "" ? ["--lane", args.lane.trim()] : []),
+  // 审阅件入口：联合链本身支持 --cluster-reviews/--review-check，此处只是把它接到工具面
+  ...(clusterReviews !== null ? ["--cluster-reviews", clusterReviews] : []),
+  ...(reviewCheck !== null ? ["--review-check", reviewCheck] : [])];
+const joint = await runCapture("python3", jointArgs, 600_000, evalChildEnvOf());
+if (joint.code !== 0) {
+  return ({
+    ok: false, step: "joint_analysis", exit_code: joint.code, analysis_dir: jointOut,
+    stderr_tail: joint.stderr.slice(-800),
+    doc_types: docTypes,
+    note: "坏例分析失败（内核联合入口非零退出）——按 stderr 修正后重试；输入缺失时内核以 joint_slot_labels_missing 列出候选路径",
+  });
+}
+const viewerPath = join(jointOut, "viewer", "viewer.html");
+// 批B1：会话账本绑定（auto_tool——成功动作才绑定，显式传入与绑定不同带 rebound_from）
+const rebound = bindToolRunSuccess(exec, runId, runResolution.workspace, "auto_tool", args.run_id);
+return ({
+  ok: true,
+  run_id: runId,
+  doc_types: docTypes,
+  analysis_dir: jointOut,
+  report: join(jointOut, "report", "report.md"),
+  viewer: viewerPath,
+  // F7：回执必须给可点开的 URL——首选 viewer 走 /atf-ui/viewer/<runId>/（路由自己发现现役 viewer 清单）
+  ...(existsSync(viewerPath)
+    ? {
+        viewer_url: `/atf-ui/viewer/${encodeURIComponent(runId)}/`,
+        viewer_url_note: "viewer_url 原样打开即可（在已登录的 dsh web 会话里，不要再往后拼子路径）；不要取磁盘路径在本地打开，否则相对图片路径会裂",
+      }
+    : {}),
+  // F8：审阅覆盖透传（内核 stdout 顶层 review_coverage/incomplete；解析不到＝null＋
+  // incomplete_reason=chain_output_missing——覆盖度未知时不假装已审阅完整）
+  ...reviewCoverageOf(joint.stdout),
+  ...rebound,
+  note: `逐类分析完成（${docTypes.join("、")}）：一份报告＋一个查看器，按单据/模式可筛选`,
+});
+  })();
+  return { receipt };
+};
+
 
 /** eval_labels 首行 image 相对路径的根目录确定性解析：assets 上级优先，assets 本身次之，未中返回 null。 */
 export function resolveImagesRoot(assetsDir: string): string | null {

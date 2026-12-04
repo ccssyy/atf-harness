@@ -29,8 +29,8 @@ import {
   trainingOutputDirOf,
 } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
 import {
-  buildEvalTools,
   evalStatus,
+  executeEvalStart,
   resolveEvalInstanceRoot,
 } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 
@@ -220,13 +220,13 @@ print(json.dumps({"out": out}))`);
     writeFileSync(join(adapterDir, "adapter_model.safetensors"), "x");
     const serviceConfig = tempRoot("e5-svc-");
     writeFileSync(join(serviceConfig, "svc.json"), JSON.stringify({ port: 5031, max_num_seqs: 4, base_model_name: "awq-base-mock" }));
-    const tools = buildEvalTools({ get: () => undefined }, { resolveEvalRound: stubEvalRound, runsRoot, logDir: tempRoot("e5-logs-"), kernelDir: pin }) as unknown as DshToolLike[];
-    const evaluate = tools.find((t) => t.name === "atf_evaluate");
-    if (evaluate === undefined) throw new Error("atf_evaluate 未注册");
-    const result = (await evaluate.execute(
-      { action: "start", run_id: "e5-env", adapter_path: adapterDir, service_config: join(serviceConfig, "svc.json"), env_profile: "torch291", lane: "goods" },
+    // 入口并一迁移：经抽出的评估启动执行体（工具入口薄壳调的同一份；取 .receipt）
+    const result = (await executeEvalStart(
+      { get: () => undefined },
+      { resolveEvalRound: stubEvalRound, runsRoot, logDir: tempRoot("e5-logs-"), kernelDir: pin },
+      { run_id: "e5-env", adapter_path: adapterDir, service_config: join(serviceConfig, "svc.json"), env_profile: "torch291", lane: "goods" },
       fakeExec,
-    )) as Record<string, unknown>;
+    )).receipt;
     // prelaunch 快出（快败面在审批卡前）——genService 产物已落盘，child_home 实锚 env 传递
     expect(result["error"]).toBe("prelaunch_report_failed");
     const manifest = JSON.parse(readFileSync(join(String(result["eval_round"]), "service", "service_manifest.json"), "utf8")) as Record<string, unknown>;

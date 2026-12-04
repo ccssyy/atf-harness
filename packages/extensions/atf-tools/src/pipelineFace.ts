@@ -82,8 +82,8 @@
  *   walkthrough_run_dir_not_empty 收缩为「非空但缺合法 run.json」兜底（错误回流
  *   kernelErrorFace 指引补齐 run.json，不引导换 run）。
  *   退出码：0 贯通／2 有拒绝（越序等，blocked）／3 环境错误。
- *   摘要面（E10b）：真内核段模式摘要落盘不落 stdout——stdout 解析缺席时回读内核
- *   缺省落点 <runDir>/stage-<段>.summary.json（同一份内核摘要；run_id/stage 双对账
+ *   摘要面（E10b）：真内核段模式摘要 stdout 回传（D24 配对面）为主，落盘缺省落点
+ *   <runDir>/stage-<段>.summary.json 回读兜底（同一份内核摘要；run_id/stage 双对账
  *   防陈旧件），rejections／聚类证据五键等既有透传面据此在真跑下生效。
  *
  * 事实轨与绑定（A2/A3 延续）：exit 0 → appendSegmentFact(runDir, 映射键, 本工具)＋
@@ -333,9 +333,140 @@ const clusterDigestLineOf = (receipt: Record<string, unknown>): string | null =>
   return null;
 };
 
+/** 第 15 段（checkpoint_eval）的用户面三句（P-基6/8/9/10/25 的口径——按段状态说话，
+ *  不点专用工具名；段新键 started/metrics_summary/orchestration_block/eval_state 在
+ *  stageExtras 并入后在场，按它分派；其余形态回落通用缺省）。 */
+const evalStageUserSummaryOf = (receipt: Record<string, unknown>, ok: boolean, stageLabel: string): UserSummary => {
+  if (receipt["started"] === true) {
+    return {
+      conclusion: "评估已启动",
+      stage: "评估服务与编排在后台跑（起服务→对齐检查点→正式评测→回灌结果）",
+      next: "评估完成会叫醒，届时再调按段推进的 checkpoint_eval 段看结果并继续",
+    };
+  }
+  if (ok) {
+    // 指标摘要带 F1 之类的指标（用户面说评估完成——P-基8 的通过态）
+    const metricsRec = receipt["metrics_summary"] !== null && typeof receipt["metrics_summary"] === "object"
+      ? receipt["metrics_summary"] as Record<string, unknown>
+      : null;
+    const microRec = metricsRec !== null && metricsRec["micro"] !== null && typeof metricsRec["micro"] === "object"
+      ? metricsRec["micro"] as Record<string, unknown>
+      : null;
+    const f1 = typeof metricsRec?.["f1"] === "number" ? metricsRec["f1"] as number
+      : typeof microRec?.["f1"] === "number" ? microRec["f1"] as number : null;
+    return {
+      conclusion: `评估跑完了${f1 !== null ? `——F1 ${String(f1)}` : ""}`,
+      stage: "评估产物（指标摘要与四件套）已落到这一轮的 eval 目录",
+      next: "继续调按段推进的 badcase_analysis 段做坏例分析",
+    };
+  }
+  const block = receipt["orchestration_block"];
+  if (block !== null && typeof block === "object") {
+    const blockRec = block as Record<string, unknown>;
+    return {
+      conclusion: "评估没起来，已停止",
+      stage: `${String(blockRec["block"] ?? "编排某一步失败")}：${String(blockRec["detail"] ?? "")}`,
+      next: blockRec["retry_forbidden"] === true
+        ? "同一环节已失败两次，不再重试——把失败情况交给用户决定"
+        : `按失败块的提示处理（${String(blockRec["next_action"] ?? "看编排日志定位原因")}），排障后再调按段推进的 checkpoint_eval 段`,
+    };
+  }
+  if (receipt["eval_state"] === "waiting_for_release") {
+    // 片 0 的口径：两处账本不是同一本（评估工具 eval_orchestration_waiting_for_release 那组现成话）
+    return {
+      conclusion: "评估在等放行",
+      stage: "放行记录已登记，但编排脚本在它查的账本里没找到——两处账本不是同一本账时最常见",
+      next: "核对回执里两处账本路径；对齐后再调按段推进的 checkpoint_eval 段出放行卡，不要手工补录账本",
+    };
+  }
+  if (receipt["eval_state"] === "running") {
+    return {
+      conclusion: "评估在跑",
+      stage: "编排在后台推进（起服务→评测→回灌），还没有终局产物",
+      next: "评估完成会叫醒；也可以稍后再调按段推进的 checkpoint_eval 段看进度",
+    };
+  }
+  if (typeof receipt["error"] === "string" && receipt["error"] !== "") {
+    // 启动链第一步失败（P-修14）——真因的人话在回执 note，这里给三句骨架
+    return {
+      conclusion: "评估没有启动成功",
+      stage: "停在准备阶段（未消耗审批与显卡）",
+      next: "按回执 note 里的说明补齐后，带上配置路径再调按段推进的 checkpoint_eval 段",
+    };
+  }
+  if (Array.isArray(receipt["reason_codes"]) && (receipt["reason_codes"] as unknown[]).includes("walkthrough_eval_result_missing")) {
+    // 没带评估配置（P-基25）——note 里有点名的必填键清单
+    return {
+      conclusion: "评估还没跑过——缺评估服务配置",
+      stage: "缺 eval_config（评估服务配置文件路径）",
+      next: "按回执 note 列的必填键写好配置，带上配置路径再调本段（checkpoint_eval）",
+    };
+  }
+  return {
+    conclusion: `${stageLabel}没跑成`,
+    stage: "停在本段，前面的产物没有被改",
+    next: "按回执里的说明补齐条件后重试；连续没成功会升级给你处理",
+  };
+};
+
+/** 第 16 段（badcase_analysis）的用户面三句——通过态说报告与查看器落在哪（P-基12① 的
+ *  口径）；没跑成（联合分析也没救回）时点名常见原因，不点专用工具名。 */
+const badcaseStageUserSummaryOf = (receipt: Record<string, unknown>, ok: boolean, stageLabel: string): UserSummary => {
+  if (!ok) {
+    return {
+      conclusion: `${stageLabel}没跑成`,
+      stage: "坏例报告与查看器没有落盘；联合分析也未能补跑成功（常见原因：评估产物不在场，分析无从做起）",
+      next: "按回执里的原因处理后重调本段（badcase_analysis）",
+    };
+  }
+  const outputs = receipt["badcase_outputs"] !== null && typeof receipt["badcase_outputs"] === "object"
+    ? receipt["badcase_outputs"] as Record<string, unknown>
+    : null;
+  return {
+    conclusion: "坏例分析跑完了",
+    stage: outputs !== null
+      ? `报告与查看器已落盘：${String(outputs["report_path"] ?? "?")}｜${String(outputs["viewer_path"] ?? "?")}`
+      : "报告与查看器已落到这个 run 目录的 analysis/ 下",
+    next: "继续调按段推进的 iteration_proposal 段，结合指标与坏例写下一轮迭代建议",
+  };
+};
+
+/** 第 17 段（iteration_proposal）的用户面三句——通过＝流程走完；卡上三种答案各说各的下手。 */
+const proposalStageUserSummaryOf = (receipt: Record<string, unknown>, ok: boolean, stageLabel: string): UserSummary => {
+  if (ok) {
+    return {
+      conclusion: "流程走完——迭代建议已采纳落盘",
+      stage: "建议文件已落到 analysis/iteration-recommendations.md（首行带来源标记）",
+      next: "下一轮训练可按建议调整后重新发起；要改方向直接说",
+    };
+  }
+  if (receipt["card_answer"] === "改一改再出") {
+    return {
+      conclusion: "你选了改一改再出——建议没有落盘",
+      stage: "修改意见随回执带给模型了（没说要改什么时会先问你）",
+      next: "说要改的地方，改完带上建议文本再调按段推进的 iteration_proposal 段",
+    };
+  }
+  if (receipt["card_answer"] === "先不采纳") {
+    return {
+      conclusion: "你决定先不采纳这份建议",
+      stage: "建议没有落盘，流程停在这一步",
+      next: "想好下一步（改建议、换思路或就此收尾）直接说",
+    };
+  }
+  return {
+    conclusion: `${stageLabel}没跑成`,
+    stage: "还没有可采纳的建议文件",
+    next: "按回执 note 里的说明写一份建议，带上建议文本再调本段（iteration_proposal）",
+  };
+};
+
 /** 段回执 → 用户面三句话（业务语言；成败都说清停在哪、下一步是什么）。 */
 export const stageUserSummaryOf = (receipt: Record<string, unknown>, ok: boolean, stage: string): UserSummary => {
   const stageLabel = STAGE_BUSINESS[stage] ?? "这一段";
+  if (stage === "checkpoint_eval") return evalStageUserSummaryOf(receipt, ok, stageLabel);
+  if (stage === "badcase_analysis") return badcaseStageUserSummaryOf(receipt, ok, stageLabel);
+  if (stage === "iteration_proposal") return proposalStageUserSummaryOf(receipt, ok, stageLabel);
   if (ok) {
     const clusterDigest = stage === "family_split" ? clusterDigestLineOf(receipt) : null;
     if (clusterDigest !== null) {
@@ -2220,7 +2351,7 @@ export const labelQcResumeHintOf = (stage: string, code: number | null): Record<
   if (stage !== "label_qc" || code !== 2) return {};
   return {
     next_action: "label_adjudication",
-    next: "待确认标注项未裁决——用 atf_label_qc_inspect 取 report_digest 与待裁决清单，逐项二选一后交 atf_label_qc_resolve 提交，再用**同一个 run_id** 重跑 label_qc 段",
+    next: "待确认标注项未裁决——读标注质检回执取 report_digest 与待裁决清单，逐项二选一后交 atf_label_qc_resolve 提交，再用**同一个 run_id** 重跑 label_qc 段",
     same_run_required: true,
     same_run_note: "禁止新建 run 绕过：新 run 会丢掉本轮已登记的体检结论与裁决留痕，实验下还会多出空壳目录",
   };
@@ -2636,10 +2767,82 @@ export const launchArtifactsOf = (
   };
 };
 
+/** 装配时注入的执行体结果（receipt 与工具自身回执逐键一致；card 两键给按段推进回执的
+ *  card_shown/card_answer——工具面自身不回显卡作答；形态与 trainingFace 的
+ *  LaunchExecutionOutcome 结构对齐，两文件不互相 import，靠 index.ts 装配处结构对账）。 */
+export interface StageExecutorOutcome {
+  receipt: Record<string, unknown>;
+  cardShown?: boolean;
+  cardAnswer?: string;
+}
+
+/** 上次训练未完成的事实（第 14 段出卡时卡面补显——取自内核 raw_response）。 */
+export interface StageTrainingFailureFacts {
+  exit_code?: number | null;
+  log_dir?: string | null;
+  steps_done?: number | null;
+  steps_expected?: number | null;
+}
+
+/** 装配时注入的三个执行体（实现方案第三节 harness 仓第 1 条——装配时注入解循环依赖：
+ *  本文件不 import trainingFace，只使用传入的函数；index.ts 装配处传抽出的导出函数——
+ *  startTraining＝executeTrainingStart、startEvaluation＝executeEvalStart、
+ *  runJointAnalysis＝executeJointAnalysis（第 16 段不自己定位内核脚本，经它接）。 */
+export interface PipelineStageDeps {
+  startTraining?: (args: {
+    train_sh?: string;
+    run_id: string;
+    prelaunch_report?: string;
+    previous_failure?: StageTrainingFailureFacts;
+    /** 第 14 段把自己已解析出的任务目录带过去——启动执行体不再按任务号解析第二遍（两边的
+     *  解析口径不同：段内认的布局执行体的解析不一定认，曾让通道冒烟在确认卡之前被路径校验拒）。
+     *  缺席时执行体回落既有三档解析。 */
+    run_dir?: string;
+  }, exec: { agent?: unknown; callId?: string; signal?: unknown }) => Promise<StageExecutorOutcome>;
+  startEvaluation?: (args: {
+    run_id?: string;
+    adapter_path?: string;
+    lane?: string;
+    prompt_mode?: string;
+    service_config?: string;
+    env_profile?: string;
+    deploy?: string;
+    concurrency?: number;
+    concurrency_reason?: string;
+  }, exec: { agent?: unknown; callId?: string; signal?: unknown }) => Promise<StageExecutorOutcome>;
+  runJointAnalysis?: (args: {
+    run_id?: string;
+    lane?: string;
+    cluster_reviews?: string;
+    review_check?: string;
+    workspace_path?: string;
+  }, exec: { agent?: unknown; callId?: string; signal?: unknown }) => Promise<StageExecutorOutcome>;
+}
+
+/** 第 15 段启动评估的适配器目录（界面侧解析——实现方案第二节第 2 条：任务目录 training/
+ *  下最新的、带适配器权重的检查点，checkpoint-<N> 按编号数值序取最大）。与 trainingFace
+ *  状态查询的枚举同口径但此处自读目录——本文件不 import trainingFace（循环依赖硬约束，
+ *  执行体一律经 deps 注入）。找不到返回 undefined——执行体的 adapter_path_missing 快败面。 */
+const latestAdapterDirOf = (runDir: string): string | undefined => {
+  const trainingDir = join(runDir, "training");
+  let best: { step: number; dir: string } | null = null;
+  try {
+    for (const entry of readdirSync(trainingDir, { withFileTypes: true })) {
+      const m = /^checkpoint-(\d+)$/.exec(entry.name);
+      if (entry.isDirectory() && m !== null && existsSync(join(trainingDir, entry.name, "adapter_model.safetensors"))) {
+        const step = Number(m[1]);
+        if (best === null || step > best.step) best = { step, dir: join(trainingDir, entry.name) };
+      }
+    }
+  } catch { /* 无 training 目录＝无检查点 */ }
+  return best?.dir;
+};
+
 export const buildPipelineTool = (
   ctx: { get(service: string): unknown },
   pipelineCommand: string,
   pipelineTimeoutMs: number,
+  deps?: PipelineStageDeps,
 ): unknown => {
   const tool = defineTool({
     name: "atf_pipeline_stage",
@@ -3049,6 +3252,20 @@ export const buildPipelineTool = (
         type: "integer",
         description: "随机种子（可选；记入倍率账，缺省 0）。只在 training_prep 段且本次实际装配时生效，其它情况忽略",
       },
+      // 入口并一（P-修8 修订）：三个界面侧参数——不传给内核脚本（段命令 argv 零追加，
+      // 内核参数面闭集不变）；哪个段消费由 execute 的段分叉决定，其它段忽略不报错。
+      proposal: {
+        type: "string",
+        description: "迭代建议全文（可选；只在 iteration_proposal 段消费）：按技能说明结合指标摘要与坏例报告写好的建议文本，带上它调本段才会上建议卡与落盘；其它段忽略",
+      },
+      eval_config: {
+        type: "string",
+        description: "评估服务配置文件路径（EvalServiceConfig/v1 JSON，可选；只在 checkpoint_eval 段消费）：按技能说明写好配置（port/TP/显存/mm 像素对/adapters 挂载表等必填项）后带上路径调本段，没带时回执说明要写什么；其它段忽略",
+      },
+      env_profile: {
+        type: "string",
+        description: "环境档案名（可选；只在 checkpoint_eval 段消费）：评估环境配置层——端口/连接机器事实的数据源，缺省按实例档案目录派生；其它段忽略",
+      },
     },
     output: {
       // 声明面（保守）：additionalProperties 保持开放；零 required；只声明跨返回路径
@@ -3191,12 +3408,31 @@ export const buildPipelineTool = (
           style_cluster_state: { type: "object", additionalProperties: true, description: "聚类证据三键（内核摘要携带时——为什么开/没开聚类）" },
           visual: { type: "object", additionalProperties: true, description: "看图通道两态回执（candidate_build 段——mode:plan_only 带清单路径；mode:readings 带判读件路径）" },
           field_config: { type: "object", additionalProperties: true, description: "field_config_invalid 的结构化错误体（原样透出）" },
+          // ── 入口并一（P-修15）：后四段回执的新键（约定 2026-12-04 第二节第 4 条）──
+          reason_codes: { type: "array", items: { type: "string" }, description: "本次段结果的内核原因码（后四段——从内核摘要 results[0].reason_codes 平铺到顶层；内核摘要文档本身没有顶层码；无结果条目时缺席）" },
+          next_stage: { type: "string", description: "下一次该调的段名（后四段）：段通过＝段表里的下一段；已启动或判在跑、等叫醒＝本段名；前序检查失败＝内核点名的上游段；没有明确的下一次调用时缺席" },
+          started: { type: "boolean", description: "true＝本次调用已把训练/评估起起来（第 14/15 段启动执行体成功出口）；缺席＝本次没有启动动作" },
+          card_shown: { type: "boolean", description: "true＝本次调用出过确认卡（训练启动卡/评估放行卡）；false＝启动动作走了无人值守/审批面板；缺席＝没有启动动作" },
+          card_answer: { type: "string", description: "用户在确认卡上选的选项原文（卡答过才有——点选 label，自由输入兜底）" },
+          training_completion: { oneOf: [{ type: "object", additionalProperties: true }, { type: "null" }], description: "训练完成事实（第 14 段——内核 raw_response 原样：status/exit_code/steps_done/steps_expected/final_loss/checkpoint；判在跑时为 null）" },
+          eval_state: { oneOf: [{ type: "string" }, { type: "null" }], description: "评估现状（第 15 段——blocked/waiting_for_release/running，与状态查询同口径）" },
+          orchestration_block: { oneOf: [{ type: "object", additionalProperties: true }, { type: "null" }], description: "编排失败块原文（第 15 段——block/detail/attempts/retry_forbidden/next_action 五键在场）" },
+          eval_round: { oneOf: [{ type: "string" }, { type: "null" }], description: "评估轮目录（第 15 段）" },
+          metrics_summary: { oneOf: [{ type: "object", additionalProperties: true }, { type: "null" }], description: "完成轮指标摘要（第 15/17 段——metrics_summary.json 的指标）" },
+          eval_outputs: { oneOf: [{ type: "object", additionalProperties: true }, { type: "null" }], description: "评估四件套与回灌件的轮内相对路径（第 15/17 段——件名为键）" },
+          badcase_outputs: { oneOf: [{ type: "object", additionalProperties: true }, { type: "null" }], description: "分析报告与查看器路径（第 16/17 段——report_path/viewer_path）" },
+          badcase_excerpt: { oneOf: [{ type: "string" }, { type: "null" }], description: "坏例报告前 40 行（第 17 段——机械截取）" },
+          proposal_path: { type: "string", description: "建议文件路径（第 17 段——取自内核 raw_response.iteration_proposal，按约定改名后透出）" },
+          steps_done: { oneOf: [{ type: "number" }, { type: "null" }], description: "已跑步数（第 14 段判在跑/未跑够时——内核训练状态文件；状态文件不在为 null）" },
+          steps_expected: { oneOf: [{ type: "number" }, { type: "null" }], description: "预期步数（第 14 段——启动清单按 epochs×ceil(train_samples/global_batch) 派生）" },
+          started_at: { oneOf: [{ type: "string" }, { type: "null" }], description: "训练起跑时间（第 14 段判在跑时；取不到为 null）" },
+          launch_receipt: { type: "json", description: "第 14/15 段启动执行体的原回执（tmux/release/probe 等启动事实——与启动工具 start 回执同形；整体放键名下不平铺，避免与段回执自己的 exit_code/ok 撞语义）" },
         },
       },
       render: renderAsJsonText,
     },
     async execute(
-      args: { stage: string; run_id: string; experiment?: string; workspace_path?: string; source_root?: string; contract_candidate?: string; base_model_path?: string; assemble?: boolean; base_model_family?: string; auto_style_cluster?: string; style_clusters_source?: string; split_id?: string; allow_small_cluster_test?: boolean; merge_small_clusters?: boolean; grouping_preset?: string; negative_ratio_target?: string; max_total_tokens?: number; cutoff_len?: number; max_model_len?: number; image_min_pixels?: number; image_max_pixels?: number; pixel_pair_reason?: string; doc_type?: string; unit_bindings?: Record<string, unknown>; field_config?: string; train_all?: boolean; assignment_source?: string; reuse_experiment_setup?: boolean; token_provider?: string; retry_coordinate_pending?: boolean; visible_devices?: string; training_overrides?: Record<string, unknown>; grouping_proposal?: Record<string, unknown>; grouping_provenance?: string; grouping_quote?: string; grouping_confirm?: boolean; requested_group_count?: number; prompt_material_hint?: string; mode5_random?: number; mode5_advice_stats?: Record<string, unknown>; targeted_advice?: Record<string, unknown>; targeted_plan?: Record<string, unknown>; visual_readings?: Record<string, unknown>; visual_check?: Record<string, unknown>; visual_plan_only?: boolean; visual_wave_size?: number; oversample?: unknown; seed?: unknown },
+      args: { stage: string; run_id: string; experiment?: string; workspace_path?: string; source_root?: string; contract_candidate?: string; base_model_path?: string; assemble?: boolean; base_model_family?: string; auto_style_cluster?: string; style_clusters_source?: string; split_id?: string; allow_small_cluster_test?: boolean; merge_small_clusters?: boolean; grouping_preset?: string; negative_ratio_target?: string; max_total_tokens?: number; cutoff_len?: number; max_model_len?: number; image_min_pixels?: number; image_max_pixels?: number; pixel_pair_reason?: string; doc_type?: string; unit_bindings?: Record<string, unknown>; field_config?: string; train_all?: boolean; assignment_source?: string; reuse_experiment_setup?: boolean; token_provider?: string; retry_coordinate_pending?: boolean; visible_devices?: string; training_overrides?: Record<string, unknown>; grouping_proposal?: Record<string, unknown>; grouping_provenance?: string; grouping_quote?: string; grouping_confirm?: boolean; requested_group_count?: number; prompt_material_hint?: string; mode5_random?: number; mode5_advice_stats?: Record<string, unknown>; targeted_advice?: Record<string, unknown>; targeted_plan?: Record<string, unknown>; visual_readings?: Record<string, unknown>; visual_check?: Record<string, unknown>; visual_plan_only?: boolean; visual_wave_size?: number; oversample?: unknown; seed?: unknown; proposal?: string; eval_config?: string; env_profile?: string },
       exec: { agent?: unknown; callId?: string; signal?: unknown },
     ) {
       // fail-closed 参数面（先于审批——坏参数不消耗放行）：workspace_path 必填绝对路径；
@@ -4336,9 +4572,9 @@ let visualSummary: Record<string, unknown> | undefined;
           summary = null;
         }
       }
-      // E10b：真内核段模式摘要落盘不落 stdout（内核 main 缺省落点
-      // <runDir>/stage-<段>.summary.json）——stdout 缺席时回读该落盘原文（同一份内核
-      // 摘要，零二次解释；run_id/stage 双对账，陈旧件/他 run 件一律不采纳）。
+      // E10b：内核摘要 stdout 回传（D24 配对面）为主；stdout 解析缺席时回读落盘原文
+      // （内核 main 缺省落点 <runDir>/stage-<段>.summary.json——同一份内核摘要，零二次
+      // 解释；run_id/stage 双对账，陈旧件/他 run 件一律不采纳）。
       // 摘要在场（stdout 或落盘）即走既有透传面：rejections／style_cluster_state 等。
       if (summary === null && (result.code === 0 || result.code === 2)) {
         try {
@@ -4392,6 +4628,362 @@ let visualSummary: Record<string, unknown> | undefined;
       for (const [fieldId, zh] of fieldNamesOfFieldConfig(typeof args.field_config === "string" ? args.field_config.trim() : "")) {
         groupingFieldNames.set(fieldId, zh);
       }
+      // ── 入口并一（P-修8）：后四段在拿到段结果后按 args.stage 分叉 ────────────
+      // 内核段摘要条目（record() 条目——码在 results[] 里，摘要文档没有顶层 reason_codes，
+      // 约定 2026-12-04 更正）；missing＝内核补救目录的逐条 fix 行（指路的文字来源）。
+      const lateStage = args.stage === "training_run" || args.stage === "checkpoint_eval"
+        || args.stage === "badcase_analysis" || args.stage === "iteration_proposal";
+      const summaryResults = summary !== null && typeof summary === "object"
+        ? (summary as Record<string, unknown>)["results"]
+        : null;
+      const firstEntry = Array.isArray(summaryResults) && summaryResults.length > 0
+        && summaryResults[0] !== null && typeof summaryResults[0] === "object"
+        ? summaryResults[0] as Record<string, unknown>
+        : null;
+      const entryCodes = firstEntry !== null && Array.isArray(firstEntry["reason_codes"])
+        ? (firstEntry["reason_codes"] as unknown[]).map((code) => String(code))
+        : null;
+      const entryFixLines = firstEntry !== null && Array.isArray(firstEntry["missing"])
+        ? (firstEntry["missing"] as unknown[]).map((line) => String(line)).filter((line) => line !== "")
+        : [];
+      const entryRaw = firstEntry !== null && firstEntry["raw_response"] !== undefined
+        && firstEntry["raw_response"] !== null && typeof firstEntry["raw_response"] === "object"
+        ? firstEntry["raw_response"] as Record<string, unknown>
+        : null;
+      const trainingCompletion = entryRaw !== null && entryRaw["training_completion"] !== null
+        && typeof entryRaw["training_completion"] === "object"
+        ? entryRaw["training_completion"] as Record<string, unknown>
+        : null;
+      // 上次训练未完成的事实（第 14 段出卡卡面补显——failed 带退出码与日志路径、
+      // incomplete 带实际/预期步数；pending 无失败事实＝不传）
+      const stage14Failure = trainingCompletion !== null || typeof entryRaw?.["log_dir"] === "string" || typeof entryRaw?.["steps_done"] === "number"
+        ? {
+            ...(trainingCompletion !== null && typeof trainingCompletion["exit_code"] === "number" ? { exit_code: trainingCompletion["exit_code"] as number } : {}),
+            ...(typeof entryRaw?.["log_dir"] === "string" ? { log_dir: entryRaw["log_dir"] as string } : {}),
+            ...(typeof entryRaw?.["steps_done"] === "number" ? { steps_done: entryRaw["steps_done"] as number } : {}),
+            ...(typeof entryRaw?.["steps_expected"] === "number" ? { steps_expected: entryRaw["steps_expected"] as number } : {}),
+          }
+        : undefined;
+      // 第 14 段（training_run）分派：pending/failed/incomplete → 调注入的启动执行体
+      // （确认卡→登记放行→起训练→挂看门表——抽出前是 atf_run_training start 的主路；
+      // train_sh 从任务目录 launch/train.sh 取，启动前报告执行体自带 prelaunch* 扫描）。
+      // running → 渲染在跑不动手；通过/其余段 → 现状主路。deps 未注入（三参直装的既有
+      // 用例）时不出卡不起训练——保持现状主路形态。
+      const pendingCodes = ["walkthrough_training_pending", "walkthrough_training_failed", "walkthrough_training_incomplete"];
+      const stageLaunch = lateStage && args.stage === "training_run" && result.code === 2
+        && entryCodes !== null && entryCodes.some((code) => pendingCodes.includes(code))
+        && deps?.startTraining !== undefined
+        ? await deps.startTraining({
+            train_sh: join(runDir, "launch", "train.sh"),
+            run_id: args.run_id,
+            previous_failure: stage14Failure,
+            // 任务目录由本工具解析，直接带过去——执行体不再按任务号解析第二遍（段内认的
+            // 布局执行体的解析不一定认，工作区没在宿主注册时也会落空；见入口并一的预演与冒烟事实）
+            run_dir: runDir,
+          }, exec)
+        : null;
+      // 第 15 段（checkpoint_eval）分派：result_missing → 接启动评估执行体（放行卡→登记→
+      // 起编排；适配器目录由本工具从任务目录解析，评估服务配置与环境档案是本段的两个界面
+      // 侧可选参数 eval_config/env_profile，不传给内核脚本）。blocked/waiting_for_release/
+      // running 三码渲染现状不动手；没带 eval_config 不启动（P-基25——回执点名列必填键与
+      // 指路，不点专用工具名）；deps 未注入（三参直装的既有用例）时保持现状主路形态。
+      const evalResultMissing = lateStage && args.stage === "checkpoint_eval" && result.code === 2
+        && entryCodes !== null && entryCodes.includes("walkthrough_eval_result_missing");
+      const evalConfigGiven = typeof args.eval_config === "string" && args.eval_config.trim() !== "";
+      const evalLaunch = evalResultMissing && evalConfigGiven && deps?.startEvaluation !== undefined
+        ? await deps.startEvaluation({
+            run_id: args.run_id,
+            adapter_path: latestAdapterDirOf(runDir),
+            service_config: (args.eval_config as string).trim(),
+            ...(typeof args.env_profile === "string" && args.env_profile.trim() !== "" ? { env_profile: args.env_profile.trim() } : {}),
+          }, exec)
+        : null;
+      // 第 16 段（badcase_analysis）分派：不通过且注入了联合分析执行体 → 调它（P-修8——
+      // 与 atf_analyze_badcases 现在调的同一命令，本工具不自己定位内核脚本），跑完重跑
+      // 一次段方法判。重判通过＝分析落盘救回、ok 置真渲染指路；仍不通过＝分析没跑成
+      // （内核联合入口在评估标签缺席时 fail-closed——P-基12②「只有保留目录没有评估产物」
+      // 的现场走到这里），原因经执行体回执进 note。deps 未注入（三参直装的既有用例）时
+      // 保持现状主路。
+      const stage16Blocked = lateStage && args.stage === "badcase_analysis" && result.code === 2
+        && firstEntry !== null;
+      const jointRun = stage16Blocked && deps?.runJointAnalysis !== undefined
+        ? await deps.runJointAnalysis({ run_id: args.run_id, workspace_path: workspacePath }, exec)
+        : null;
+      // 第 17 段（iteration_proposal）建议卡分派（P-修10）：不通过且带了 proposal → 出建议
+      // 卡（三选项；答案含「采纳」才落盘 analysis/iteration-recommendations.md，首行来源
+      // 标记 `<!-- atf-proposal source=model run=<任务号> ts=<时间> -->`，落盘后重判一次）；
+      // 无人值守档不出卡——agent 自决采纳直接落盘重判（自决规则随片 4，本片默认）；没带
+      // proposal 不出卡，只渲染写建议指路（stageExtras 分派处）。
+      const stage17Blocked = lateStage && args.stage === "iteration_proposal" && result.code === 2
+        && firstEntry !== null;
+      const proposalText = typeof args.proposal === "string" ? args.proposal.trim() : "";
+      const proposalRecPath = join(runDir, "analysis", "iteration-recommendations.md");
+      let proposalOutcome: {
+        decision: "adopt" | "revise" | "reject" | "cancelled" | "no_pick" | "no_channel";
+        cardShown: boolean;
+        cardAnswer?: string;
+        custom?: string;
+      } | null = null;
+      if (stage17Blocked && proposalText !== "") {
+        if (permissionTierOf(ctx, exec) === "unattended") {
+          proposalOutcome = { decision: "adopt", cardShown: false };
+        } else {
+          const proposalSvc = ctx.get("userQuestions") as FormAskService | undefined;
+          if (proposalSvc === undefined || typeof proposalSvc.ask !== "function") {
+            // 提问通道缺席＝fail-closed 不落盘（card_shown 语义：通道缺席为假）
+            proposalOutcome = { decision: "no_channel", cardShown: false };
+          } else {
+            const proposalQuestion: ChoiceAskQuestion = {
+              id: `iteration-proposal-${args.run_id}`,
+              question: `迭代建议确认 — ${args.run_id}`,
+              header: "迭代建议",
+              detail: [
+                proposalText,
+                "采纳后建议落盘 analysis/iteration-recommendations.md（首行带来源标记）并重判本段，通过即流程走完；选「改一改再出」请在自由输入里说要改什么。",
+              ].join("\n\n"),
+              options: [
+                { label: "采纳", description: "建议落盘（analysis/iteration-recommendations.md），作为下一轮迭代的建议" },
+                { label: "改一改再出", description: "不落盘——在自由输入里说要改什么，改完带上建议文本再调本段" },
+                { label: "先不采纳", description: "不落盘；等你决定下一步" },
+              ],
+              multiSelect: false,
+            };
+            try {
+              const answers = await proposalSvc.ask({ questions: [proposalQuestion], agent: exec.agent, signal: exec.signal });
+              const answer = answers.answers[0];
+              const picked = [...(answer?.selected ?? [])].map((label) => String(label));
+              const custom = typeof answer?.custom === "string" ? answer.custom : "";
+              const pickedText = picked.join("");
+              proposalOutcome = {
+                decision: picked.includes("采纳") ? "adopt"
+                  : picked.includes("改一改再出") || custom.trim() !== "" ? "revise"
+                  : picked.includes("先不采纳") ? "reject"
+                  : "no_pick",
+                cardShown: true,
+                ...(pickedText !== "" || custom !== "" ? { cardAnswer: pickedText !== "" ? pickedText : custom } : {}),
+                ...(custom !== "" ? { custom } : {}),
+              };
+            } catch (cause) {
+              // 卡被关掉＝问过即真（约定第 4 条「确认、暂停、被关掉都算」）；其余异常＝通道异常为假
+              proposalOutcome = (cause as { code?: string }).code === "ASK_CANCELLED"
+                ? { decision: "cancelled", cardShown: true }
+                : { decision: "no_channel", cardShown: false };
+            }
+          }
+        }
+      }
+      // 段方法重判（第 16 段联合分析后／第 17 段建议落盘后各至多一次——P-修8/P-修10）：
+      // 同 argv 同 env 再跑一次驱动脚本，解析新摘要（stdout 优先、落盘回读兜底——与首判
+      // 同口径；run_id/stage 双对账防陈旧件）。
+      const rejudgeStage = async (): Promise<{ code: number | null; summary: Record<string, unknown> | null }> => {
+        const rerun = await runPipeline(pipelineCommand, argv, pipelineTimeoutMs,
+          { ATF_ACCESS_MODE: accessMode, ATF_APPROVAL_DECIDED_BY: approvalDecidedBy, ATF_PERMISSION_TIER: permissionTier });
+        let rerunSummary: Record<string, unknown> | null = null;
+        const rerunTrimmed = rerun.stdout.trim();
+        const rerunJsonStart = rerunTrimmed.indexOf("{");
+        if (rerunJsonStart >= 0) {
+          try {
+            const parsed = JSON.parse(rerunTrimmed.slice(rerunJsonStart)) as Record<string, unknown>;
+            if (parsed["run_id"] === args.run_id && parsed["stage"] === args.stage) rerunSummary = parsed;
+          } catch { /* 重判 stdout 非 JSON＝如实 null */ }
+        }
+        if (rerunSummary === null && (rerun.code === 0 || rerun.code === 2)) {
+          try {
+            const disk = JSON.parse(readFileSync(join(runDir, `stage-${args.stage}.summary.json`), "utf8")) as Record<string, unknown>;
+            if (disk["run_id"] === args.run_id && disk["stage"] === args.stage) rerunSummary = disk;
+          } catch { /* 落盘摘要不在场＝如实 null */ }
+        }
+        return { code: rerun.code, summary: rerunSummary };
+      };
+      const jointRejudge = jointRun !== null ? await rejudgeStage() : null;
+      // 采纳落盘（写盘失败＝跳过重判，回执按没写成如实回报）；无人值守档同形态，只是没出卡
+      let proposalRejudge: { code: number | null; summary: Record<string, unknown> | null } | null = null;
+      if (proposalOutcome?.decision === "adopt") {
+        let written = false;
+        try {
+          mkdirSync(join(runDir, "analysis"), { recursive: true });
+          writeFileSync(proposalRecPath, `<!-- atf-proposal source=model run=${args.run_id} ts=${new Date().toISOString()} -->\n${proposalText}\n`, "utf8");
+          written = true;
+        } catch { /* 写盘失败——不重判，回执按没写成回报 */ }
+        if (written) proposalRejudge = await rejudgeStage();
+      }
+      // 救回重判的结果（第 16/17 段互斥，至多一个非空）：通过＝段结果以重判为准——码、
+      // 事实键与 next_stage 都改按重判摘要取
+      const rescue = jointRejudge ?? proposalRejudge;
+      const rescuePassed = rescue !== null && rescue.code === 0 && rescue.summary !== null;
+      const rescueResults = rescue !== null && rescue.summary !== null
+        ? (rescue.summary as Record<string, unknown>)["results"]
+        : null;
+      const rescueEntry = Array.isArray(rescueResults) && rescueResults.length > 0
+        && rescueResults[0] !== null && typeof rescueResults[0] === "object"
+        ? rescueResults[0] as Record<string, unknown>
+        : null;
+      const rescueCodes = rescueEntry !== null && Array.isArray(rescueEntry["reason_codes"])
+        ? (rescueEntry["reason_codes"] as unknown[]).map((code) => String(code))
+        : null;
+      const rescueRaw = rescueEntry !== null && rescueEntry["raw_response"] !== undefined
+        && rescueEntry["raw_response"] !== null && typeof rescueEntry["raw_response"] === "object"
+        ? rescueEntry["raw_response"] as Record<string, unknown>
+        : null;
+      const factsCodes = rescueCodes ?? entryCodes;
+      const factsRaw = rescueRaw ?? entryRaw;
+      // 后四段共用的回执新键（约定第二节第 4 条）。next_stage：段通过＝段表下一段（末段
+      // 缺席）；已启动或判在跑、等放行、失败块（排障后再调本段）＝本段名；前序检查失败＝
+      // 内核点名的上游段；否则缺席。
+      const stageIdx = KERNEL_STAGE_ORDER.indexOf(args.stage);
+      const runningHere = entryCodes?.includes("walkthrough_training_running") === true
+        || entryCodes?.includes("walkthrough_eval_running") === true;
+      const evalWaitingHere = entryCodes?.includes("walkthrough_eval_waiting_for_release") === true
+        || entryCodes?.includes("walkthrough_eval_blocked") === true;
+      const upstreamNamed = entryCodes?.includes("walkthrough_upstream_not_ok") === true
+        && typeof entryRaw?.["upstream_stage"] === "string" && (entryRaw["upstream_stage"] as string) !== "";
+      const anyLaunch = stageLaunch ?? evalLaunch;
+      const nextStage = !lateStage
+        ? undefined
+        : (result.code === 0 || rescuePassed) && stageIdx >= 0 && stageIdx < KERNEL_STAGE_ORDER.length - 1
+          ? KERNEL_STAGE_ORDER[stageIdx + 1]
+          : anyLaunch !== null && anyLaunch.receipt["started"] === true
+            ? args.stage
+            : runningHere || evalWaitingHere
+              ? args.stage
+              : upstreamNamed
+                ? entryRaw?.["upstream_stage"] as string
+                : undefined;
+      const stageExtras: Record<string, unknown> = {};
+      if (lateStage) {
+        if (factsCodes !== null) stageExtras["reason_codes"] = factsCodes;
+        if (nextStage !== undefined) stageExtras["next_stage"] = nextStage;
+        // 内核事实键提到顶层，与 raw_response 同名（约定第 4 条；例外 proposal_path←
+        // iteration_proposal；另带在跑现场的步数三键——P-基4③ 的断言面）。键在
+        // raw_response 里才挂（缺席不造 null；training_completion 判在跑时是显式 null）。
+        // 救回重判通过时改按重判摘要的 raw_response 取（factsRaw——首判的 missing/excerpt
+        // 不再顶在回执上误导）。
+        if (factsRaw !== null) {
+          for (const key of ["training_completion", "eval_state", "orchestration_block", "eval_round", "metrics_summary", "eval_outputs", "badcase_outputs", "badcase_excerpt", "steps_done", "steps_expected", "started_at"] as const) {
+            if (key in factsRaw) stageExtras[key] = factsRaw[key];
+          }
+          if ("iteration_proposal" in factsRaw) stageExtras["proposal_path"] = factsRaw["iteration_proposal"];
+        }
+        // 建议卡事实（card_shown 语义照约定第 4 条：有人值守问过即真，无人值守/通道缺席
+        // 或异常为假）；第 17 段没走到卡（没带建议/骨架现场/已通过）也如实标 false。
+        if (proposalOutcome !== null) {
+          stageExtras["card_shown"] = proposalOutcome.cardShown;
+          if (proposalOutcome.cardAnswer !== undefined && proposalOutcome.cardAnswer !== "") stageExtras["card_answer"] = proposalOutcome.cardAnswer;
+        } else if (args.stage === "iteration_proposal") {
+          stageExtras["card_shown"] = false;
+        }
+      }
+      if (stageLaunch !== null) {
+        // 启动回执整体放键名下不平铺——直接展开会撞段回执自己的 exit_code/ok 语义
+        stageExtras["launch_receipt"] = stageLaunch.receipt;
+        const launchStarted = stageLaunch.receipt["started"] === true;
+        stageExtras["started"] = launchStarted;
+        stageExtras["card_shown"] = stageLaunch.cardShown === true;
+        if (stageLaunch.cardAnswer !== undefined && stageLaunch.cardAnswer !== "") stageExtras["card_answer"] = stageLaunch.cardAnswer;
+        if (launchStarted) {
+          // ok 口径（主会话 2026-12-04 定）：训练已启动＝正常流程——ok 置真、段未通过的码
+          // 仍在 reason_codes；不随段方法 exit 2 走（假失败会记外层失败账、触发连续失败升级）
+          stageExtras["ok"] = true;
+          stageExtras["next_stage"] = args.stage;
+          stageExtras["note"] = `${String(stageLaunch.receipt["note"] ?? "")}。训练完成会叫醒，届时再调按段推进的 ${args.stage} 段确认完成并续跑`;
+        } else {
+          // 未起（卡上暂停/通道缺席/启动失败）：ok 保持段结果的假；指路＝内核补救行＋diagnose
+          const launchNote = String(stageLaunch.receipt["note"] ?? "");
+          const fixPart = entryFixLines.length > 0 ? `${entryFixLines.join("；")}；` : "";
+          stageExtras["note"] = `训练未启动——${launchNote}${launchNote !== "" ? "；" : ""}${fixPart}失败诊断材料用训练工具的 diagnose 动作取（完整日志、启动命令、参数）`;
+        }
+      } else if (evalLaunch !== null) {
+        // 启动回执整体放键名下不平铺（撞段回执自己的 exit_code/ok 语义）；P-修14：启动链
+        // 失败时 error/note 提到顶层——真因的人话不再只盖在 launch_receipt 里（error 仍是
+        // 冒号前的 base 码，完整码不进模型可见面＝D77 不推翻）
+        stageExtras["launch_receipt"] = evalLaunch.receipt;
+        const evalStarted = evalLaunch.receipt["started"] === true;
+        stageExtras["started"] = evalStarted;
+        stageExtras["card_shown"] = evalLaunch.cardShown === true;
+        if (evalLaunch.cardAnswer !== undefined && evalLaunch.cardAnswer !== "") stageExtras["card_answer"] = evalLaunch.cardAnswer;
+        if (evalStarted) {
+          // ok 口径同第 14 段（主会话 2026-12-04 定）：评估已启动＝正常流程——ok 置真、段未
+          // 通过的码仍在 reason_codes；结束叫醒已随执行体成功出口挂上（P-修12）
+          stageExtras["ok"] = true;
+          stageExtras["next_stage"] = args.stage;
+          stageExtras["note"] = "评估编排已启动。评估完成会叫醒，届时再调按段推进的 checkpoint_eval 段看结果并续跑";
+        } else if (typeof evalLaunch.receipt["error"] === "string") {
+          stageExtras["error"] = evalLaunch.receipt["error"];
+          stageExtras["note"] = String(evalLaunch.receipt["note"] ?? "");
+        } else {
+          // 用户在放行卡上暂停：ok 保持段结果的假；指路＝放行卡的话＋内核补救行＋再调本段
+          const launchNote = String(evalLaunch.receipt["note"] ?? "");
+          const fixPart = entryFixLines.length > 0 ? `${entryFixLines.join("；")}；` : "";
+          stageExtras["note"] = `评估未启动（放行卡上暂停）——${launchNote}${launchNote !== "" ? "；" : ""}${fixPart}改好参数后带上配置路径再调本段`;
+        }
+      } else if (evalResultMissing && !evalConfigGiven) {
+        // P-基25：没带评估配置——不调执行体不启动；点名列必填键与指路（不点专用工具名）
+        stageExtras["ok"] = false;
+        stageExtras["next_stage"] = args.stage;
+        stageExtras["note"] = "评估还没跑过——本段需要评估服务配置（eval_config 参数，EvalServiceConfig/v1 JSON 文件路径）。配置里必填：run_id、base_model_name、tensor_parallel_size、gpu_memory_utilization、port、mm_processor；并发数 max_num_seqs 也建议写上。写好后带上配置路径再调本段（checkpoint_eval）";
+      } else if (jointRun !== null) {
+        // 第 16 段已跑联合分析并重判（P-修8）：通过＝ok 置真（口径同启动——救回是正常
+        // 流程，不随首判 exit 2 记假失败账、触发连续失败升级）；仍不通过＝分析没跑成，
+        // 执行体回执的原因（内核联合入口在评估标签缺席时 fail-closed）与内核补救行一起给
+        if (rescuePassed) {
+          stageExtras["ok"] = true;
+          stageExtras["note"] = `坏例分析首判没过——已调内核联合分析入口补跑，报告与查看器落盘后重判本段通过；下一步调按段推进的 ${String(nextStage)} 段写迭代建议`;
+        } else {
+          const jointNote = String(jointRun.receipt["note"] ?? jointRun.receipt["error"] ?? "内核联合入口非零退出");
+          const jointTail = typeof jointRun.receipt["stderr_tail"] === "string" ? String(jointRun.receipt["stderr_tail"]).trim().slice(-400) : "";
+          stageExtras["note"] = `联合分析没跑成——${jointNote}${jointTail !== "" ? `（stderr 尾部：${jointTail}）` : ""}${entryFixLines.length > 0 ? `；${entryFixLines.join("；")}` : ""}；按原因处理后重调本段（badcase_analysis）`;
+        }
+      } else if (proposalOutcome !== null) {
+        // 第 17 段建议卡分派（P-修10）：采纳＝落盘重判；改一改再出/先不采纳/卡被关/没作答/
+        // 通道缺席＝不落盘，各按答案给下一手
+        switch (proposalOutcome.decision) {
+          case "adopt":
+            if (rescuePassed) {
+              stageExtras["ok"] = true;
+              stageExtras["note"] = proposalOutcome.cardShown === true
+                ? "建议已采纳落盘（analysis/iteration-recommendations.md，首行带来源标记），重判本段通过——流程走完"
+                : `无人值守档：建议由 agent 自决采纳（不出卡），已落盘 analysis/iteration-recommendations.md 并重判通过——流程走完。建议全文：\n${proposalText}`;
+            } else {
+              stageExtras["note"] = `建议已按采纳落盘，但重判没通过——${entryFixLines.join("；")}；核对文件形态后带上建议文本再调本段（iteration_proposal）`;
+            }
+            break;
+          case "revise":
+            stageExtras["next_stage"] = args.stage;
+            stageExtras["note"] = proposalOutcome.custom !== undefined && proposalOutcome.custom.trim() !== ""
+              ? `用户在建议卡上选了「改一改再出」，修改意见：${proposalOutcome.custom.trim()}——按意见改好建议后带上建议文本再调本段（iteration_proposal）`
+              : "用户在建议卡上选了「改一改再出」但没有说要改什么——问用户要改哪些地方，改完带上建议文本再调本段（iteration_proposal）";
+            break;
+          case "reject":
+            stageExtras["note"] = "用户在建议卡上决定先不采纳——建议没落盘，等用户说下一步（改建议、换思路或就此收尾）";
+            break;
+          case "cancelled":
+            stageExtras["next_stage"] = args.stage;
+            stageExtras["note"] = "建议卡被关闭（取消）——建议没落盘；带上建议文本再调本段（iteration_proposal）重新出卡";
+            break;
+          case "no_pick":
+            stageExtras["next_stage"] = args.stage;
+            stageExtras["note"] = "建议卡上没给出明确选择——建议没落盘；问用户是采纳、要改还是先不采纳，改完带上建议文本再调本段（iteration_proposal）";
+            break;
+          case "no_channel":
+            stageExtras["next_stage"] = args.stage;
+            stageExtras["note"] = "建议卡通道不可用——建议没落盘。把建议全文呈给用户当面定夺，或修复卡通道后带上建议文本再调本段（iteration_proposal）";
+            break;
+        }
+      } else if (stage17Blocked && proposalText === "") {
+        // P-基14：没带 proposal——不出卡不落盘；指标摘要与坏例要点已在顶层事实键，这里给
+        // 建议落点与「写一份、带上再调本段」
+        stageExtras["next_stage"] = args.stage;
+        stageExtras["note"] = "还没有迭代建议文件（建议落点 analysis/iteration-recommendations.md）。结合回执里的指标摘要（metrics_summary）与坏例报告要点（badcase_excerpt，完整报告与查看器见 badcase_outputs）写一份建议，写好后带上建议文本（proposal 参数）再调本段（iteration_proposal）";
+      } else if (lateStage && args.stage === "iteration_proposal" && result.code === 0) {
+        // 第 17 段通过＝流程走完（末段无下一段，next_stage 缺席）
+        stageExtras["note"] = "迭代建议段通过——流程走完。下一轮训练可按建议调整后重新发起";
+      } else if (lateStage && result.code === 2 && entryFixLines.length > 0 && kernelFace === null) {
+        // 分支未接的段结果（第 15 段 blocked/waiting/running 三码与 deps 未注入形态；第 16/17
+        // 段本轮仍主路；第 14 段 running）——补救行上 note（rejections 里有原文，这里给可读面）
+        stageExtras["note"] = entryFixLines.join("；");
+      } else if (lateStage && result.code === 0 && nextStage !== undefined) {
+        stageExtras["note"] = `${STAGE_BUSINESS[args.stage] ?? args.stage}段完成——下一步调按段推进的 ${nextStage} 段继续`;
+      }
       return asToolValue({
         stage: args.stage,
         run_id: args.run_id,
@@ -4415,7 +5007,7 @@ let visualSummary: Record<string, unknown> | undefined;
                       launch_next:
                         artifacts.reason === "variants_slots_absent"
                           ? "上游产物缺席——variants 槽位 0 个（构造段产物未落位）：先完成 candidate_build 段产出 data/variants/<doc>/train.jsonl 槽位，再重跑本段（槽位 0 时 assemble 无输入，跑了也不产启动件）"
-                          : "启动件尚未生成——再跑一次训练准备（不带单据类型）完成装配并生成启动件，然后用「启动训练」启动；不要直接调 atf_run_training（缺启动件会空跑）",
+                          : "启动件尚未生成——再跑一次训练准备（不带单据类型）完成装配，然后用按段推进的 training_run 段启动",
                     }),
                 // 倍率与随机种子（本次装配且成功才生效；没生效时写明原因）
                 ...oversampleReceiptOf({ assembling: assembleDecision.assemble, assembled: result.code === 0, runDir, plan: assemblePlan, seed: assembleParams.seed }),
@@ -4633,6 +5225,9 @@ let visualSummary: Record<string, unknown> | undefined;
         ...(fieldConfigError !== null ? { field_config: fieldConfigError } : {}),
         // F14：label_qc 阻断 → 续跑指路（同 run 裁决后重跑，不得新建 run）
         ...labelQcResumeHintOf(args.stage, result.code),
+        // 入口并一：后四段回执的新键（reason_codes/next_stage/事实键/启动事实/note 指路——
+        // 放在全部既有键之后，段通过与启动场景的 ok/note 覆盖在此生效）
+        ...stageExtras,
       });
     },
   }) as unknown as { execute: (args: Record<string, unknown>, exec: unknown) => Promise<Record<string, unknown>> };
@@ -4675,7 +5270,7 @@ let visualSummary: Record<string, unknown> | undefined;
                 note: `待裁决 ${String(pending)} 项——**UI 确认优先**（owner 1117 裁 M5②）:pending 待裁决项已由 inspect 挂卡/确认卡直接呈现给用户（卡即裁决——用户卡上逐项确认后凭据落 user_confirmed，内核重跑本段即按凭据落账,零模型大调用依赖）。仅当卡面未出/用户要求经你转达时才调 atf_label_qc_resolve:支持**快捷形态**（短数组按 pending 序逐项给处置码如 ["keep_both","no_action"],或 {"item":<1-based 序号>,"d":"<处置码>"} 子集指定,内核从报告派生全量结构——1117-2 塌缩事件回归锚）。看图核查发现的标注抄录误差类 issue 不进本工具——在核查件该条目带 resolution(set_value+field/page/old_value/new_value/basis)交内核自动修正+留痕,无需用户卡`,
               };
             } else {
-              receipt["label_qc_decisions"] = { asked: false, note: "卡通道缺席或报告不可读——按回执指路文案走 atf_label_qc_inspect 逐项流程" };
+              receipt["label_qc_decisions"] = { asked: false, note: "卡通道缺席或报告不可读——按回执指路文案走标注质检逐项流程" };
             }
           }
         }

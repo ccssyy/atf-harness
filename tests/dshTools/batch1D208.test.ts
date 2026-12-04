@@ -12,14 +12,10 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { buildEvalTools } from "../../packages/extensions/atf-tools/src/trainingFace.js";
-import type { Tool } from "./toolType.js";
+import { executeEvalStart } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 
 
 const SRC = join(process.cwd(), "packages/extensions/atf-tools/src/trainingFace.ts");
-
-const toolOf = (ctx: unknown, cfg: unknown, name: string): Tool =>
-  (buildEvalTools(ctx as never, cfg as never) as Tool[]).find((t) => (t as Tool).name === name) as Tool;
 
 const fakeExec = (): { agent: unknown; signal: undefined; run: (cmd: string, argv: string[], t?: number) => Promise<{ code: number; stdout: string; stderr: string }> } => ({
   agent: { session: { id: "sess-t" } },
@@ -66,14 +62,18 @@ describe("批1-D208——评估放行完全权限档停等确认卡", () => {
         signal: undefined,
         run: undefined,
       } as never;
-      const tool = toolOf(ctx, { runsRoot: root, logDir: root, kernelDir: root, canonicalRoots: [root] }, "atf_evaluate");
       // 暂停路径:确认卡选「暂停」→ started:false + eval_release_paused_by_user
       // (前置段任意结构化错误都行,但必须是放行段产物——用最小 args 走到 ② 段:
       // service_config 缺失会在放行段之前拦,故先断言 ask 未被触达该路径;
       // 本锚聚焦:暂停时若已到放行段,error=eval_release_paused_by_user)
+      // 入口并一迁移：经抽出的评估启动执行体（工具入口薄壳调的同一份；取 .receipt）
       answer = "暂停，我要改参数";
-      const paused = await tool.execute({ action: "start", run_id: "run-d208", adapter_path: "/tmp/adapter" }, exec);
-      const pausedRec = paused as Record<string, unknown>;
+      const pausedRec = (await executeEvalStart(
+        ctx,
+        { runsRoot: root, logDir: root, kernelDir: root, canonicalRoots: [root] },
+        { run_id: "run-d208", adapter_path: "/tmp/adapter" },
+        exec,
+      )).receipt;
       // 无论停在哪一段:确认卡若被触达,暂停形态必为 paused_by_user;若前置拦,
       // ask 为空(说明未到放行段——多类豁免后前置只剩 service_config 等)
       if (asked.length > 0) {

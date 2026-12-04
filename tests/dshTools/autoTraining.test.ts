@@ -26,8 +26,9 @@ import { exemptOutcomeOf, type ApprovalExemptPolicy } from "../../packages/exten
 import { readTrainShBatchParams, patchTrainShForOom, maybeAutoOomFallback, oomFallbackStatePath } from "@atf/dsh-atf-core";
 import { resolveLaunchSessionName, tmuxSocketFlag, trainingSessionBase } from "@atf/dsh-atf-core";
 import { injectMonitorGlobal } from "../../packages/extensions/atf-ui/src/server.js";
-import { buildRunTrainingTool } from "../../packages/extensions/atf-tools/src/trainingFace.js";
-import { writeStubKernel } from "../fixtures/trainingLaunchStub.js";
+import { executeTrainingStart } from "../../packages/extensions/atf-tools/src/trainingFace.js";
+import { buildPipelineTool } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
+import { releaseSubjectShaOf } from "@atf/dsh-atf-core";
 import { STAGE_REGISTRY_ORDER } from "../../src/core/generated/stageOrder.js";
 
 /** atf-training 预设已移出模板：走 bundle 层 `- insert:` 声明（profile 层新增不加载）。 */
@@ -630,56 +631,136 @@ const tierCtxConfirm = (
 const AUTOPILOT_AXES = { preset: "atf-training", sandbox: "danger-full-access" } as const;
 const MANUAL_AXES = { preset: "standard", sandbox: "danger-full-access" } as const;
 
-describe("批㊶Q增补一 启动确认卡在有人值守的任何档阻塞（原 danger 审批卡——2026-11-29 起由确认卡承载）", () => {
-  /** start 前置夹具：DRY_RUN 过（ADMISSION=pass）＋prelaunch 报告在场＋冷端口＋
-   *  批㊶R前置 防线③ 模型夹具（run-q iteration-config 指向本地假模型目录）。 */
-  const seedStart = (root: string): { trainSh: string } => {
-    const runDir = join(root, "run-q");
-    const launchDir = join(runDir, "launch");
-    mkdirSync(launchDir, { recursive: true });
-    const trainSh = join(launchDir, "train.sh");
-    writeFileSync(trainSh, TRAIN_SH_TEMPLATE.replace("29517", "39577"));
-    writeFileSync(join(launchDir, "prelaunch-report.md"), "# prelaunch（增补一 danger 锚夹具）\n");
-    const modelDir = join(root, "models", "fake-model");
-    mkdirSync(modelDir, { recursive: true });
-    writeFileSync(join(modelDir, "config.json"), "{}\n");
-    mkdirSync(join(runDir, "prep"), { recursive: true });
-    writeFileSync(join(runDir, "prep", "iteration-config.json"), `${JSON.stringify({ base_model: { path: modelDir }, training: {} }, null, 1)}\n`);
-    return { trainSh };
-  };
+// ── 入口并一（2026-12-04）：上面两档的启动确认卡用例迁经「按段推进」第 14 段（training_run）
+// ——能启动训练的入口只剩本段，启动执行体抽成导出的 executeTrainingStart（工具入口的 start
+// 动作随之退役）。装配形态照生产 index.ts：buildPipelineTool 第四参 deps 注入真执行体
+// （函数闭包、cfg 调用时才取——不用替身，本组测的就是真执行体经段的卡序）。经段后段回执把
+// 启动回执整体放 launch_receipt 键下、started/card_shown 提到顶层。夹具照新判据
+// pipelineTrainingRun.test.ts：RunLayout/v3 canonical 最小盘面（内核段方法前序三键的再水合源）
+// ＋可启动的启动件；本组只走卡上暂停，不真起训练、不占 tmux。真内核驱动脚本经
+// ATF_KERNEL_SOURCE 的转发壳（同生产 pipelineCommand 形态），未设则整组跳过。──
 
-  it("全自动档 start：启动确认卡仍阻塞——确认卡恰一次（正文含真实 GPU 训练启动的三句话），选暂停即结构化拒绝，无审批请求、无 train_auto 通报", async () => {
-    const root = tempRoot("kQz1-auto-");
-    const { trainSh } = seedStart(root);
+// 真内核脚本被反复 spawn——不在内核工作区落 __pycache__（共享工作区，不添杂物）。
+process.env["PYTHONDONTWRITEBYTECODE"] = "1";
+
+const REAL_KERNEL_DIR = process.env["ATF_KERNEL_SOURCE"];
+const kernelScript = REAL_KERNEL_DIR === undefined ? null : join(REAL_KERNEL_DIR, "tools", "walkthrough_pipeline.py");
+const KERNEL_CMD = kernelScript !== null && existsSync(kernelScript) ? `python3 ${kernelScript}` : null;
+const KERNEL_SKIP_NOTE = KERNEL_CMD === null ? "【跳过：未设 ATF_KERNEL_SOURCE 或内核转发壳不在场】" : "";
+
+/** RunLayout/v3 冻结骨架（run.json 的 dirs 声明闭集——内核 _declared_dirs 校验面）。 */
+const RUN_LAYOUT_V3_DIRS = [
+  "config", "config/iteration-config", "config/experiment-setup", "config/bootstrap",
+  "data", "data/variants", "data/l1", "data/risk-signals",
+  "stage", "launch", "training", "eval",
+  "analysis", "analysis/decisions", "analysis/journal", "analysis/verification",
+  "publish", "publish/models", "runtime", "runtime/webui", "runtime/loop",
+];
+
+let nextStagePort = 39_581;
+let nextStageRunSeq = 0;
+
+/** 经段用例的任务目录（RunLayout/v3 canonical）＋可启动的启动件（夹具照
+ *  pipelineTrainingRun.test.ts 的 seedPipelineRun——本组用例只需走到「出卡→暂停」）：
+ *  run.json 合法身份；datasets/walkthrough-pl@<pin12> 唯一登记类；splits 切分证据；
+ *  publish-ws-x 唯一在场；config/iteration-config 指向本地假模型目录（模型复核过闸）；
+ *  launch/train.sh 替身（冷端口＋DRY_RUN 遍 pass）＋启动清单（指纹与账本声明）＋prelaunch 报告。 */
+const seedStageRun = async (): Promise<{ ws: string; runId: string; runDir: string }> => {
+  const runId = `q-r${(nextStageRunSeq += 1)}`;
+  const ws = tempRoot("kQz1-stage-");
+  const runDir = join(ws, "experiments", "exp-1", runId);
+  const launchDir = join(runDir, "launch");
+  mkdirSync(join(runDir, "config", "iteration-config"), { recursive: true });
+  mkdirSync(launchDir, { recursive: true });
+  mkdirSync(join(runDir, "stage"), { recursive: true });
+  mkdirSync(join(runDir, "publish-ws-x"), { recursive: true });
+  mkdirSync(join(ws, "datasets", "walkthrough-pl@0123456789ab"), { recursive: true });
+  mkdirSync(join(ws, "splits", "walkthrough-pl"), { recursive: true });
+  writeFileSync(join(runDir, "run.json"), `${JSON.stringify({
+    layout_version: "RunLayout/v3",
+    workspace_id: "q-ws",
+    run_id: runId,
+    experiment_id: "exp-1",
+    created_at: "2026-12-04T00:00:00Z",
+    dirs: RUN_LAYOUT_V3_DIRS,
+  }, null, 1)}\n`);
+  writeFileSync(join(ws, "splits", "walkthrough-pl", "split_manifest.json"), `${JSON.stringify({ row_digest: "a".repeat(64), total: 8 }, null, 1)}\n`);
+  const modelDir = join(ws, "models", "fake-model");
+  mkdirSync(modelDir, { recursive: true });
+  writeFileSync(join(modelDir, "config.json"), "{}\n");
+  const configPath = join(runDir, "config", "iteration-config", "iteration-config.json");
+  writeFileSync(configPath, `${JSON.stringify({
+    schema_version: "IterationConfig/v1",
+    base_model: { path: modelDir },
+    output: { run_name: runId },
+    training: { learning_rate: "1e-4", num_train_epochs: 2, per_device_train_batch_size: 2, nproc_per_node: 1 },
+  }, null, 1)}\n`);
+  const ledger = join(ws, "approval-ledger", "training-release.jsonl");
+  const port = nextStagePort;
+  nextStagePort += 1;
+  writeFileSync(join(launchDir, "train.sh"), [
+    "#!/bin/bash",
+    `export MASTER_PORT=\${MASTER_PORT:-${String(port)}}`,
+    "export NPROC_PER_NODE=1",
+    "echo 'SHA=pass entries=1'",
+    "echo 'ADMISSION=pass keys=1'",
+    "TRAIN_CMD=( '--learning_rate' '1e-4' '--num_train_epochs' '2' '--per_device_train_batch_size' '2' )",
+    "exit 0",
+  ].join("\n") + "\n");
+  writeFileSync(join(launchDir, "prelaunch-report.md"), "# 训练前报告\n");
+  const subject = await releaseSubjectShaOf(readFileSync(configPath));
+  writeFileSync(join(launchDir, "launch_manifest.json"), `${JSON.stringify({
+    iteration_config_sha256: subject,
+    approval_ledger: ledger,
+    summary_card: { epochs: 2, train_samples: 8 },
+    global_batch: 4,
+  }, null, 1)}\n`);
+  return { ws, runId, runDir };
+};
+
+/** 装配形态照生产 index.ts（buildPipelineTool 四参——deps 注入抽出的真执行体，照 index.ts
+ *  的传法传函数闭包；cfg 的 canonicalRoots 指本次工作区）。 */
+const stageToolOf = (ctx: { get(service: string): unknown }, ws: string): DshToolLike =>
+  buildPipelineTool(ctx, KERNEL_CMD as string, 120_000, {
+    startTraining: (args, exec) => executeTrainingStart(ctx, {
+      runsRoot: ws, logDir: join(ws, "train-logs"), kernelDir: REAL_KERNEL_DIR as string, ctx, canonicalRoots: [ws],
+    }, args, exec),
+  }) as unknown as DshToolLike;
+
+describe("批㊶Q增补一 启动确认卡在有人值守的任何档阻塞（原 danger 审批卡——2026-11-29 起由确认卡承载）", () => {
+  it.skipIf(KERNEL_CMD === null)(`全自动档 经 training_run 段：启动确认卡仍阻塞——确认卡恰一次（正文含真实 GPU 训练启动的三句话），选暂停即结构化拒绝，无审批请求、无 train_auto 通报${KERNEL_SKIP_NOTE}`, async () => {
+    const { ws, runId, runDir } = await seedStageRun();
     const recorded = { approvals: [] as string[], cards: [] as Array<{ question: string; detail: string }> };
-    const tool = buildRunTrainingTool(tierCtxConfirm(AUTOPILOT_AXES, "暂停，我要改参数", recorded), { runsRoot: root, logDir: join(root, "logs"), kernelDir: writeStubKernel(root).kernelDir, ctx: {} as never });
-    const result = (await (tool as unknown as DshToolLike).execute(
-      { action: "start", train_sh: trainSh, run_id: "run-q" },
+    const tool = stageToolOf(tierCtxConfirm(AUTOPILOT_AXES, "暂停，我要改参数", recorded), ws);
+    const result = (await tool.execute(
+      { stage: "training_run", run_id: runId, workspace_path: ws },
       sessionExec,
     )) as Record<string, unknown>;
     // 启动确认卡任何有人值守档都阻塞：确认卡恰一次、零审批请求；暂停即不开训
     expect(recorded.cards).toHaveLength(1);
     expect(recorded.cards[0]?.detail).toContain("将要执行：启动真实 GPU 训练");
     expect(recorded.approvals).toHaveLength(0);
-    expect(result).toMatchObject({ started: false, error: "launch_not_confirmed", outcome: "paused" });
+    // 暂停＝段回执 started 假；结构化拒绝整体在 launch_receipt 键下（入口并一约定）
+    expect(result["started"]).toBe(false);
+    expect(result["launch_receipt"]).toMatchObject({ started: false, error: "launch_not_confirmed", outcome: "paused" });
     // 不再转通报（train_auto 通报块已随裁定 1 乙移除）
-    expect(existsSync(join(root, "run-q", "webui", "alerts.json"))).toBe(false);
-  });
+    expect(existsSync(join(runDir, "webui", "alerts.json"))).toBe(false);
+  }, 120_000);
 
-  it("手动档 start 全链不变：同样一张确认卡＋暂停即停（与全自动档同语义）", async () => {
-    const root = tempRoot("kQz1-manual-");
-    const { trainSh } = seedStart(root);
+  it.skipIf(KERNEL_CMD === null)(`手动档 经 training_run 段全链不变：同样一张确认卡＋暂停即停（与全自动档同语义）${KERNEL_SKIP_NOTE}`, async () => {
+    const { ws, runId } = await seedStageRun();
     const recorded = { approvals: [] as string[], cards: [] as Array<{ question: string; detail: string }> };
-    const tool = buildRunTrainingTool(tierCtxConfirm(MANUAL_AXES, "暂停，我要改参数", recorded), { runsRoot: root, logDir: join(root, "logs"), kernelDir: writeStubKernel(root).kernelDir, ctx: {} as never });
-    const result = (await (tool as unknown as DshToolLike).execute(
-      { action: "start", train_sh: trainSh, run_id: "run-q" },
+    const tool = stageToolOf(tierCtxConfirm(MANUAL_AXES, "暂停，我要改参数", recorded), ws);
+    const result = (await tool.execute(
+      { stage: "training_run", run_id: runId, workspace_path: ws },
       sessionExec,
     )) as Record<string, unknown>;
     expect(recorded.cards).toHaveLength(1);
     expect(recorded.cards[0]?.detail).toContain("将要执行：启动真实 GPU 训练");
     expect(recorded.approvals).toHaveLength(0);
-    expect(result).toMatchObject({ started: false, error: "launch_not_confirmed", outcome: "paused" });
-  });
+    expect(result["started"]).toBe(false);
+    expect(result["launch_receipt"]).toMatchObject({ started: false, error: "launch_not_confirmed", outcome: "paused" });
+  }, 120_000);
 
   it("源码锚：GPU 琥珀卡免再确认分支在位（自动驾驶通报化语义保持）＋train_auto 放行通报块已移除", () => {
     const src = readFileSync(join(repoRoot, "packages", "extensions", "atf-tools", "src", "trainingFace.ts"), "utf8");

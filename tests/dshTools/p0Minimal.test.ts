@@ -15,12 +15,16 @@
  * 在场仍按卡面结果走」一条的行为已被 L-修10 取代（无人值守档不出卡、由 agent 决定并记账）；
  * 联合训练入口一条（审批前不执行）由本文件 M-C1/M-C6 与 trainingLaunchSingleEntry 的两条
  * 端到端（训练准备带装配 → 启动训练）覆盖。
+ *
+ * 2026-12-04（入口并一）：atf_run_training 的 start 分支抽成导出执行体 executeTrainingStart
+ * （工具入口改薄壳调它），本文件启动用例改直调执行体——ctx/cfg 与原来传 builder 的同两个，
+ * 断言读执行体回执 receipt；start 动作退役后本面照绿。
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildRunTrainingTool } from "../../packages/extensions/atf-tools/src/trainingFace.js";
+import { executeTrainingStart } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 import { runBootPreflight } from "../../src/core/workspace/bootPreflight.js";
 import { mcpInvocation } from "../../src/mcp/atfCommand.js";
 import { resolveLaunchSessionName, trainingSessionBase } from "@atf/dsh-atf-core";
@@ -40,7 +44,6 @@ afterEach(() => {
   for (const root of tempRoots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-type Tool = { name: string; execute: (args: unknown, exec: unknown) => Promise<Record<string, unknown>> };
 const fakeExec = { callId: "p0" };
 const launchName = (runId = "r1"): string => resolveLaunchSessionName(trainingSessionBase(runId));
 const tmuxAbsent = (session: string): boolean => !tmuxTestOk(`has-session -t ${session}`);
@@ -93,8 +96,7 @@ describe("P0 最小版——训练启动（审批前不执行；校验挪审批�
     seedModelFixture(root);
     let markerAtApproval: boolean | null = null;
     const ctx = confirmCtx(() => { markerAtApproval = existsSync(marker); });
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
-    const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
+    const result = (await executeTrainingStart(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }, { train_sh: trainSh, run_id: "r1" }, fakeExec)).receipt;
     expect(result["started"]).toBe(false);   // 脚本无 ADMISSION=pass——审批后的校验不过＝不启动
     expect(markerAtApproval).toBe(false);    // 确认应答时脚本从未被执行（SEC-1）
   });
@@ -107,8 +109,7 @@ describe("P0 最小版——训练启动（审批前不执行；校验挪审批�
     const ctx = confirmCtx(() => {
       runsAtApproval = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((line) => line !== "").length : 0;
     });
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
-    const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
+    const result = (await executeTrainingStart(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }, { train_sh: trainSh, run_id: "r1" }, fakeExec)).receipt;
     expect(result["started"]).toBe(false);
     expect(runsAtApproval).toBe(0);  // 确认应答前零次执行
     // 确认后恰一次执行，且该遍带 DRY_RUN=1（日志恰一行 "1"）
@@ -121,8 +122,7 @@ describe("P0 最小版——训练启动（审批前不执行；校验挪审批�
     seedModelFixture(root);
     let approvals = 0;
     const ctx = confirmCtx(() => { approvals += 1; });
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
-    const result = await tool.execute({ action: "start", train_sh: trainSh, run_id: "r1" }, fakeExec);
+    const result = (await executeTrainingStart(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }, { train_sh: trainSh, run_id: "r1" }, fakeExec)).receipt;
     expect(approvals).toBe(1);               // 校验发生在确认之后（确认卡先出）
     expect(result["started"]).toBe(false);   // 校验不过＝不启动
     const text = `${String(result["error"] ?? "")}${String(result["reason"] ?? "")}${String(result["note"] ?? "")}`;
@@ -138,8 +138,7 @@ describe("P0 最小版——训练启动（审批前不执行；校验挪审批�
     seedModelFixture(root);
     let approvals = 0;
     const ctx = confirmCtx(() => { approvals += 1; });
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
-    const result = await tool.execute({ action: "start", train_sh: "train.sh", run_id: "r1" }, fakeExec);
+    const result = (await executeTrainingStart(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }, { train_sh: "train.sh", run_id: "r1" }, fakeExec)).receipt;
     expect(result["started"]).toBe(false);
     const text = `${String(result["error"] ?? "")}${String(result["note"] ?? "")}`;
     expect(text).toContain("绝对路径");
@@ -156,8 +155,7 @@ describe("P0 最小版——训练启动（审批前不执行；校验挪审批�
     writeFileSync(outsideSh, `#!/bin/bash\necho executed > '${marker}'\nexit 0\n`);
     seedModelFixture(root);
     const ctx = confirmCtx(() => undefined);
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
-    const result = await tool.execute({ action: "start", train_sh: outsideSh, run_id: "r1" }, fakeExec);
+    const result = (await executeTrainingStart(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }, { train_sh: outsideSh, run_id: "r1" }, fakeExec)).receipt;
     expect(result["started"]).toBe(false);
     expect(existsSync(marker)).toBe(false); // 未执行（审批前不碰模型指定的脚本）
     const text = `${String(result["error"] ?? "")}${String(result["note"] ?? "")}`;
@@ -176,8 +174,7 @@ describe("P0 最小版——训练启动（审批前不执行；校验挪审批�
     seedModelFixture(root);
     let approvals = 0;
     const ctx = confirmCtx(() => { approvals += 1; });
-    const tool = buildRunTrainingTool(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }) as unknown as Tool;
-    const result = await tool.execute({ action: "start", train_sh: linkSh, run_id: "r1" }, fakeExec);
+    const result = (await executeTrainingStart(ctx, { runsRoot: root, logDir: root, kernelDir: writeStubKernel(root).kernelDir, ctx }, { train_sh: linkSh, run_id: "r1" }, fakeExec)).receipt;
     expect(result["started"]).toBe(false);
     expect(result["error"]).toBe("run_tree_escape"); // 字面路径在树内、真实路径在树外——按真实路径拒
     expect(approvals).toBe(0); // 路径校验在确认之前——零确认消耗
