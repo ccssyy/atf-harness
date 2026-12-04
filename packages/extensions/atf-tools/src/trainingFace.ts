@@ -2384,6 +2384,10 @@ interface EvalStatusValue {
   /** 批㊶-ISO E1：编排会话名（命名域解析值）与探测拒绝回流。 */
   tmux?: string;
   tmux_probe?: { ok: false; reason: string; guidance: string } | null;
+  /** 批20261204 S-修1：无完成轮时的现状态；完成轮不带此键。 */
+  eval_state?: "blocked" | "waiting_for_release" | "running" | "stalled" | "no_round";
+  /** 批20261204 S-修1：同一环节失败 ≥2 次不再自动重试（只从失败块取，blocked 态在场）。 */
+  retry_forbidden?: boolean;
 }
 
 /** atf_evaluate status：最新**完成**评估轮的服务 receipt/编排状态/四件套与 model 标签复核。
@@ -2419,7 +2423,7 @@ export async function evalStatus(runId: string, cfg: { runsRoot: string; kernelD
   let running = orchProbe.present;
   if (latestName === null) {
     return asToolValue({
-      action: "status", run_id: runId, running,
+      action: "status", run_id: runId, running, eval_state: "no_round",
       tmux: resolveLaunchSessionName(orchBase),
       ...(orchProbe.refused !== null ? { tmux_probe: orchProbe.refused } : {}),
       ...instanceRootKeys,
@@ -2427,26 +2431,63 @@ export async function evalStatus(runId: string, cfg: { runsRoot: string; kernelD
     });
   }
   if (latest === null) {
-    // 有轮目录但无完成轮：eval_round=null＋note；latest_round 照实返回。
-    // D15 补全：next_steps 事实面保留（readiness 扫全轮——四件套缺＝false、指引行不预告），
-    // 旧消费面（E9 收口提示锚）零翻新。
+    // 有轮目录但无完成轮：eval_round=null；latest_round 照实返回。
+    // D15 补全：next_steps 事实面保留（readiness 扫全轮——四件套缺＝false、指引行不预告）。
+    // 批20261204 S-修1：这一段读最新轮 outputs/ 的状态件与失败块，把「失败退出／等放行／
+    // 在跑／停了没结果」分清（eval_state）；各自在场才读，读不到或解析不了按不在场。
+    const outputsNone = evalOutputsDirOf(join(evalRoot, latestName));
+    const readOutputJsonNone = (name: string): Record<string, unknown> | null => {
+      try { return existsSync(join(outputsNone, name)) ? JSON.parse(readFileSync(join(outputsNone, name), "utf8")) as Record<string, unknown> : null; } catch { return null; }
+    };
+    const stateFile = readOutputJsonNone("state.json");
+    const blockFile = readOutputJsonNone("orch-block.json");
+    // 判定序＝失败块 > 等放行 > tmux 探活 > 停了：失败块在场即编排已退出，状态件说了不算
+    const evalState = blockFile !== null ? "blocked"
+      : stateFile?.["state"] === "waiting_for_start" ? "waiting_for_release"
+      : running ? "running" : "stalled";
     const runDirNone = resolveRunDir(cfg.runsRoot, runId, { canonicalRoots: canonicalRunRootsOf(cfg) });
     const readinessNone = collectEvalReadiness(runDirNone);
+    // 等放行说明带两处账本路径（与 start 早退口同口径：登记写一本，编排查另一本）
+    const recordedLedgerNone = join(instanceRoot.root, ".atf", "approval-ledger", "eval-release.jsonl");
+    const orchestrationLedgerNone = process.env["ATF_APPROVAL_LEDGER"]?.trim() || recordedLedgerNone;
+    const noteByState = evalState === "blocked"
+      ? `评估编排失败退出：${String(blockFile?.["detail"] ?? "原因见失败块")}`
+      : evalState === "waiting_for_release"
+        ? `编排在等放行：登记的和编排查的可能不是同一本账。放行记录已登记（写的是 ${recordedLedgerNone}）；编排查的是 ${orchestrationLedgerNone}。两个路径不同＝不是同一本账，对齐后重推 start 重走确认，不要手工补录账本`
+        : evalState === "running"
+          ? "评估正在跑——还没有完成的评估轮"
+          : "尚无完成的评估轮";
+    const nextNote = evalState === "blocked"
+      ? blockFile?.["retry_forbidden"] === true
+        ? "同一环节已失败两次，不再重试；把失败情况交给用户决定"
+        : `按失败块的下一步提示处理（${String(blockFile?.["next_action"] ?? "见编排日志")}）后重跑评估`
+      : evalState === "waiting_for_release"
+        ? "核对回执里两处账本路径是不是同一本账；一致就重推 start 重走确认，不要手工补录账本"
+        : readinessNone.four_set_ready
+          ? "四件套齐——坏例分析（atf_analyze_badcases）与模型发布（atf_publish_model）前置事实在位"
+          : "四件套未齐——分析/发布前置事实未满足";
     return asToolValue({
       action: "status", run_id: runId, eval_round: null,
       latest_round: latestName, latest_round_incomplete: true, running,
       tmux: resolveLaunchSessionName(orchBase),
       ...(orchProbe.refused !== null ? { tmux_probe: orchProbe.refused } : {}),
       ...instanceRootKeys,
-      note: "尚无完成的评估轮",
+      eval_state: evalState,
+      ...(evalState === "blocked" ? {
+        // 失败态复用 start 早退口的既有码（不新增码——新码不在码表会推高升级），并判失败
+        ok: false,
+        error: "eval_orchestration_exited_early",
+        orchestration_block: blockFile,
+        retry_forbidden: blockFile?.["retry_forbidden"] === true,
+      } : {}),
+      ...(evalState === "waiting_for_release" ? { error: "eval_orchestration_waiting_for_release" } : {}),
+      note: noteByState,
       next_steps: {
         four_set_ready: readinessNone.four_set_ready,
         badcases_ready: readinessNone.badcases_ready,
         latest_checkpoint: readinessNone.latest_checkpoint,
         publish_prereq_met: checkModelPublishPrereq(runDirNone).ok,
-        note: readinessNone.four_set_ready
-          ? "四件套齐——坏例分析（atf_analyze_badcases）与模型发布（atf_publish_model）前置事实在位"
-          : "四件套未齐——分析/发布前置事实未满足",
+        note: nextNote,
       },
     });
   }
@@ -3298,10 +3339,23 @@ const retiredInputsOf = (args: Record<string, unknown>, names: readonly string[]
     return typeof value === "string" ? value.trim() !== "" : value === true;
   });
 
+/** 失败块 block 码 → 人话（user_summary 零内部码——未知码兜底短语，不带原文）。 */
+const EVAL_BLOCK_HINTS: Record<string, string> = { service_not_ready: "评估服务没就绪" };
+const evalBlockHumanOf = (code: string): string => EVAL_BLOCK_HINTS[code] ?? "编排某一步失败";
+
 /** 评估回执 → 用户面三句话（业务语言、零内部码；码本身仍留在回执机器面）。 */
 export const evalUserSummaryOf = (receipt: Record<string, unknown>, ok: boolean, action?: string): UserSummary => {
   if (ok) {
     if (action === "status") {
+      // 批20261204 S-修2：stalled 不得再说「在跑或已出结果」（与事实相反）；running/no_round
+      // 仍属实照旧，完成轮不带 eval_state 同走缺省三句。
+      if (receipt["eval_state"] === "stalled") {
+        return {
+          conclusion: "评估进度已查到",
+          stage: "这一轮没在跑，也没有出结果",
+          next: "要重跑就再启动一次评估",
+        };
+      }
       return {
         conclusion: "评估进度已查到",
         stage: "评估在跑或已出结果",
@@ -3315,6 +3369,18 @@ export const evalUserSummaryOf = (receipt: Record<string, unknown>, ok: boolean,
     };
   }
   const code = typeof receipt["error"] === "string" ? receipt["error"] : "";
+  // 批20261204 S-修2：status 的 blocked 态按失败块渲染三句（优先于码映射）——结论说没起来、
+  // 阶段带 block 的人话与 detail、下一步带 next_action 要点；retry_forbidden 改说等用户决定
+  if (receipt["eval_state"] === "blocked") {
+    const block = (receipt["orchestration_block"] ?? {}) as Record<string, unknown>;
+    return {
+      conclusion: "评估没起来，已停止",
+      stage: `${evalBlockHumanOf(String(block["block"] ?? ""))}：${String(block["detail"] ?? "")}`,
+      next: receipt["retry_forbidden"] === true
+        ? "同一环节已失败两次，不再重试；把失败情况交给用户决定"
+        : `按失败块的提示处理（${String(block["next_action"] ?? "看编排日志定位原因")}），处理后重跑评估`,
+    };
+  }
   const gate = "还没开始跑（未消耗审批与显卡）";
   switch (code) {
     case "adapter_path_missing":
@@ -3363,6 +3429,10 @@ const TRAIN_TOOL_NAME = "atf_run_training";
 
 /** 终态通知已投标记（会话×run 粒度——重复 status 轮询只投一次终态）。 */
 const trainTerminalNotified = new Set<string>();
+
+/** 批20261204 S-修3：status 非正常态（blocked/waiting_for_release）直投通知的去重集合
+ *  （会话×run×轮×失败块 ts——同一次失败只投一次；升级路径与直投路径共用同一集合）。 */
+const evalStatusNoticesSeen = new Set<string>();
 
 /** 训练回执 → 用户面三句话（业务语言；终态=start 后进程已结束的 status 形态）。 */
 const trainUserSummaryOf = (receipt: Record<string, unknown>, ok: boolean, action?: string): UserSummary => {
@@ -3506,8 +3576,18 @@ const instrumentEvalOutcome = <T extends { execute: (args: unknown, exec: unknow
           : "连续两次没成功——失败原因已写在回执里；我先按它继续处理，若卡住会再向你报告" }
       : decorated.user_summary;
     if (escalated) decorated.user_summary = summary;
-    // L 层投影：通知进会话流（status 查询且未升级时不投——免噪声）
-    if (!ok ? escalated : action !== "status") {
+    // L 层投影：通知进会话流（status 查询且未升级时不投——免噪声）。批20261204 S-修3：
+    // status 且现状 blocked/waiting_for_release 时即使没升级也直投一次；同一次失败只投
+    // 一次——键＝会话×run×轮×失败块 ts（等放行态无失败块 ts，按轮目录去重）
+    const evalStateNow = typeof payload["eval_state"] === "string" ? payload["eval_state"] : "";
+    const directNotice = action === "status" && (evalStateNow === "blocked" || evalStateNow === "waiting_for_release");
+    const blockAny = directNotice ? payload["orchestration_block"] as Record<string, unknown> | undefined : undefined;
+    const noticeKey = directNotice
+      ? `${sessionIdOf(exec) ?? "anon"}:${String(payload["run_id"] ?? "")}:${String(payload["latest_round"] ?? "")}:${typeof blockAny?.["ts"] === "string" ? blockAny["ts"] as string : ""}`
+      : null;
+    const noticeSeen = noticeKey !== null && evalStatusNoticesSeen.has(noticeKey);
+    if (noticeKey !== null && !noticeSeen) evalStatusNoticesSeen.add(noticeKey);
+    if (ok ? action !== "status" : (escalated || directNotice) && !noticeSeen) {
       projectUserNotice(exec as { deferContext?: (context: unknown) => void } | undefined, summary);
     }
     // D223(lossless 吞单):出口统一清洗——装饰链改写夹带的 undefined 会让 vendor 拒收回执
@@ -3653,7 +3733,8 @@ export function buildEvalTools(ctx: { get(service: string): unknown }, cfg: { ru
       // 只声明跨路径类型稳定的键，null-able 一律 oneOf [值型,null]；内核原样透传键声明 json 或开放 object。
       // 依据 execute 全部 return 逐条核对：status 三态＝{action:"status", run_id, running, tmux[, tmux_probe],
       // instance_root, instance_root_source[, eval_round|null, latest_round, latest_round_incomplete][, service,
-      // orchestration, files, metrics_summary, model_label_warning, model_matches_manifest], next_steps, note}；
+      // orchestration, files, metrics_summary, model_label_warning, model_matches_manifest][, eval_state,
+// retry_forbidden, orchestration_block, ok, error], next_steps, note}；
       // start 卡前快败＝{started:false, error[, note][, run_id][, retired_inputs][, doc_types][, adapter_path]
       // [, script|path][, eval_round, stderr_tail][, concurrency, max_num_seqs, suggested_concurrency][, missing_facts_block]
       // [, models][, manifest_sha, recorded_sha]}；确认卡拒绝＝{error,tool,outcome,note}／{started:false,
@@ -3671,6 +3752,8 @@ export function buildEvalTools(ctx: { get(service: string): unknown }, cfg: { ru
           action: { type: "string", description: "status 路径回显（\"status\"）" },
           run_id: { type: "string", description: "run 标识（显式或会话绑定解析值）" },
           running: { type: "boolean", description: "status 路径：评估编排 tmux 会话是否在场" },
+          eval_state: { oneOf: [{ type: "string", enum: ["blocked", "waiting_for_release", "running", "stalled", "no_round"] }, { type: "null" }], description: "评估现状（status 无完成轮时）：blocked＝编排失败退出（带 orchestration_block 与 retry_forbidden）；waiting_for_release＝编排在等放行；running＝编排会话活着；stalled＝有轮目录但没在跑也没结果；no_round＝无轮目录；缺席＝已有完成轮" },
+          retry_forbidden: { oneOf: [{ type: "boolean" }, { type: "null" }], description: "同一环节失败 ≥2 次、不再自动重试（只从失败块取；blocked 态在场）" },
           eval_round: { oneOf: [{ type: "string" }, { type: "null" }], description: "评估轮目录绝对路径（status 无完成轮/start 失败与成功路径各异；null＝尚无完成轮）" },
           latest_round: { oneOf: [{ type: "string" }, { type: "null" }], description: "最新轮目录名（status 路径）" },
           latest_round_incomplete: { type: "boolean", description: "true＝最新轮尚未产出 metrics_summary（status 路径）" },
