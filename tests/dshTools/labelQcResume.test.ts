@@ -42,4 +42,17 @@ describe("F14 阻断回执自带续跑指路", () => {
     expect(labelQcResumeHintOf("label_qc", 0)).toEqual({});
     expect(labelQcResumeHintOf("label_qc", null)).toEqual({});
   });
+  it("P-基18 续跑指路补两句：next 讲两轮顺序（带核查件重跑）与裁决经确认卡落账；既有锚的五个词保留", () => {
+    const hint = labelQcResumeHintOf("label_qc", 2);
+    // 既有锚五个词（上一条用例的断言面）在本条独立复锚——补句改写文案时不得丢。
+    expect(hint["next_action"]).toBe("label_adjudication");
+    expect(hint["same_run_required"]).toBe(true);
+    expect(String(hint["next"])).toContain("report_digest");
+    expect(String(hint["next"])).toContain("atf_label_qc_resolve");
+    expect(String(hint["next"])).toContain("同一个 run_id");
+    // P-基18 两要点：两轮顺序（先裁当前 → 带核查件重跑 → 再裁新进）与裁决去向（经确认卡落账）。
+    expect(String(hint["next"]), "next 缺「带核查件重跑」要点（两轮顺序）").toContain("带核查件重跑");
+    expect(String(hint["next"]), "next 缺「确认卡」要点（裁决去向）").toContain("确认卡");
+  });
+
 });

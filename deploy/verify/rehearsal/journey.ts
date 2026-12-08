@@ -66,7 +66,7 @@ const loadDevEnv = (): void => {
       if (hash) value = value.slice(0, hash.index).trim();
     }
     value = value.replace(/\$\{?([A-Z_0-9]+)\}?/g, (_, name: string) => process.env[name] ?? "");
-    process.env[m[1]] = value;
+    process.env[m[1]!] = value;
   }
 };
 loadDevEnv();
@@ -80,6 +80,9 @@ if (WORKTREE !== HOST.worktree || KERNEL !== HOST.kernel || WS_ROOT !== HOST.ws_
   // DSH 家（vendor 注册表/会话桶根，dev.env 指向 dev 实例 home）——收进覆盖工作区根，
   // 注册表读写（00 步注册）就全落沙箱；不覆盖时仍按 dev.env 取值，行为不变
   process.env["DSH_HOME"] = join(WS_ROOT, "rehearsal-dsh-home");
+  // 工作区白名单同样收到覆盖根下：dev.env 注入的是 dev 实例的两个根，不改的话裁决连接
+  // （00b）以 atf.bind_workspace 绑预演工作区会被「路径越出工作区白名单」拒掉。
+  process.env["ATF_WORKSPACE_ALLOWLIST"] = WS_ROOT;
   // HOME/审批账本还原隔离：dev.env 把 HOME 与 ATF_APPROVAL_LEDGER 钉在 dev 家目录
   // 字面路径上——不还原则内核段每段通过的审计行写进 dev 实例账本。还原 HOME 后把
   // 账本钉回隔离 HOME 下同款路径（内核固定写 $HOME/.atf/... 那本＝train.sh/编排
@@ -194,6 +197,72 @@ const assemble = async (): Promise<Map<string, DshToolLike>> => {
   // 同步调用会在注册完成前 return，工具面为空（本预演曾因此报「缺关键工具」）。
   await mod.apply(ctx, config);
   return new Map(registered.map((t) => [t.name, t]));
+};
+
+// —— 裁决连接面（P-修13）——预演自建桥管理器：内核连接参数用装配的同一个派生函数
+// resolveMcpDeployment（src/mcp/bridgeCommand），对它的默认连接发一次 atf.bind_workspace
+// 绑到预演工作区根，再用工具工厂造桥接工具（与 tests/dshTools/labelQcResolveParams.test.ts
+// 自建桥管理器同一形态）。产品裁决工具靠「会话工作目录在宿主注册的工作区根下」选连接
+// （mcpToolFace workspacePathOfExec），预演不写宿主注册表（00 步约束不变），带 exec 上下文
+// 的选连接路径到不了绑定连接——裁决步直接用本连接：execute 带的 exec 无会话 cwd，恒落
+// manager 默认连接=此处绑定的那条。绑定 fail-closed（数据落点由绑定决定，不回落未绑定
+// 连接——产品一侧同款形态：transportForWorkspace）。
+interface KernelConnectionLike {
+  request: (method: string, params: unknown) => Promise<
+    | { ok: true; value: unknown }
+    | { ok: false; error: { code: string; message: string; detail?: unknown } }
+  >;
+  close: (options?: { timeoutMs?: number }) => Promise<unknown>;
+}
+
+const buildAdjudicationFace = async (ws: string): Promise<DshToolLike> => {
+  const workRequire = createRequire(join(WORKTREE, "package.json"));
+  const { BridgeManager, buildMcpTools } = workRequire(`${WORKTREE}/packages/extensions/atf-tools/src/mcpToolFace.js`) as {
+    BridgeManager: new (command: readonly string[], cwd: string, childEnv?: Readonly<Record<string, string>>) => {
+      transport: () => Promise<KernelConnectionLike>;
+    };
+    buildMcpTools: (ctx: unknown, manager: unknown, localRoots?: { runsRoot: string; kernelDir: string; execHome: string }) => Promise<unknown[]>;
+  };
+  const { resolveMcpDeployment } = workRequire(`${WORKTREE}/src/mcp/bridgeCommand.js`) as {
+    resolveMcpDeployment: (inputs: {
+      commandValue: string; kernelDir: string; env: Readonly<Record<string, string | undefined>>;
+    }) => { mode: "mock" | "real"; argv: readonly string[]; childEnv: Readonly<Record<string, string>> };
+  };
+  // commandValue 缺省兜底=产品装配 zod 缺省（atf-tools index.ts）；env 未注入时 mode=mock，
+  // 下方显式拒——预演绝不静默落到 mock 对端（裁决步的意义在真内核回执）
+  const deployment = resolveMcpDeployment({
+    commandValue: process.env["ATF_DSH_BRIDGE_COMMAND"] ?? `node ${join(WORKTREE, "tests", "fixtures", "mock_atf.mjs")}`,
+    kernelDir: process.env["ATF_DSH_KERNEL_DIR"] ?? "",
+    env: process.env,
+  });
+  if (deployment.mode !== "real") {
+    throw new Error(`裁决连接要求真内核 MCP 对端（mode=${deployment.mode}）——ATF_DSH_BRIDGE_COMMAND 未注入，拒绝以 mock 对端假走裁决步`);
+  }
+  const manager = new BridgeManager(deployment.argv, WORKTREE, deployment.childEnv);
+  const bridge = await manager.transport();
+  const bound = await bridge.request("atf.bind_workspace", { workspace_path: ws });
+  if (!bound.ok) {
+    await bridge.close({ timeoutMs: 5_000 }).catch(() => undefined);
+    throw new Error(`atf.bind_workspace 失败（${ws}）: ${bound.error.message}——裁决连接必须绑定预演工作区（fail-closed，不回落未绑定连接）`);
+  }
+  // 卡面通道与装配同剧本：makeAskService/makeApprovalService 记卡进全局 cards，卡面断言面不变
+  const askService = makeAskService();
+  const ctx = {
+    get: (service: string) => {
+      if (service === "userQuestions") return askService;
+      if (service === "approval") return makeApprovalService();
+      return undefined;
+    },
+  };
+  const tools = (await buildMcpTools(ctx, manager, {
+    runsRoot: process.env["ATF_DSH_RUNS_ROOT"] ?? "",
+    kernelDir: process.env["ATF_DSH_KERNEL_DIR"] ?? "",
+    execHome: process.env["ATF_DSH_EXEC_HOME"] ?? "",
+  })) as DshToolLike[];
+  const resolveTool = tools.find((entry) => entry.name === "atf_label_qc_resolve");
+  if (resolveTool === undefined) throw new Error("裁决连接面缺 atf_label_qc_resolve");
+  console.log(`[rehearsal] 裁决连接已绑定预演工作区: ${ws}`);
+  return resolveTool;
 };
 
 // ---------------------------------------------------------------- 断言与对账
@@ -456,7 +525,7 @@ const runJourney = async (): Promise<void> => {
   const tools = await assemble();
   const pipeline = tools.get("atf_pipeline_stage");
   const createExperiment = tools.get("atf_create_experiment");
-  const resolveTool = tools.get("atf_label_qc_resolve");
+  const resolveTool = tools.get("atf_label_qc_resolve"); // 装配面完整性断言用；裁决调用走 00b 绑定连接（P-修13）
   const runTraining = tools.get("atf_run_training");
   const configConfirm = tools.get("atf_config_confirm");
   const publishConfirm = tools.get("atf_publish_confirm");
@@ -500,6 +569,30 @@ const runJourney = async (): Promise<void> => {
     journal.push(entry);
     return receipt;
   };
+  /** 裁决步专用调用（P-修13）：断言内核回执成功——回执带 error（缺参/暂停/schema_violation
+   *  等治理拒绝）或 reason（对端业务拒绝经 MCP isError→request_rejected 的回执没有 error
+   *  键，只有 reason/detail）即该步失败，回执原文进记录。其余步骤仍走 call（记录函数对
+   *  其它步骤的行为不动——负向锚靠它）。 */
+  const callKernel = async (name: string, tool: DshToolLike, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    currentStep = name;
+    let receipt: Record<string, unknown>;
+    try {
+      receipt = (await tool.execute(args, { agent: undefined, callId: `rehearsal-${name}`, signal: undefined })) as Record<string, unknown>;
+    } catch (error) {
+      journal.push({ step: name, ok: false, note: `内核调用异常: ${String((error as Error).message).slice(0, 300)}`, cards: [] });
+      throw error;
+    }
+    let rejectCode: string | undefined;
+    if (receipt["error"] !== undefined) rejectCode = `error=${String(receipt["error"])}`;
+    else if (receipt["reason"] !== undefined) rejectCode = `reason=${String(receipt["reason"])}`;
+    if (rejectCode !== undefined) {
+      const raw = JSON.stringify(receipt);
+      journal.push({ step: name, ok: false, note: `内核回执非成功（${rejectCode}）: ${raw.slice(0, 400)}`, cards: [], receipts: receipt });
+      throw new Error(`${name} 内核回执非成功（${rejectCode}）——裁决步须内核接受（P-修13）`);
+    }
+    journal.push({ step: name, ok: true, note: "", cards: [], receipts: receipt });
+    return receipt;
+  };
   let actualRunDir = "";
   const callStage = async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
     const receipt = await call(name, pipeline!, { experiment: "rehearsal-journey", ...args });
@@ -520,7 +613,7 @@ const runJourney = async (): Promise<void> => {
     if (breakStep !== undefined && name === breakStep) {
       const damage = BREAKS[breakStep];
       assert(damage !== undefined, `未知拦截演练步骤: ${breakStep}（可用: ${Object.keys(BREAKS).join(", ")}）`);
-      damage();
+      damage!();
     }
     try {
       await fn();
@@ -553,6 +646,13 @@ const runJourney = async (): Promise<void> => {
         experiment_name: "rehearsal-journey",
       });
       assert(receiptText(receipt).includes("rehearsal-journey"), "工作区初始化回执未确认实验名");
+    });
+
+    // —— 裁决连接（P-修13）：00 工作区骨架成立后自建绑定连接，裁决步（05c 与 05d 追补）
+    // 专用——见 buildAdjudicationFace 注。绑定失败=本步 RED 旅程 RED（fail-closed）。
+    let adjudicationResolve: DshToolLike | undefined;
+    await runStep("00b-adjudication-kernel-bind", async () => {
+      adjudicationResolve = await buildAdjudicationFace(ws);
     });
 
     // 八坑③负向锚：链首段缺 source_root 必拦（walkthrough_contract_source_required）
@@ -715,6 +815,7 @@ const runJourney = async (): Promise<void> => {
 
     // 八坑⑥：resolve 写账本——BL 与 CI 各一批裁决；裁决对准【带核查件后的新报告】pending。
     // 裁决内容按 1117-2 真机用户决定回放：q2=keep_both；visual_fix 建议=set_value 采纳。
+    // 裁决调用走 00b 自建的绑定连接（P-修13），callKernel 断言内核回执成功。
     await runStep("05c-resolve-user-card", async () => {
       for (const dt of DOC_TYPES) {
         const report = reportOf(dt);
@@ -737,17 +838,20 @@ const runJourney = async (): Promise<void> => {
             }],
           };
         });
-        await call(`05c-resolve-${dt}`, resolveTool!, {
+        await callKernel(`05c-resolve-${dt}`, adjudicationResolve!, {
           run_id: runId, workspace_path: ws, dataset_id: report.datasetId,
           actor: "user-card-replay", report_digest: report.reportDigest,
           decisions,
         });
       }
-      // 八坑⑥断言面：裁决落账在盘（harness webui 凭据账本=resolve 直通比对源）
+      // 八坑⑥断言面（P-修13 口径：内核回执成功之后）——凭据在盘、decided_by=user_confirmed、
+      // 带顶层 report_digest（跨代重映射反查源）
       const ledgerPath = join(effRunDir(), "runtime", "webui", "label-qc-decisions.json");
       assert(existsSync(ledgerPath), "resolve 后裁决落账不在盘（runtime/webui/label-qc-decisions.json 缺席）");
-      const ledger = JSON.parse(readFileSync(ledgerPath, "utf-8")) as { decided_by?: string };
+      const ledger = JSON.parse(readFileSync(ledgerPath, "utf-8")) as { decided_by?: string; report_digest?: string };
       assert(ledger.decided_by === "user_confirmed", `裁决凭据非 user_confirmed: ${String(ledger.decided_by)}`);
+      assert(typeof ledger.report_digest === "string" && ledger.report_digest !== "",
+        `裁决凭据缺顶层 report_digest: ${JSON.stringify(ledger).slice(0, 200)}`);
     });
 
     // 八坑⑥账本 merge 语义：两次 resolve（bl+ci）条目并存——现状覆写挤掉=known-defect（D319 实锤复现）
@@ -812,7 +916,7 @@ const runJourney = async (): Promise<void> => {
           // 只在 findings 门未清时才补 resolve。
           const needResolve = /待确认发现 [1-9]/.test(JSON.stringify(receipt["rejections"] ?? []));
           if (needResolve) {
-            await call(`05d-resolve-followup-${dt}`, resolveTool!, {
+            await callKernel(`05d-resolve-followup-${dt}`, adjudicationResolve!, {
               run_id: runId, workspace_path: ws, dataset_id: report.datasetId,
               actor: "user-card-replay", report_digest: report.reportDigest, decisions,
             });
@@ -1010,7 +1114,7 @@ const runJourney = async (): Promise<void> => {
       // 启动准入闭合（prelaunch_report_missing 闸指路）：atf_prelaunch_report 真跑产报告
       const prelaunch = tools.get("atf_prelaunch_report");
       assert(prelaunch !== undefined, "atf_prelaunch_report 未装配");
-      const report = await call("14b1-prelaunch-report", prelaunch, {
+      const report = await call("14b1-prelaunch-report", prelaunch!, {
         run_id: runId, workspace_path: ws, train_sh: join(effRunDir(), "launch", "train.sh"),
       });
       const reportPath = String(report["report_path"] ?? report["path"] ?? "");

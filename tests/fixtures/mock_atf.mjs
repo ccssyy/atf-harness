@@ -706,6 +706,19 @@ const toolLabelQcResolve = (params) => {
   }
   const resolved = resolveRun(params ?? {});
   if (resolved.error !== undefined) return resolved;
+  // P-基21（任务书 20261205-label-qc-adjudication）：按参数触发的业务拒绝分支。
+  // 线缆形态照内核真实的业务拒绝（MCP isError 结果，错误体 {code,message,detail?}）；
+  // harness 的 runKernelViaMcp 把它折成 rejected:true、reason 取错误体的 code。
+  // 触发面收窄在专用 dataset_id，不影响既有四个参数校验分支与其它用例的成功路径。
+  if (params?.dataset_id === "ds-reject-trigger") {
+    return {
+      error: {
+        code: "label_qc_decision_conflict",
+        message: `裁决与已落账处置冲突（mock 注入的业务拒绝）: ${String(params.decisions?.[0]?.item_id ?? "")}`,
+        detail: { item_id: String(params.decisions?.[0]?.item_id ?? "") },
+      },
+    };
+  }
   const pin = isSafeComponent(params?.pin) ? String(params.pin) : "pin000000001";
   const sha = sha256Hex(JSON.stringify(params.decisions));
   return {

@@ -57,8 +57,8 @@
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
               maxBytes: 65536
-      # 批㊶-I 段 C 单轨：vendor bash 通道关闭——bash 能力由 A7 atf_bash 承接
-      # （白名单守卫＋命令分类＋命令串绝对路径扫描；atf-tools 插件挂载）。
+      # 批㊶-I 段 C 单轨：vendor bash 通道关闭——命令执行没有承接的自研工具（atf_bash 已随
+      # atf-tools 插件退役删除），训练/评估的执行动作走产品工具面，模型面不提供 shell。
           - id: tool-bash
             name: '@deepseek-ai/dsh-tool-bash'
             disabled: true
@@ -66,8 +66,8 @@
           - id: tool-pwsh
             name: '@deepseek-ai/dsh-tool-pwsh'
             disabled: true
-      # vendor fs/search 保留挂载：glob/grep/read_image 经 pre-execute 白名单守卫
-      # （atf-tools 路径守卫）；read/edit/write 由守卫恒 deny 并改道 atf_read/atf_edit/atf_write。
+      # vendor fs/search 保留挂载：read/edit/write 是宿主原生文件工具；webui 凭据目录
+      # 由 atf-tools 禁写拦截器守（tools/pre-execute 头部，写工具对 webui 路径段恒拒）。
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
           - id: tool-fs-search

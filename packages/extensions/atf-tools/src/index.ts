@@ -26,6 +26,7 @@ import { setWorkspaceRegistryPort } from "../../../../src/core/workspace/workspa
 import { resolveInstanceKernelDir, resolveInstancePinRoot } from "../../../../src/core/workspace/instancePin.js";
 import { scanLocalModels } from "@atf/dsh-atf-core";
 import { registerApprovalExempt } from "./approvalExempt.js";
+import { registerCredentialWriteGuard } from "./credentialWriteGuard.js";
 import { registerUnattendedQuestionGuard } from "./unattendedGuard.js";
 import { asToolValue, renderAsJsonText } from "./schemaTranslate.js";
 import { BridgeManager, buildMcpTools } from "./mcpToolFace.js";
@@ -200,12 +201,9 @@ export async function apply(ctx: any, config: AtfToolsConfig): Promise<void> {
   console.log(`[atf-tools] MCP 对端: ${bridgeLine}`);
   console.log(`[atf-tools] 管线对端: ${pipelineCommand}${process.env[BOOT_PREFLIGHT_PIPELINE_ENV] !== undefined ? "（env 真命令——F4）" : "（mock 缺省——设 ATF_DSH_PIPELINE_COMMAND 切真管线）"}`);
   const manager = new BridgeManager(deployment.argv, repoRoot, deployment.childEnv);
-  // C1（1113 真机派发装接）：桥接管理器经模块级槽暴露给会话级 plugin
-  // （@atf/dsh-atf-subagent）共享同一桥接连接——子任务派发不另 spawn 第二条连接。
-  // 走槽不走 ctx 赋值：cordis ctx 是 Proxy，拒绝裸 set 未 provide 属性
-  // （「cannot set property without provide」真机 boot 实锚——组件 mock 普通对象
-  // 测不出，mock 必须按真实对端形状构造教训的又一案例）。实例级单例语义：
-  // 每次 apply 覆盖槽为最新 manager。缺席时 plugin 侧 fail-loud 拒绝挂载，不静默降级。
+  // 桥接管理器：每次 apply 新建一条，下方 buildMcpTools 装配的桥接工具面共享同一连接
+  // （run 绑定走 manager.bindRun）。旧实现经模块级槽把它暴露给子任务 plugin
+  // （@atf/dsh-atf-subagent）共享连接——槽已随该插件退役删除，现无第二个消费方。
 
   // 批㊶R前置 状态面：本机模型清单（启动扫描一次——boot 日志投影＋atf_run_training 描述注入；
   // 根＝env ATF_MODEL_ROOT（实例层注入）；未配置/缺席如实空清单不猜测）
@@ -222,6 +220,11 @@ export async function apply(ctx: any, config: AtfToolsConfig): Promise<void> {
   if (registerApprovalExempt(ctx, config.approvalPolicy)) {
     const chain = config.approvalPolicy?.chainTools ?? [];
     console.log(`[atf-tools] 直通留痕器已挂（approval/request waterfall 头部，ADR-0022；bash/write 恒留痕；训练链 ${chain.length} 件直通留痕；atf_* 契约工具 next() 走业务确认卡）`);
+  }
+  // P-修8：凭据禁写守卫（tools/pre-execute 头部）——webui 凭据目录只由 harness 写，
+  // write/edit 对它的调用在执行前拦下（模型伪造不了 decided_by=user_confirmed）。
+  if (registerCredentialWriteGuard(ctx)) {
+    console.log("[atf-tools] 凭据禁写守卫已挂（tools/pre-execute 头部；write/edit 对 webui 目录恒拒——用户凭据只能经裁决确认卡落账）");
   }
 
   for (const tool of await buildMcpTools(ctx, manager, { runsRoot: config.runsRoot, kernelDir: config.kernelDir, execHome: config.execHome })) ctx.tools.register(tool);

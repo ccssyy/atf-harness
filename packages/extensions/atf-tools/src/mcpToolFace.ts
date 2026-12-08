@@ -379,6 +379,80 @@ const runKernelViaMcp = async (
 };
 
 
+/**
+ * P-基23：挂卡条目构造单源（导出供用例直测——tests/dshTools/labelQcCardEntry.test.ts）。
+ * 输入=体检报告 pending 项，输出=凭据账本条目。两处修正（P-修9）：
+ * - 建议不带处置码（disposition_hint 缺席）＝agent 看图也说不清怎么改——落「拒绝」
+ *   （action=reject＋disposition=no_action），不是 modify＋缺省 no_action（该组合过不了内核校验）；
+ * - 条目补 judgements（basis=user，理由引建议 hint）——内核快捷形态的同款派生
+ *   （label_qc.py expand_short_decisions/_short_expand_one）。
+ */
+export const labelQcCardEntryOf = (item: Record<string, unknown>): Record<string, unknown> => {
+  const sa = (item["suggested_action"] ?? {}) as Record<string, unknown>;
+  const dispositionHint = String(sa["disposition_hint"] ?? "");
+  const reasonText = `用户卡上确认：${String(sa["review_hint"] ?? "按建议处置")}`;
+  const entry: Record<string, unknown> = {
+    item_id: String(item["item_id"] ?? ""),
+    action: dispositionHint === "" ? "reject" : "modify",
+    disposition: dispositionHint === "" ? "no_action" : dispositionHint,
+    reason_text: reasonText,
+    judgements: [{ item_id: String(item["item_id"] ?? ""), basis: "user", reason_text: reasonText }],
+  };
+  if (dispositionHint !== "" && typeof sa["visual_fix"] === "object" && sa["visual_fix"] !== null) {
+    const fix = sa["visual_fix"] as Record<string, unknown>;
+    if (fix["new_value"] !== undefined && fix["new_value"] !== null) entry["modified_value"] = fix["new_value"];
+  }
+  return entry;
+};
+
+/**
+ * P-修9 凭据落账（内核接受后才调）：把确认卡确认的决策写入 run 侧凭据账本
+ * （LabelQcUserDecisions/v1）。时机约束：内核拒绝（runKernelViaMcp rejected:true）时不得调
+ * ——被拒决策不能进凭据；桥接失败与 canonical 校验失败在 runKernelViaMcp 内抛错，同样到不了这里。
+ * agent 不可伪造语义有机制支撑：禁写拦截器（credentialWriteGuard.ts，tools/pre-execute 头部）
+ * 把 write/edit 对 webui 目录的调用拦在宿主执行前，账本仍由 harness 独占写。
+ */
+const writeUserConfirmedLedger = (args: Record<string, unknown>): void => {
+  try {
+    const runId = typeof args["run_id"] === "string" ? args["run_id"] : "";
+    const wsPath = typeof args["workspace_path"] === "string" ? args["workspace_path"] : "";
+    if (runId === "" || wsPath === "") return;
+    const resolvedRun = resolvePipelineRunDir(wsPath, runId);
+    if ("error" in resolvedRun) return;
+    const decisionsDir = join(resolvedRun.runDir, "runtime", "webui");
+    mkdirSync(decisionsDir, { recursive: true });
+    // D319 覆写挤掉修复（M6 保护下修 1118）：账本按 item_id 合并累积
+    // （多类 run 的 BL/CI 各批凭据并存——覆写曾挤掉先批条目）；
+    // 附绑定 report_digest（D319 重映射反查源）。
+    const ledgerPath = join(decisionsDir, "label-qc-decisions.json");
+    const existingLedger = existsSync(ledgerPath)
+      ? (JSON.parse(readFileSync(ledgerPath, "utf8")) as { decisions?: Array<Record<string, unknown>> })
+      : { decisions: [] as Array<Record<string, unknown>> };
+    const merged = new Map((existingLedger.decisions ?? []).map((d) => [String(d["item_id"]), d]));
+    for (const d of (Array.isArray(args["decisions"]) ? args["decisions"] : [])) {
+      // 条目级 dataset_id+report_digest：多类 run 各批绑定不同代际报告——
+      // 内核重映射按条目分组反查（单顶层 digest 跨批必错配，1118 预演实锚）。
+      merged.set(String((d as Record<string, unknown>)["item_id"]), {
+        ...(d as Record<string, unknown>),
+        dataset_id: String(args["dataset_id"] ?? ""),
+        report_digest: String(args["report_digest"] ?? ""),
+      });
+    }
+    writeFileSync(ledgerPath,
+      `${JSON.stringify({
+        schema_version: "LabelQcUserDecisions/v1", decided_by: "user_confirmed",
+        decided_at: new Date().toISOString(),
+        // M6 预演实锚（1118）：剥离式写账丢 disposition 必填附加字段
+        // （keep_both 缺 reason_text）→ 内核重跑校验必拒。凭据账本=
+        // 用户卡确认的完整决策（含 reason_text/modified_value 等），
+        // 原样保全（agent 不可伪造语义不变——账本仍由 harness 写，机制见 credentialWriteGuard.ts）。
+        report_digest: String(args["report_digest"] ?? ""),
+        decisions: [...merged.values()],
+      }, null, 1)}\n`, "utf8");
+  } catch { /* 账本写失败→内核按凭据缺席拦截重跑,如实暴露 */ }
+};
+
+
 export const buildMcpTools = async (
   ctx: { get(service: string): unknown },
   manager: BridgeManager,
@@ -454,8 +528,8 @@ const matchesLabelQcUserDecisions = async (args: Record<string, unknown>): Promi
 };
 
 /** D192 用户决定确认卡:裁决类工具(user_decision)执行前逐项呈现并停等确认。
- *  decisions 逐项(item_id/action/disposition)进卡面 markdown 表;确认=执行
- *  (卡面回执即 user_confirmed 凭据),暂停=不执行。通道缺席 fail-closed(不放行)。 */
+ *  decisions 逐项(item_id/action/disposition)进卡面 markdown 表;确认=提交内核
+ *  (内核接受后凭据才落账——P-修9),暂停=不执行。通道缺席 fail-closed(不放行)。 */
 const userDecisionConfirmCardOf = async (
   ctx: { get(service: string): unknown },
   exec: { agent?: unknown; signal?: unknown; callId?: string },
@@ -570,6 +644,9 @@ const userDecisionConfirmCardOf = async (
   }
 };
 
+          // P-修9：确认卡通过先记待写标记，内核接受（rejected === false）才落账
+          // （runKernelViaMcp 之后的 writeUserConfirmedLedger）——内核拒绝时凭据不落。
+          let ledgerWritePending = false;
           // 确认卡前置（ADR-0022 后：requiresUserConfirmationOf 语义为唯一判定源——
           // 原档位审批轴退役；chain_advance 直通留痕写账，stderr 通报保留可审计）。
           const approvalContext = {
@@ -615,49 +692,12 @@ const userDecisionConfirmCardOf = async (
                 if (!confirm.ok) {
                   return asToolValue({ error: "user_decision_paused", tool: definition.name, note: confirm.note });
                 }
-                // 轮三凭据闭环:用户在确认卡上做出决定→写凭据账本(harness 写、
-                // agent 不可伪造),内核重跑 label_qc 据此放行(user_card 凭据)。
-                // 账本写法与退役前的 D184 链同形态(LabelQcUserDecisions/v1)。
+                // P-修9 凭据落账后移：卡上确认只记「用户已决定」这个事实，不再当场写凭据
+                // ——写块移到调内核之后、回执 rejected === false 时（writeUserConfirmedLedger）。
+                // 无人值守形态的两条放行路径（通道缺席/异常 ok:true）同样走到那个写块；
+                // 直通路径凭据已在盘，不重写。
                 if (definition.name === "atf_label_qc_resolve") {
-                  try {
-                    const runId = typeof args["run_id"] === "string" ? args["run_id"] : "";
-                    const wsPath = typeof args["workspace_path"] === "string" ? args["workspace_path"] : "";
-                    if (runId !== "" && wsPath !== "") {
-                      const resolvedRun = resolvePipelineRunDir(wsPath, runId);
-                      if (!("error" in resolvedRun)) {
-                        const decisionsDir = join(resolvedRun.runDir, "runtime", "webui");
-                        mkdirSync(decisionsDir, { recursive: true });
-                        // D319 覆写挤掉修复（M6 保护下修 1118）：账本按 item_id 合并累积
-                        // （多类 run 的 BL/CI 各批凭据并存——覆写曾挤掉先批条目）；
-                        // 附绑定 report_digest（D319 重映射反查源）。
-                        const ledgerPath = join(decisionsDir, "label-qc-decisions.json");
-                        const existingLedger = existsSync(ledgerPath)
-                          ? (JSON.parse(readFileSync(ledgerPath, "utf8")) as { decisions?: Array<Record<string, unknown>> })
-                          : { decisions: [] as Array<Record<string, unknown>> };
-                        const merged = new Map((existingLedger.decisions ?? []).map((d) => [String(d["item_id"]), d]));
-                        for (const d of (Array.isArray(args["decisions"]) ? args["decisions"] : [])) {
-                          // 条目级 dataset_id+report_digest：多类 run 各批绑定不同代际报告——
-                          // 内核重映射按条目分组反查（单顶层 digest 跨批必错配，1118 预演实锚）。
-                          merged.set(String((d as Record<string, unknown>)["item_id"]), {
-                            ...(d as Record<string, unknown>),
-                            dataset_id: String(args["dataset_id"] ?? ""),
-                            report_digest: String(args["report_digest"] ?? ""),
-                          });
-                        }
-                        writeFileSync(ledgerPath,
-                          `${JSON.stringify({
-                            schema_version: "LabelQcUserDecisions/v1", decided_by: "user_confirmed",
-                            decided_at: new Date().toISOString(),
-                            // M6 预演实锚（1118）：剥离式写账丢 disposition 必填附加字段
-                            // （keep_both 缺 reason_text）→ 内核重跑校验必拒。凭据账本=
-                            // 用户卡确认的完整决策（含 reason_text/modified_value 等），
-                            // 原样保全（agent 不可伪造语义不变——账本仍由 harness 写）。
-                            report_digest: String(args["report_digest"] ?? ""),
-                            decisions: [...merged.values()],
-                          }, null, 1)}\n`, "utf8");
-                      }
-                    }
-                  } catch { /* 账本写失败→内核按凭据缺席拦截重跑,如实暴露 */ }
+                  ledgerWritePending = true;
                 }
               }
             }
@@ -691,6 +731,8 @@ const userDecisionConfirmCardOf = async (
             ? await manager.transportForWorkspace(sessionWorkspace)
             : await manager.transport();
           const outcome = await runKernelViaMcp(definition, bridge, args);
+          // P-修9：内核接受才落账（确认卡后移的写块）。
+          if (!outcome.rejected && ledgerWritePending) writeUserConfirmedLedger(args);
           const result: { details: Record<string, unknown> } = { details: outcome.details };
           // 选项类待确认统一走原生提问卡（#13 owner 裁定：提问卡=产品统一问询通道，
           // 聊天框不承载选项问询——此前 agent 拿到 pending_confirmations 后聊天转述，
@@ -799,20 +841,9 @@ const userDecisionConfirmCardOf = async (
                       });
                       const picked = answers.answers[0]?.selected?.[0] ?? "";
                       if (picked.startsWith("确认")) {
-                        const confirmed = open.map((i) => {
-                          const sa = (i["suggested_action"] ?? {}) as Record<string, unknown>;
-                          const entry: Record<string, unknown> = {
-                            item_id: String(i["item_id"] ?? ""),
-                            action: "modify",
-                            disposition: String(sa["disposition_hint"] ?? "no_action"),
-                            reason_text: `用户卡上确认：${String(sa["review_hint"] ?? "按建议处置")}`,
-                          };
-                          if (typeof sa["visual_fix"] === "object" && sa["visual_fix"] !== null) {
-                            const fix = sa["visual_fix"] as Record<string, unknown>;
-                            if (fix["new_value"] !== undefined && fix["new_value"] !== null) entry["modified_value"] = fix["new_value"];
-                          }
-                          return entry;
-                        });
+                        // P-修9：条目构造单源 labelQcCardEntryOf——建议不带处置码的项落
+                        // reject（不是 modify＋缺省 no_action），条目补 judgements（basis=user）。
+                        const confirmed = open.map((i) => labelQcCardEntryOf(i));
                         mkdirSync(credDir, { recursive: true });
                         let merged: Array<Record<string, unknown>> = confirmed;
                         try {
@@ -821,7 +852,11 @@ const userDecisionConfirmCardOf = async (
                         } catch { /* 首写 */ }
                         writeFileSync(credPath, `${JSON.stringify({
                           schema_version: "LabelQcUserDecisions/v1", decided_by: "user_confirmed",
-                          decided_at: new Date().toISOString(), decisions: merged,
+                          decided_at: new Date().toISOString(),
+                          // P-修9：补顶层 report_digest（取体检回执 details 的）——与确认卡写的
+                          // 键集对齐，跨代重映射对挂卡凭据生效。
+                          report_digest: String(details["report_digest"] ?? ""),
+                          decisions: merged,
                         }, null, 1)}\n`, "utf8");
                         details["pending_card_note"] = `卡面已确认 ${confirmed.length} 项并落账（${datasetDirRel}/runtime/webui/label-qc-decisions.json，decided_by=user_confirmed）——同 run 重跑 label_qc 段即放行（有看图核查时重跑带 --visual-check）`;
                       } else {

@@ -130,7 +130,7 @@ describe("批㊶-I 部署模板（产品级单源——审批映射／goal 收�
     expect(driver?.["disabled"]).toBe(true);
   });
 
-  it("单轨保留面：tool-fs/tool-fs-search 保持挂载（glob/grep/read_image 走 pre-execute 守卫；read/edit/write 恒 deny 改道）", () => {
+  it("单轨保留面：tool-fs/tool-fs-search 保持挂载（read/edit/write 是宿主原生文件工具，webui 凭据目录由禁写拦截器守）", () => {
     const byId = new Map(presetPlugins().map((plugin) => [plugin["id"] as string, plugin]));
     expect(byId.get("tool-fs")?.["disabled"]).toBeUndefined();
     expect(byId.get("tool-fs-search")?.["disabled"]).toBeUndefined();

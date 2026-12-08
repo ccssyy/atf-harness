@@ -2351,7 +2351,7 @@ export const labelQcResumeHintOf = (stage: string, code: number | null): Record<
   if (stage !== "label_qc" || code !== 2) return {};
   return {
     next_action: "label_adjudication",
-    next: "待确认标注项未裁决——读标注质检回执取 report_digest 与待裁决清单，逐项二选一后交 atf_label_qc_resolve 提交，再用**同一个 run_id** 重跑 label_qc 段",
+    next: "待确认标注项未裁决——读标注质检回执取 report_digest 与待裁决清单，逐项二选一后交 atf_label_qc_resolve 提交（裁决经确认卡落账，段重跑本身不出卡）；看图修正项要带核查件重跑本段才进待判集——通常先裁当前待判项，再带核查件重跑本段，新进的再裁一次；提交与重跑用**同一个 run_id**",
     same_run_required: true,
     same_run_note: "禁止新建 run 绕过：新 run 会丢掉本轮已登记的体检结论与裁决留痕，实验下还会多出空壳目录",
   };

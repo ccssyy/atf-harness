@@ -95,6 +95,8 @@ deploy/verify/channel/run.sh --key-env <密钥环境文件路径> --model-mode r
 | `--drill <名>` | 否 | 对抗演练，见下 |
 | `--help` | 否 | 参数一览 |
 
+脚本应答策略（`--answer-policy script`）对选项卡选第一项；裁决卡上的「用户确认」实为脚本语义——是脚本代答的，不是启动确认档（`--launch-answer`）答的，那个档只管训练与评估的启动卡。
+
 ### 产物
 
 - `<out>/channel-<ts>.summary.md`：人读汇总，逐项 PASS/FAIL、断点清单、自动应答记录；出了启动类确认卡（训练启动／评估放行）时开头有「启动类确认卡（训练启动／评估放行）」一行（出卡几次、答的什么、卡上有哪几块内容）

@@ -7,7 +7,7 @@
  *  ③ 凭据账本不在场（裁决与用户在卡上选的对不上）→ 出确认卡；用户暂停 → 不执行。
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BridgeManager, buildMcpTools } from "../../packages/extensions/atf-tools/src/mcpToolFace.js";
@@ -80,6 +80,14 @@ const fullArgs = (workspacePath: string): Record<string, unknown> => ({
   decisions: [{ item_id: "qc-q2-000000000000", action: "accept", disposition: "keep_both", reason_text: "两个候选都要" }],
 });
 
+/** P-基21-24 的凭据产物定位：把 run 目录在 legacy 桶（<wp>/runs/<runId>）建实——
+ *  resolvePipelineRunDir 的 legacy 命中只查目录存在，凭据落点随之确定（不建实会落到
+ *  v3 占位路径，带日期推导，断言面收不了）。 */
+const ledgerPathOf = (root: string): string => {
+  mkdirSync(join(root, "runs", "run-test"), { recursive: true });
+  return join(root, "runs", "run-test", "runtime", "webui", "label-qc-decisions.json");
+};
+
 describe("B-修7 裁决工具缺参快失败与确认卡（既有路径补用例）", () => {
   it("B-修7① 不传 workspace_path 键 → 宿主那道就拒，错误文字点名它", async () => {
     const { ctx, asked } = cardCtx(["确认按建议提交"]);
@@ -110,4 +118,45 @@ describe("B-修7 裁决工具缺参快失败与确认卡（既有路径补用例
     expect(asked[0]?.questions[0]?.options?.map((option) => option.label)).toEqual(["确认按建议提交", "暂停，我要调整"]);
     expect(result["error"]).toBe("user_decision_paused");
   });
+  it("P-基21 内核拒绝时凭据不落：确认卡确认了、内核回业务拒绝——凭据文件不存在、回执带拒绝原因", async () => {
+    const root = newRoot();
+    const { ctx, asked } = cardCtx(["确认按建议提交"]);
+    const tool = await resolveToolOf(ctx, root);
+    const args = fullArgs(root);
+    args["dataset_id"] = "ds-reject-trigger"; // 替身内核按参数触发的业务拒绝分支（tests/fixtures/mock_atf.mjs）
+    const ledgerPath = ledgerPathOf(root); // 先于 execute 建实 run 目录——凭据落点由此确定
+    const result = (await tool.execute(args, fakeExec)) as Record<string, unknown>;
+    expect(asked).toHaveLength(1); // 卡出了、用户在卡上确认了
+    expect(existsSync(ledgerPath), "内核拒绝后凭据不得留在盘上（先落后调会把被拒决策写进凭据）").toBe(false);
+    expect(String(result["reason"]), "回执带拒绝原因（reason 是替身回的稳定业务码）").toBe("label_qc_decision_conflict");
+  });
+
+  it("P-基22 内核接受后凭据落盘：decided_by=user_confirmed、顶层 report_digest 等于提交里的（回归锚）", async () => {
+    const root = newRoot();
+    const { ctx, asked } = cardCtx(["确认按建议提交"]);
+    const tool = await resolveToolOf(ctx, root);
+    const args = fullArgs(root);
+    const ledgerPath = ledgerPathOf(root); // 先于 execute 建实 run 目录——凭据落点由此确定
+    const result = (await tool.execute(args, fakeExec)) as Record<string, unknown>;
+    expect(asked).toHaveLength(1);
+    expect(result["ok"], "内核回执成功（不是 rejected）").toBe(true);
+    const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as Record<string, unknown>;
+    expect(ledger["decided_by"]).toBe("user_confirmed");
+    expect(ledger["report_digest"], "顶层摘要等于提交里的 report_digest").toBe(args["report_digest"]);
+  });
+
+  it("P-基24 同样的提交再调一次直通：卡没再出（回归锚）", async () => {
+    const root = newRoot();
+    const { ctx, asked } = cardCtx(["确认按建议提交"]);
+    const tool = await resolveToolOf(ctx, root);
+    const args = fullArgs(root);
+    ledgerPathOf(root); // 先于 execute 建实 run 目录——凭据落点由此确定
+    const first = (await tool.execute(args, fakeExec)) as Record<string, unknown>;
+    expect(asked).toHaveLength(1);
+    expect(first["ok"]).toBe(true);
+    const second = (await tool.execute(args, fakeExec)) as Record<string, unknown>;
+    expect(second["ok"]).toBe(true);
+    expect(asked, "凭据匹配直通——第二次没有再出卡").toHaveLength(1);
+  });
+
 });

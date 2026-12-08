@@ -540,6 +540,10 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         decisions_ref: { type: "string" },
         decisions_sha256: { type: "string", pattern: HEX64 },
         human_summary: { type: "object", strict: false },
+        // 内核 P-修2 起回执带的两个键（非必填）：归属类项受理后的顺序指路（指路为空时
+        // 内核不带这个键）与同规则重提幂等命中计数（整批落账后算）。
+        rerun_hint: { type: "string" },
+        idempotent_replays: { type: "integer" },
       },
     },
   },
