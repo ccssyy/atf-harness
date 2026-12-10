@@ -938,6 +938,24 @@ const groupingErrorsIn = (body: Record<string, unknown> | null): unknown[] | nul
   return body["ok"] === false || body["error"] === "grouping_proposal_invalid" ? (errors as unknown[]) : null;
 };
 
+/** 训练启动锚（分组重选硬边界用，返工清单第 298 条）：started.at 在场＝起过（在跑或已退出）；
+ *  完成记录可读＝跑完。返回锚形态的人话描述，未起过返回 null。
+ *  trainingFace 的读取内联在工具执行体里不导出，此处按同一文件事实做只读检查。 */
+const trainingLaunchAnchorOf = (runDir: string): string | null => {
+  try {
+    const startedAt = readFileSync(join(runDir, "training", "started.at"), "utf8").trim();
+    if (startedAt !== "") return `起跑时刻 ${startedAt}`;
+  } catch { /* started.at 缺席＝起跑事实不在 */ }
+  try {
+    const completion = JSON.parse(readFileSync(join(runDir, "training", "completion.json"), "utf8")) as unknown;
+    if (asRecordOf(completion) !== null) {
+      const status = asRecordOf(completion)?.["status"];
+      return `完成记录（状态 ${typeof status === "string" ? status : "在场"}）`;
+    }
+  } catch { /* 完成记录缺席/坏行＝完成事实不在 */ }
+  return null;
+};
+
 /** 分组四态判定（仅 experiment_setup 段调用）。
  *  优先级：字段自带 group（用户已给）＞ 候选建议（完全权限档自动选定／其余档出卡）＞ 都没有＝平铺。 */
 export const resolveGroupingFace = async (input: {
@@ -961,8 +979,27 @@ export const resolveGroupingFace = async (input: {
   requestedGroupCount?: number;
   /** 用户说分组时的原话（只用于 marker 留痕，不参与解析）。 */
   groupingQuote?: string;
-}): Promise<GroupingFace | { ok: false; errors: string[] }> => {
+  /** 重新确认分组（返工清单第 298 条）：true＝跳过账本沿用、照常出卡，选定后覆写账本。
+   *  仅在训练启动前可用——训练已起过的 run 带本参会被硬边界拒绝并指路开新 run。 */
+  groupingReconfirm?: boolean;
+}): Promise<GroupingFace | { ok: false; error?: string; errors: string[] }> => {
   const docTag = input.docType !== undefined && input.docType !== "" ? `:${input.docType}` : "";
+
+  // ── 返工清单第 298 条：重选硬边界（owner 2026-12-11）——训练已起过（在跑或跑完）不能改分组，
+  // 想改只能开一个新 run 作为一个新的对照实验实例。锚＝训练启动事实，任一在场即拒、不出卡。
+  if (input.groupingReconfirm === true && input.runDir !== undefined) {
+    const anchor = trainingLaunchAnchorOf(input.runDir);
+    if (anchor !== null) {
+      return {
+        ok: false,
+        error: "grouping_reconfirm_locked",
+        errors: [
+          `本 run 训练已经起过（${anchor}），分组不能再改——训练样本已按既定分组生成。`
+            + "想改分组请开一个新 run，作为一个新的对照实验实例；本 run 继续按已选定的分组走",
+        ],
+      };
+    }
+  }
 
   // ci-bl-1103 组数硬约束前置（B3c）：agent 理解用户原话后带 requested_group_count 显式传入，
   // 工具据此落 marker 并直接返回 regroup_request——不必再走后面的出卡链路。
@@ -1055,7 +1092,9 @@ export const resolveGroupingFace = async (input: {
     input.runDir === undefined
       ? ({ ok: false, reason: "absent", note: "" } as const)
       : readGroupingDecision(input.runDir, fieldsDigestOf(input.fieldConfigPath), input.docType);
-  if (priorDecision.ok) {
+  // 返工清单第 298 条：重选时不在此沿用——账本降级为「推荐候选预置」参照（parse 之后），
+  // 照常走出卡链，用户选定后 writeGroupingDecision 覆写同文件；未带参沿用行为不变。
+  if (priorDecision.ok && input.groupingReconfirm !== true) {
     const record = priorDecision.record;
     return {
       source: "prior_decision",
@@ -1147,6 +1186,14 @@ export const resolveGroupingFace = async (input: {
   const parsed = parseGroupingProposal(proposalRaw);
   if (!parsed.ok) return { ok: false, errors: parsed.errors };
   const proposal = parsed.proposal;
+  // 返工清单第 298 条：重选卡——推荐候选预置为账本里已选的那套（用户改主意前先看到现行方案），
+  // 卡面注明是重选；账本候选不在本次候选集时不强改推荐。
+  const reconfirmPrior =
+    input.groupingReconfirm === true && priorDecision.ok ? priorDecision.record : null;
+  const reconfirmLedgerIndex = reconfirmPrior !== null
+    ? proposal.candidates.findIndex((candidate) => candidate.name === reconfirmPrior.candidate_name)
+    : -1;
+  if (reconfirmLedgerIndex >= 0) proposal.recommendedIndex = reconfirmLedgerIndex;
   // D185(owner 2026-11-04 1104-5 实锤):字段覆盖完整性出卡前校验——候选字段并集
   // 必须=用户在字段清单卡确认的全集(field-choice per-doc 账本);漏/多都拒并点名,
   // 缺陷候选不上卡(此前只有内核全量校验在用户选完后拦——用户白选一次、字段集
@@ -1248,9 +1295,12 @@ export const resolveGroupingFace = async (input: {
   }
   const question: ChoiceAskQuestion = {
     id: `grouping-${input.runId}${docTag}`,
-    question: `分组方案确认 — ${input.runId}${input.docType !== undefined && input.docType !== "" ? `（${input.docType} 类）` : ""}${registrationQuote != null ? `（按你说的「${registrationQuote}」，确认或改）` : ""}`,
+    question: `分组方案确认 — ${input.runId}${input.docType !== undefined && input.docType !== "" ? `（${input.docType} 类）` : ""}${registrationQuote != null ? `（按你说的「${registrationQuote}」，确认或改）` : ""}${reconfirmPrior !== null ? `（重选——你此前已选定「${reconfirmPrior.candidate_name}」，本次按你的要求重新确认分组${reconfirmLedgerIndex >= 0 ? "，现行这套仍为推荐候选" : "，但它已不在候选里，请从新候选里选或要求重新设计"}）` : ""}`,
     header: input.docType !== undefined && input.docType !== "" ? `分组·${input.docType}` : "分组",
     detail: [
+      ...(reconfirmPrior !== null
+        ? [`本次是分组重选：你在这个 run 里已选定过「${reconfirmPrior.candidate_name}」，这次改选会覆写原选择（训练尚未启动，改完仍按新分组生成样本）。`]
+        : []),
       `这里有 ${String(proposal.candidates.length)} 套分组，请选一套：`,
       ...proposal.candidates.map((candidate) => `  · ${candidate.name}：${groupingCandidateDescriptionOf(candidate)}${(candidate.groups.length > 3) ? "（超出建议组数区间）" : ""}`),
       "建议 2-3 组：字段按语义聚合即可，更多组会稀释每组样本量；下列方案超 3 组的，可在输入框写「改成 N 组」或要求按 2-3 组重新设计。",
@@ -1342,6 +1392,7 @@ export const resolveGroupingFace = async (input: {
       note:
         `用户选定了「${chosen.name}」（${String(chosen.groups.length)} 组）——按这套分组走`
         + (decisionPath !== null ? `；已记账本，同一次 run 重跑不再重复问` : "")
+        + (reconfirmPrior !== null ? `（重选生效：已覆写此前选定的「${reconfirmPrior.candidate_name}」）` : "")
         + decisionWriteNote,
     };
   } catch (cause) {
@@ -3030,6 +3081,14 @@ export const buildPipelineTool = (
           "聊天确认不落分组卡账本，实验门来源只能标助手推断，且候选没有字段风险信号支撑（问了也白问）。" +
           "【凭据制】user-confirmed 只认分组卡账本:用户在卡上选定即落 <run>/runtime/webui/grouping-choice.json,内核实验门读该回执且分组内容逐字一致才落 user-confirmed——本旗标无论何时都只落 agent-confirmed,不再构成用户确认事实。凭据在场匹配时旗标可省(内核凭据自主成立)。用户在聊天里主动说了分组意愿时，如实转成 grouping_proposal 候选走卡，让用户在卡上正式确认",
       },
+      grouping_reconfirm: {
+        type: "boolean",
+        description:
+          "重新确认分组（仅 experiment_setup 段有意义，其它段忽略该参）：只在用户明确说要改分组时才用——"
+          + "不带本参时，同一次 run 里已选定的分组沿用账本不重复问。仅在训练启动前可用：本 run 训练已经起过（在跑或跑完）时"
+          + "带本参会被拒绝并指路开一个新 run（作为一个新的对照实验实例）。带上后照常出分组卡让用户改选"
+          + "（推荐候选预置为账本里已选的那套，卡面注明是重选），用户选定后覆写分组账本，后续链路照旧",
+      },
       mode5_random: {
         // D170v2/P1(汇报义务——owner 2026-11-01):倍数由你给建议时必须同时给理由
         // (数据量/字段难度/token 预算任一依据),并在卡面/对话向用户转述理由;
@@ -3432,7 +3491,7 @@ export const buildPipelineTool = (
       render: renderAsJsonText,
     },
     async execute(
-      args: { stage: string; run_id: string; experiment?: string; workspace_path?: string; source_root?: string; contract_candidate?: string; base_model_path?: string; assemble?: boolean; base_model_family?: string; auto_style_cluster?: string; style_clusters_source?: string; split_id?: string; allow_small_cluster_test?: boolean; merge_small_clusters?: boolean; grouping_preset?: string; negative_ratio_target?: string; max_total_tokens?: number; cutoff_len?: number; max_model_len?: number; image_min_pixels?: number; image_max_pixels?: number; pixel_pair_reason?: string; doc_type?: string; unit_bindings?: Record<string, unknown>; field_config?: string; train_all?: boolean; assignment_source?: string; reuse_experiment_setup?: boolean; token_provider?: string; retry_coordinate_pending?: boolean; visible_devices?: string; training_overrides?: Record<string, unknown>; grouping_proposal?: Record<string, unknown>; grouping_provenance?: string; grouping_quote?: string; grouping_confirm?: boolean; requested_group_count?: number; prompt_material_hint?: string; mode5_random?: number; mode5_advice_stats?: Record<string, unknown>; targeted_advice?: Record<string, unknown>; targeted_plan?: Record<string, unknown>; visual_readings?: Record<string, unknown>; visual_check?: Record<string, unknown>; visual_plan_only?: boolean; visual_wave_size?: number; oversample?: unknown; seed?: unknown; proposal?: string; eval_config?: string; env_profile?: string },
+      args: { stage: string; run_id: string; experiment?: string; workspace_path?: string; source_root?: string; contract_candidate?: string; base_model_path?: string; assemble?: boolean; base_model_family?: string; auto_style_cluster?: string; style_clusters_source?: string; split_id?: string; allow_small_cluster_test?: boolean; merge_small_clusters?: boolean; grouping_preset?: string; negative_ratio_target?: string; max_total_tokens?: number; cutoff_len?: number; max_model_len?: number; image_min_pixels?: number; image_max_pixels?: number; pixel_pair_reason?: string; doc_type?: string; unit_bindings?: Record<string, unknown>; field_config?: string; train_all?: boolean; assignment_source?: string; reuse_experiment_setup?: boolean; token_provider?: string; retry_coordinate_pending?: boolean; visible_devices?: string; training_overrides?: Record<string, unknown>; grouping_proposal?: Record<string, unknown>; grouping_provenance?: string; grouping_quote?: string; grouping_confirm?: boolean; grouping_reconfirm?: boolean; requested_group_count?: number; prompt_material_hint?: string; mode5_random?: number; mode5_advice_stats?: Record<string, unknown>; targeted_advice?: Record<string, unknown>; targeted_plan?: Record<string, unknown>; visual_readings?: Record<string, unknown>; visual_check?: Record<string, unknown>; visual_plan_only?: boolean; visual_wave_size?: number; oversample?: unknown; seed?: unknown; proposal?: string; eval_config?: string; env_profile?: string },
       exec: { agent?: unknown; callId?: string; signal?: unknown },
     ) {
       // fail-closed 参数面（先于审批——坏参数不消耗放行）：workspace_path 必填绝对路径；
@@ -3901,15 +3960,20 @@ export const buildPipelineTool = (
           // G6 集成侧补漏：groupingQuote 声明与读侧（marker raw_text）都在，
           // 但调用点此前未透传 → marker 的 raw_text 恒空串（G6 执行者发现）。
           groupingQuote: typeof args.grouping_quote === "string" ? args.grouping_quote : undefined,
+          groupingReconfirm: args.grouping_reconfirm === true,
         });
         if ("ok" in resolvedGrouping) {
+          // 重选硬边界拒绝（训练已起过）与提案格式不合格分流：前者指路原文直接上回执
+          const reconfirmLocked = resolvedGrouping.error === "grouping_reconfirm_locked";
           return asToolValue({
             ok: false,
             stage: args.stage,
             run_id: args.run_id,
-            error: "grouping_proposal_invalid",
+            error: reconfirmLocked ? "grouping_reconfirm_locked" : "grouping_proposal_invalid",
             errors: resolvedGrouping.errors,
-            note: "分组建议格式不合格——errors 是逐条原因（原样，不压缩成一句话）；按它改好再重推，或去掉该参数让字段配置自带的 group 生效",
+            note: reconfirmLocked
+              ? (resolvedGrouping.errors[0] ?? "")
+              : "分组建议格式不合格——errors 是逐条原因（原样，不压缩成一句话）；按它改好再重推，或去掉该参数让字段配置自带的 group 生效",
           });
         }
         groupingFace = resolvedGrouping;

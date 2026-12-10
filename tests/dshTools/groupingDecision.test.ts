@@ -144,3 +144,116 @@ describe("分组选择账本（写入 → 读回 → 沿用判定）", () => {
     if (!noPayload.ok) expect(noPayload.reason).toBe("malformed");
   });
 });
+
+// ── 返工清单第 298 条：分组重选通路（grouping_reconfirm）──────────────────
+// owner 2026-12-11 硬约束：用户要改分组必须有通路；训练已起过（在跑或跑完）不能改，
+// 想改只能开一个新 run 作为一个新的对照实验实例。未带参数时「分组确定后不重复问」
+// 的账本继承行为不变。
+import { resolveGroupingFace } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
+
+describe("分组重选（grouping_reconfirm）", () => {
+  const fieldConfigWithGroups = (): string => {
+    const dir = mkdtempSync(join(tmpdir(), "atf-gd-re-cfg-"));
+    const path = join(dir, "field-config.json");
+    writeFileSync(
+      path,
+      JSON.stringify({
+        document_type: "awb",
+        fields: [
+          { field_id: "awb", zh: "运单号", definition: "x", group: "文档标识" },
+          { field_id: "shipper", zh: "托运人", definition: "y", group: "当事方" },
+        ],
+      }),
+      "utf8",
+    );
+    return path;
+  };
+  const proposal = {
+    schema_version: "GroupingProposal/v1",
+    candidates: [
+      { name: "方案甲", recommended: true, groups: [{ name: "文档标识", fields: ["awb"] }, { name: "当事方", fields: ["shipper"] }] },
+      { name: "方案乙", recommended: false, groups: [{ name: "全部平铺", fields: ["awb", "shipper"] }] },
+    ],
+  };
+  /** 分组卡作答服务：ask 恒回答选定 picked。 */
+  const ctxWithAsk = (picked: string) => ({
+    get: (service: string) => service === "userQuestions"
+      ? { ask: async () => ({ answers: [{ selected: [picked] }] }) }
+      : undefined,
+  });
+  const seedLedger = (runDir: string, cfg: string, candidateName: string): void => {
+    writeGroupingDecision(runDir, {
+      run_id: "r1",
+      candidate_name: candidateName,
+      groups: [],
+      payload: { schema_version: "GroupingProposal/v1", candidates: [{ name: candidateName, recommended: true }] },
+      fields_digest: fieldsDigestOf(cfg),
+      field_count: 2,
+      decided_at: "2026-12-11T10:00:00.000Z",
+      source: "user_selected",
+    });
+  };
+
+  it("①reconfirm+账本在场 → 不继承、出卡、选定后账本覆写为新方案", async () => {
+    const runDir = runDirOf();
+    const cfg = fieldConfigWithGroups();
+    seedLedger(runDir, cfg, "方案甲");
+    const face = await resolveGroupingFace({
+      ctx: ctxWithAsk("方案乙"),
+      exec: {},
+      runId: "r1",
+      fieldConfigPath: cfg,
+      proposalRaw: proposal,
+      runDir,
+      groupingReconfirm: true,
+    });
+    expect("source" in face && face.source).not.toBe("prior_decision");
+    expect("decision" in face && face.decision).toBe("user_selected");
+    expect("candidate_name" in face && face.candidate_name).toBe("方案乙");
+    expect("note" in face && String(face.note)).toContain("重选");
+    const read = readGroupingDecision(runDir, fieldsDigestOf(cfg));
+    expect(read.ok).toBe(true);
+    if (read.ok) expect(read.record.candidate_name).toBe("方案乙");
+  });
+
+  it("②训练启动锚在场+reconfirm → 拒绝且指路含「新的对照实验实例」", async () => {
+    const runDir = runDirOf();
+    const cfg = fieldConfigWithGroups();
+    seedLedger(runDir, cfg, "方案甲");
+    mkdirSync(join(runDir, "training"), { recursive: true });
+    writeFileSync(join(runDir, "training", "started.at"), "2026-12-11T09:00:00Z", "utf8");
+    const face = await resolveGroupingFace({
+      ctx: ctxWithAsk("方案乙"),
+      exec: {},
+      runId: "r1",
+      fieldConfigPath: cfg,
+      proposalRaw: proposal,
+      runDir,
+      groupingReconfirm: true,
+    });
+    expect("ok" in face && face.ok).toBe(false);
+    const text = JSON.stringify(face);
+    expect(text).toContain("grouping_reconfirm_locked");
+    expect(text).toContain("想改分组请开一个新 run");
+    expect(text).toContain("新的对照实验实例");
+  });
+
+  it("③不带参数 → 继承不变（账本在场沿用，不出卡不落新账）", async () => {
+    const runDir = runDirOf();
+    const cfg = fieldConfigWithGroups();
+    seedLedger(runDir, cfg, "方案甲");
+    const face = await resolveGroupingFace({
+      ctx: ctxWithAsk("方案乙"),
+      exec: {},
+      runId: "r1",
+      fieldConfigPath: cfg,
+      proposalRaw: proposal,
+      runDir,
+    });
+    expect("source" in face && face.source).toBe("prior_decision");
+    expect("decision" in face && face.decision).toBe("inherited");
+    const read = readGroupingDecision(runDir, fieldsDigestOf(cfg));
+    expect(read.ok).toBe(true);
+    if (read.ok) expect(read.record.candidate_name).toBe("方案甲");
+  });
+});

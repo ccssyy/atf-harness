@@ -24,3 +24,21 @@ describe("P1-6b——配置自带分组合成候选走出卡链", () => {
     expect(src).toContain("parseGroupingProposal(proposalRaw)");
   });
 });
+
+describe("返工清单第 298 条——分组重选（grouping_reconfirm）源码锚", () => {
+  const src = readFileSync(SRC, "utf8");
+  it("源码锚:参数表描述在场——用户明确要改分组才用;训练已起过即拒并指路开新 run", () => {
+    expect(src).toContain("grouping_reconfirm:");
+    expect(src).toContain("仅在训练启动前可用");
+    expect(src).toMatch(/grouping_reconfirm[^]*?指路/);
+  });
+  it("源码锚:硬边界——训练启动锚在场不出卡直接拒(error 码+指路原文)", () => {
+    expect(src).toContain("grouping_reconfirm_locked");
+    expect(src).toContain("想改分组请开一个新 run，作为一个新的对照实验实例");
+    expect(src).toContain("trainingLaunchAnchorOf");
+  });
+  it("源码锚:重选跳过账本继承分支(短路条件带 reconfirm),账本只做推荐预置", () => {
+    expect(src).toMatch(/priorDecision\.ok && input\.groupingReconfirm !== true/);
+    expect(src).toContain("推荐候选预置为账本里已选的那套");
+  });
+});
