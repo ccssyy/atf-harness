@@ -164,3 +164,21 @@ export const completionFromExitCodeFile = (runDir: string): TrainingCompletion |
     finished: trainingFinishedAtOf(runDir),
   };
 };
+
+/** 只管一次训练的完成记录写者（训练启动成功出口挂——285 条：完成记录不再依赖界面服务节拍）。
+ *  每拍 completionFromExitCodeFile（exit.code 尾声件在场即组装），组装非 null 则写——写者仍是
+ *  completionFromExitCodeFile → writeTrainingCompletion 同一对函数（不产生第二套判据；首写者胜
+ *  ／重训覆写由 writeTrainingCompletion 既有兜底）；之后盘上已有完成记录（自己写的或别人已写）
+ *  即停拍；tries 封顶（maxMinutes——退出码始终缺席的长跑不无限拍）。返回停表函数。 */
+export const registerCompletionWriter = (runDir: string, intervalMs = 5_000, maxMinutes = 150): (() => void) => {
+  let tries = 0;
+  const timer = setInterval(() => {
+    tries += 1;
+    const completion = completionFromExitCodeFile(runDir);
+    if (completion !== null) writeTrainingCompletion(runDir, completion);
+    if (readTrainingCompletion(runDir) !== null || tries * intervalMs >= maxMinutes * 60_000) {
+      clearInterval(timer);
+    }
+  }, intervalMs);
+  return () => clearInterval(timer);
+};

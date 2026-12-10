@@ -714,7 +714,7 @@ describe("训练失败诊断（D-基1～D-基9 / D-建1～D-建8）", () => {
       expect(calls).toHaveLength(0);
     });
 
-    it("退出码 137 且 isSessionAlive 为 false → 触发失败叫醒；为 true → 不调", async () => {
+    it("退出码 137 → 触发失败叫醒（凭终态事实，探测为 false／true 都叫——不再看探测）", async () => {
       const dirDead = seedWatcherDir("2026-12-01T02:00:00.000Z");
       writeFileSync(join(dirDead, "training", "exit.code"), "137\n", "utf8");
       const callsDead: unknown[] = [];
@@ -731,7 +731,8 @@ describe("训练失败诊断（D-基1～D-基9 / D-建1～D-建8）", () => {
       const stop2 = registerCompletionWake(dirAlive, { agent: { followup: (m: unknown) => { callsAlive.push(m); } } }, 10, 1, () => true);
       await new Promise((r) => setTimeout(r, 70));
       stop2();
-      expect(callsAlive).toHaveLength(0);
+      expect(callsAlive).toHaveLength(1);
+      expect(JSON.stringify(callsAlive[0])).toContain("退出码 137");
     });
 
     it("上一次尝试的失败完成记录（finished 早于本次启动时刻）在场、这次还在跑或探测被拒 → 不叫醒", async () => {

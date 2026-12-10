@@ -45,13 +45,20 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildPipelineTool } from "../../packages/extensions/atf-tools/src/pipelineFace.js";
 import { executeTrainingStart } from "../../packages/extensions/atf-tools/src/trainingFace.js";
-import { evalOrchSessionBase, releaseSubjectShaOf, resolveLaunchSessionName, trainingSessionBase } from "@atf/dsh-atf-core";
+import { evalOrchSessionBase, registerCompletionWriter, releaseSubjectShaOf, resolveLaunchSessionName, trainingSessionBase } from "@atf/dsh-atf-core";
 import { readReleaseLedger, type StubAskQuestion } from "../fixtures/trainingLaunchStub.js";
 import { guardTrainingLock } from "../fixtures/trainingLock.js";
 import { tmuxTestOk } from "../fixtures/tmuxTestSocket.js";
+
+// 285 条 C5-③：注册断言用部分替身（importOriginal 保真其余导出）——真写者每 5 秒才一拍，
+// 本文件用例生命周期内从不拍，替身与真行为在既有断言面上等价。
+vi.mock("@atf/dsh-atf-core", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@atf/dsh-atf-core")>();
+  return { ...actual, registerCompletionWriter: vi.fn(() => () => {}) };
+});
 
 // 批㊶-K 同款：GPU 排队不等待真实窗口（窗口经配置注入，不依赖真机显卡）。
 process.env["ATF_GPU_POLL_MS"] = "0";
@@ -558,5 +565,21 @@ describe("第 14 段把任务目录传给启动执行体——工作区未在宿
     // 卡替身答暂停：训练没起、卡出了
     expect(receipt["started"]).toBe(false);
     expect(receipt["card_shown"]).toBe(true);
+  }, 120_000);
+});
+
+describe("285 条——启动成功出口注册完成记录写者（registerCompletionWriter）", () => {
+  beforeEach((ctx) => guardTrainingLock(ctx));
+
+  it.skipIf(KERNEL_CMD === null)(`启动成功出口注册写者：registerCompletionWriter 以 (runDir, 5000, 150) 调用一次${KERNEL_SKIP_NOTE}`, async () => {
+    const f = await seedPipelineRun();
+    const observed = tierCtx(UNATTENDED_AXES, { answer: "确认启动" });
+    const receipt = await runStage(observed.ctx, f, "training_run", SESSION_EXEC);
+    expect(receipt["started"]).toBe(true);
+    expect(vi.mocked(registerCompletionWriter)).toHaveBeenCalledTimes(1);
+    const call = vi.mocked(registerCompletionWriter).mock.calls[0];
+    expect(call?.[0]).toBe(f.runDir);
+    expect(call?.[1]).toBe(5_000);
+    expect(call?.[2]).toBe(150);
   }, 120_000);
 });

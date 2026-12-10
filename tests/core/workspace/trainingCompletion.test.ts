@@ -17,6 +17,7 @@ import {
   readTrainingCompletion,
   readTrainingExitCode,
   readTrainingStartedAt,
+  registerCompletionWriter,
   TRAINING_COMPLETION_REL,
   TRAINING_EXIT_CODE_REL,
   writeTrainingCompletion,
@@ -116,5 +117,52 @@ describe("D50——training/completion.json 完成锚", () => {
     const stamp = new Date("2026-10-22T01:24:19.000Z");
     utimesSync(join(runDir, TRAINING_EXIT_CODE_REL), stamp, stamp);
     expect(completionFromExitCodeFile(runDir)?.finished).toBe("2026-10-22T01:24:19.000Z");
+  });
+});
+
+describe("285 条——registerCompletionWriter（启动方挂的写者，同一对写者函数）", () => {
+  it("exit.code 落盘后一拍写出（completionFromExitCodeFile → writeTrainingCompletion）；尾声件缺席时空拍不造数据", async () => {
+    const runDir = tempRoot();
+    const stop = registerCompletionWriter(runDir, 10, 150);
+    try {
+      await new Promise((r) => setTimeout(r, 40));
+      expect(readTrainingCompletion(runDir)).toBeNull();
+      writeTrainingStartedAt(runDir, "2026-10-22T01:08:57.000Z");
+      writeFileSync(join(runDir, TRAINING_EXIT_CODE_REL), "0", "utf8");
+      await new Promise((r) => setTimeout(r, 60));
+      const completion = readTrainingCompletion(runDir);
+      expect(completion?.status).toBe("ok");
+      expect(completion?.exit_code).toBe(0);
+    } finally {
+      stop();
+    }
+  });
+  it("盘上已有完成记录即停拍不再写（移走完成锚后也不再写出——写者不产出第二份完成锚）", async () => {
+    const runDir = tempRoot();
+    writeTrainingCompletion(runDir, { status: "ok", exit_code: 0, checkpoint: "checkpoint-1", started: "2026-10-22T01:00:00.000Z", finished: "2026-10-22T01:10:00.000Z" });
+    writeTrainingStartedAt(runDir, "2026-10-22T01:08:57.000Z");
+    writeFileSync(join(runDir, TRAINING_EXIT_CODE_REL), "1", "utf8");
+    const stop = registerCompletionWriter(runDir, 10, 150);
+    try {
+      await new Promise((r) => setTimeout(r, 80));
+      rmSync(join(runDir, TRAINING_COMPLETION_REL));
+      await new Promise((r) => setTimeout(r, 80));
+      expect(readTrainingCompletion(runDir)).toBeNull();
+    } finally {
+      stop();
+    }
+  });
+  it("封顶停拍（tries×interval 到顶后，尾声件再落盘也不写）", async () => {
+    const runDir = tempRoot();
+    const stop = registerCompletionWriter(runDir, 10, 0.001); // 0.001 分钟＝60ms 封顶（测试注入）
+    try {
+      await new Promise((r) => setTimeout(r, 200));
+      mkdirSync(join(runDir, "training"), { recursive: true });
+      writeFileSync(join(runDir, TRAINING_EXIT_CODE_REL), "0", "utf8");
+      await new Promise((r) => setTimeout(r, 80));
+      expect(readTrainingCompletion(runDir)).toBeNull();
+    } finally {
+      stop();
+    }
   });
 });

@@ -44,7 +44,7 @@ import { editsFromFormAnswers, formAskQuestion, type ChoiceAskQuestion, type For
 import { appendAskFailureDiagnostic } from "./askDiagnostics.js";
 import { appendSegmentFact } from "@atf/dsh-atf-core";
 import {
-  latestCheckpointOf, readTrainingExitCode, readTrainingStartedAt, recordFirstLaunchAt, writeTrainingCompletion, writeTrainingStartedAt,
+  latestCheckpointOf, readTrainingExitCode, readTrainingStartedAt, recordFirstLaunchAt, registerCompletionWriter, writeTrainingCompletion, writeTrainingStartedAt,
 } from "@atf/dsh-atf-core";
 import { appendNotification } from "@atf/dsh-atf-core";
 import { appendBinding, readNumTrainEpochs, writeProgress } from "@atf/dsh-atf-core";
@@ -260,6 +260,22 @@ export const registerCompletionWake = (
       });
       return;
     }
+    // 失败叫醒凭终态事实（完成记录 failed 晚于启动锚、或 exit.code≠0——训练真退出的证据），
+    // 不再以「探测说会话不在场」为前置；探测被拒/异常时终态事实成立也照样叫，无终态事实
+    // 维持继续等、封顶停（fail-closed 保留——宁可不叫也不误叫）。
+    const failedByCompletion = completion?.status === "failed" && isAfterLaunch(completion.finished);
+    const exitCodeFile = hasLaunchAnchor ? readTrainingExitCode(runDir) : null;
+    const failedByExitCode = exitCodeFile !== null && exitCodeFile !== 0;
+    if (failedByCompletion || failedByExitCode) {
+      const code = (failedByCompletion ? completion?.exit_code : null) ?? exitCodeFile;
+      const codeText = code !== null ? String(code) : "未知";
+      safeFollowup({
+        role: "user",
+        content: [{ type: "text", text: `训练已退出（退出码 ${codeText}）。用「启动训练」的 diagnose 动作取失败诊断材料：读日志里的报错、启动命令与参数，给出原因和调整意见。` }],
+        source: { kind: "atf-training-failed-watcher" },
+      });
+      return;
+    }
     let alive = false;
     if (isSessionAlive !== undefined) {
       try {
@@ -270,19 +286,7 @@ export const registerCompletionWake = (
       }
     }
     if (!alive) {
-      const failedByCompletion = completion?.status === "failed" && isAfterLaunch(completion.finished);
-      const exitCodeFile = hasLaunchAnchor ? readTrainingExitCode(runDir) : null;
-      const failedByExitCode = exitCodeFile !== null && exitCodeFile !== 0;
-      if (failedByCompletion || failedByExitCode) {
-        const code = (failedByCompletion ? completion?.exit_code : null) ?? exitCodeFile;
-        const codeText = code !== null ? String(code) : "未知";
-        safeFollowup({
-          role: "user",
-          content: [{ type: "text", text: `训练已退出（退出码 ${codeText}）。用「启动训练」的 diagnose 动作取失败诊断材料：读日志里的报错、启动命令与参数，给出原因和调整意见。` }],
-          source: { kind: "atf-training-failed-watcher" },
-        });
-        return;
-      }
+      // 无终态事实且探测说会话不在场：维持现状——继续等，封顶到点即停（封顶判断在下方）。
     }
     if (tries * intervalMs >= maxMinutes * 60_000) {
       clearInterval(timer);
@@ -1929,11 +1933,15 @@ const feedNote = probe.outcome === "feed_ok"
   ? "探活已确认进料（SHA=pass/ADMISSION=pass 且进程存活）"
   : `探活窗口（${String(resolveStartupProbeMs(process.env))}ms）内未见进料行但进程存活（llamafactory 启动中）——status 跟进确认`;
 
-// 探测被命名域拒绝（refused !== null）时会话存亡未知，按活着处理：宁可不叫也不误报失败
+// 失败叫醒凭终态事实（completion failed／exit.code≠0 都是真退出证据），不依赖会话探测——
+// 探测被命名域拒绝（refused !== null，存亡未知按活着）时终态事实成立仍会叫，无终态事实不叫。
+// 完成记录写者挂启动方（同 completionFromExitCodeFile → writeTrainingCompletion 一对函数）：
+// 无界面服务的宿主（通道、无人值守档）里训练跑完也有人写完成锚；界面节拍与通道 C3 变为冗余保险。
 registerCompletionWake(runDir, exec, 60_000, 150, () => {
   const p = probeSession(sessionBase);
   return p.present || p.refused !== null;
 });
+registerCompletionWriter(runDir, 5_000, 150);
 return ({
   started: true,
   tmux: sessionName,
