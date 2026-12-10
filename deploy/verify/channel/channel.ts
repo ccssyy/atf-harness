@@ -72,7 +72,7 @@
  *     [--answer-policy script|allow-all|pause-all|none] [--compare <a.json> <b.json>] \
  *     [--demo-replay <预演数据件>] [--kernel-dir <内核仓根>] [--launch-card block|allow-attended] \
  *     [--launch-answer pause|confirm] [--keep-workspace <目录>]
- *     [--out <产物目录>] [--drill <名>]
+ *     [--max-minutes <分钟>] [--out <产物目录>] [--drill <名>]
  * 真模型：deploy/verify/channel/run.sh --key-env <密钥环境文件> --model-mode real [其余参数]
  * 输出：<out>/channel-<ts>.summary.md、channel-<ts>.journal.json（产物不随运行清理）；
  *       观察轮另有 trace-<预设>-<ts>.md／.json；出了启动确认卡另有 launch-confirm-<ts>.md
@@ -82,11 +82,11 @@
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { ANSWER_POLICIES, LAUNCH_CONFIRM_GO_LABEL, LAUNCH_CONFIRM_PAUSE_LABEL, TRAINING_LAUNCH_TOOL_NAMES, registerChannelAnswerers, type AnswerLogEntry, type AnswerPolicy } from "./answerers.js";
 import { UNBLOCK_MESSAGE, compareBreakpoints, recordBreakpoint, renderBreakpoints, type Breakpoint } from "./breakpoints.js";
 import { GUARD_DENY_MARK, LAUNCH_ANSWER_MODES, LAUNCH_CARD_MODES, LEGACY_OVERLAP_TOOLS, TRAINING_PRESET_ID, UNATTENDED_PRESET_ID, effectiveLaunchAnswer, hideToolsAtRegister, registerChannelLaunchGuard, selfCheckLaunchGuard, selfCheckLegacyBlock, type LaunchAnswerMode, type LaunchCardMode, type LaunchGuardLogEntry, type LegacyMode } from "./launchGuard.js";
-import { buildTrace, OUTCOME_GUARDED, renderTrace, skillCatalogOf, type RoundTrace } from "./trace.js";
+import { buildTrace, launchStartVerdictOf, OUTCOME_GUARDED, renderTrace, skillCatalogOf, type RoundTrace } from "./trace.js";
 
 // ---------------------------------------------------------------- 常量
 
@@ -101,8 +101,13 @@ const WEB_APP_PATCH = join(VENDOR, "packages/bundle/web-app/cordis.patch.yml");
 const TURN_TIMEOUT_MS = 90_000;
 /** 观察轮（真模型）的静默超时：真内核的单个工具能跑几分钟，执行期间事件流不增长。 */
 const OBSERVED_IDLE_MS = 600_000;
-/** 观察轮的整轮时长上限。 */
-const OBSERVED_MAX_MS = 45 * 60_000;
+/** 观察轮的整轮时长上限缺省值（--max-minutes 可覆盖；多轮跟跑时从整个观察的起点计）。 */
+const DEFAULT_MAX_MINUTES = 45;
+/** C3：确认档下完成记录节拍的周期（与界面服务同款 5 秒——任务书候裁默认）。 */
+const COMPLETION_TICK_MS = 5_000;
+/** 观察轮到顶收尾的交代窗口（毫秒）：到顶只注入一次推进，给模型这么长交代后收尾；
+ *  不计入 --max-minutes。 */
+const MAX_GRACE_MS = 120_000;
 /** 真模型模式下「连续 N 轮无新工具调用」的断点阈值（任务书候裁默认 3）。 */
 const NO_TOOL_CALL_ROUNDS = 3;
 /** 真模型模式下断点推进的最大次数（超过即判滞留，停轮）。 */
@@ -223,13 +228,27 @@ interface Args {
    *  改参数」（缺省，行为与既有完全一致）；confirm 答「确认启动」——只在 allow-attended＋真内核
    *  组合下生效（effectiveLaunchAnswer），生效值记在 state.launchAnswer。 */
   launchAnswer: LaunchAnswerMode;
+  /** 观察轮的整轮时长上限（分钟，正整数；--max-minutes，缺省 45）。多轮跟跑（C1）时从整个
+   *  观察的起点计，到顶算卡住并注入推进（口径不变）。 */
+  maxMinutes: number;
   /** 把本轮的工作区（含任务目录）与实例配置根保留到这个目录（清运行根之前复制；缺省不保留）。 */
   keepWorkspace: string | null;
 }
 
-const failArgs = (message: string): never => {
+// function 声明而非箭头常量：never 返回的收窄效果（if (x === undefined) failArgs() 之后
+// x 视为已收窄）只认 function 形态——箭头常量形态下收窄失效，调用点的类型会飘成 undefined。
+function failArgs(message: string): never {
   console.error(`[channel] 参数错：${message}`);
   process.exit(2);
+}
+
+/** C6：--max-minutes 的解析（正整数分钟；缺省 45）。解析与报用法分离——非正整数抛错，
+ *  parseArgs 捕获后交 failArgs（报用法、退出码 2）；用例直接测本函数。 */
+export const parseMaxMinutesArg = (raw: string | undefined): number => {
+  if (raw === undefined || raw === "") return DEFAULT_MAX_MINUTES;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) throw new Error(`--max-minutes 需要正整数（分钟），得到 "${raw}"`);
+  return value;
 };
 
 const parseArgs = (): Args => {
@@ -260,6 +279,8 @@ const parseArgs = (): Args => {
       "  --no-skills                不把内核技能包链进试跑环境（缺省链）",
       "  --answer-policy …          自动应答策略 script|allow-all|pause-all|none（缺省 script；训练启动类恒暂停）",
       "  --breakpoint-rounds <n>    连续 N 轮无新工具调用记断点（缺省 3）",
+      "  --max-minutes <分钟>       观察轮的整轮时长上限（正整数，缺省 45；多轮跟跑时从整个观察的",
+      "                             起点计；到顶注入一次推进并给 2 分钟交代窗口后收尾）",
       "  --compare <a.json> <b.json>  比对两次运行的断点清单（TC-C12）",
       "  --out <目录>               产物目录（缺省系统临时目录新建）",
       "  --drill <名>               " + DRILLS.join("|"),
@@ -273,7 +294,7 @@ const parseArgs = (): Args => {
     const b = argv[i + 2];
     if (a === undefined || b === undefined) failArgs("--compare 需要两份 journal.json 路径");
     const out = take("--out") ?? mkdtempSync(join(tmpdir(), "atf-channel-out-"));
-    return { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, ledger: "", out, drill: undefined, compare: [a, b], demoReplay: null, seedRun: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", launchAnswer: "pause", keepWorkspace: null };
+    return { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, ledger: "", out, drill: undefined, compare: [a, b], demoReplay: null, seedRun: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", launchAnswer: "pause", keepWorkspace: null, maxMinutes: DEFAULT_MAX_MINUTES };
   }
   const ledger = take("--ledger");
   // TC-C6：放行账本位置必须显式指定——ATF 工具面没配时会回退到真实账本位置
@@ -286,6 +307,13 @@ const parseArgs = (): Args => {
   const roundsArg = take("--breakpoint-rounds");
   const breakpointRounds = roundsArg !== undefined ? Number(roundsArg) : NO_TOOL_CALL_ROUNDS;
   if (!Number.isInteger(breakpointRounds) || breakpointRounds < 1) failArgs("--breakpoint-rounds 需要正整数");
+  const maxMinutes = (() => {
+    try {
+      return parseMaxMinutesArg(take("--max-minutes"));
+    } catch (error) {
+      return failArgs(String((error as Error).message));
+    }
+  })();
   const presetsArg = take("--presets") ?? "both";
   const presets: ReadonlyArray<PresetId> =
     presetsArg === "both" ? PRESETS_ALL :
@@ -318,6 +346,7 @@ const parseArgs = (): Args => {
     presets, task: take("--task") ?? DEFAULT_TASK, modelMode, kernel, answerPolicy: policyArg as AnswerPolicy, breakpointRounds, ledger, out,
     drill: drillName as Drill | undefined, compare: null, demoReplay, seedRun, legacyTools: legacyArg as LegacyMode, expectPatched: has("--expect-patched"),
     skills: !has("--no-skills"), kernelDir, launchCard: launchCardArg as LaunchCardMode, launchAnswer: launchAnswerArg as LaunchAnswerMode, keepWorkspace,
+    maxMinutes,
   };
 };
 
@@ -351,7 +380,7 @@ const keyVarState = (): "未定义" | "空串" | "非空" => {
   return value === undefined ? "未定义" : value.trim() === "" ? "空串" : "非空";
 };
 
-const applyChannelEnv = (runRoot: string, ledger: string, kernel: "mock" | "real", kernelDir: string): void => {
+export const applyChannelEnv = (runRoot: string, ledger: string, kernel: "mock" | "real", kernelDir: string): void => {
   // 进程主目录也指到运行根：ATF 的审批直通留痕（appendExemptionRecord）写死用 os.homedir()
   // 下的 .atf/approval-ledger/，不看 ATF_APPROVAL_LEDGER；而这台机器上 /root/.atf 是指向 dev
   // 实例主目录的软链——不改主目录，链内直通类工具每执行一次就往 dev 的账本追加一行
@@ -381,6 +410,12 @@ const applyChannelEnv = (runRoot: string, ledger: string, kernel: "mock" | "real
   // 内核脚本运行时不往内核仓里写编译缓存（内核仓在禁写根里；写 pyc 是正常运行也会有的副产物，
   // 不设这个开关会被退出前的复检报成越界）。子进程继承。
   process.env["PYTHONDONTWRITEBYTECODE"] = "1";
+  // C4：真内核模式下注入 tmux 会话前缀——产品的会话探测在未配前缀时 fail-closed
+  // （atf-core tmuxLiveness.resolveSessionName），训练看门因此永不叫醒；launch 域未配前缀时
+  // 回退裸基名。前缀取「atf-channel-<运行根目录名去掉 atf-channel-run- 前缀的随机段>-」，
+  // 形如 atf-channel-abc123-，整串只含字母、数字、连字符且以「-」结尾。冒烟（替身内核）不注入，
+  // 冒烧行为不变。本函数在 isolateEnv 之后调用（先清后设），不会被洗掉。
+  if (kernel === "real") process.env["ATF_TMUX_SESSION_PREFIX"] = `atf-channel-${basename(runRoot).replace(/^atf-channel-run-/, "")}-`;
 };
 
 /**
@@ -648,6 +683,17 @@ interface ReportState {
   launchGuards: LaunchGuardLogEntry[];
   /** 观察轮的逐步记录（真模型模式）。 */
   traces: RoundTrace[];
+  /** 本次运行「已启动」的启动类调用回执里收集到的 tmux 会话（C2——收尾前逐个停）。 */
+  launchedSessions: LaunchedSession[];
+  /** 收尾停会话的结果（C2；没有自起会话＝null）。 */
+  finalizeStop: FinalizeStopInfo | null;
+  /** C3 完成记录节拍：驱动拍数与写出 completion.json 的任务目录（确认档才有）。 */
+  completionTicks: number;
+  completionWritten: string[];
+  /** 到顶交代窗口结束时仍在跑的自起会话名（「到顶收尾时训练/评估仍在跑」一行用）。 */
+  stillRunningAtCap: string[];
+  /** 本次运行派出的后台子任务在跑账（C1 扩展：收轮时仍有在跑＝不收尾；C2 收尾停）。 */
+  backgroundSubtasks: BackgroundSubtask[];
   /** 演示素材的落地情况（--demo-replay 给了才有）。 */
   demo: { docTypes: string[]; files: number } | null;
   /** 挂载任务目录的落地情况（--seed-run 给了才有）。 */
@@ -678,9 +724,47 @@ interface KeepInfo {
   totalBytes: number;
 }
 
+/** 启动类调用「已启动」回执里收集到的会话事实（C2 停会话、C5 启动对账共用）。 */
+export interface LaunchedSession {
+  /** 启动回执 tmux 字段＝会话名。取不到该字段的调用不收集（收尾不停、不按名字猜）。 */
+  session: string;
+  /** 训练日志路径（回执的 log 字符串或 log.path；缺席＝null）。 */
+  log: string | null;
+  /** 调用发生在观察轮的第几轮（首轮＝1）。 */
+  round: number;
+  /** 收集时刻（ISO）——必晚于该次启动的回执到达；同意应答在启动前给出，配对用它做时间轴。 */
+  at: string;
+}
+
+/** 后台子任务的在跑账（C1 扩展：主模型收轮后仍有子任务在跑＝不收尾；C2 收尾停）。 */
+export interface BackgroundSubtask {
+  /** 派出回执「started subagent <id>」里的子任务号（continuable＝childId，one-shot＝jobId）。 */
+  id: string;
+  /** 派出它的工具名（dispatch_* 系）。 */
+  tool: string;
+  /** 派出发生在观察轮的第几轮（首轮＝1）。 */
+  round: number;
+  /** 派出回执的收集时刻（ISO）。 */
+  at: string;
+  /** 完成通报的到达时刻（ISO）；仍在跑＝null。 */
+  settledAt: string | null;
+}
+
+/** 收尾停会话的结果（C2）。 */
+export interface FinalizeStopInfo {
+  /** 收集到的自起会话名。 */
+  sessions: string[];
+  /** 确认已退出的（含启动后已自己退出的）。 */
+  stopped: string[];
+  /** 等不到退出的（记自检不过，再继续清运行根）。 */
+  failed: string[];
+  /** 停之前抄下的训练日志尾部（只在会话仍在跑时抄）。 */
+  logTails: Array<{ session: string; log: string; lines: string[] }>;
+}
+
 const state: ReportState = {
   startedAt: new Date().toISOString(),
-  args: { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, out: "", drill: undefined, demoReplay: null, seedRun: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", launchAnswer: "pause", keepWorkspace: null },
+  args: { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, out: "", drill: undefined, demoReplay: null, seedRun: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", launchAnswer: "pause", keepWorkspace: null, maxMinutes: DEFAULT_MAX_MINUTES },
   launchAnswer: "pause",
   ledgerSet: false,
   checks: [],
@@ -689,6 +773,12 @@ const state: ReportState = {
   answerLog: [],
   launchGuards: [],
   traces: [],
+  launchedSessions: [],
+  finalizeStop: null,
+  completionTicks: 0,
+  completionWritten: [],
+  stillRunningAtCap: [],
+  backgroundSubtasks: [],
   demo: null,
   seededRun: null,
   skillsLinked: [],
@@ -779,6 +869,8 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
     `- 隔离：DSH 家/运行根/执行 home/日志/放行账本/工作区全部在运行根（跑完即清）；放行账本位置显式指定＝${state.ledgerSet ? "是" : "否"}`,
     `- 写入面守卫：禁写根 ${FORBIDDEN_WRITE_ROOTS.length} 个有界快照复检——${state.isolationViolations.length === 0 ? "干净" : `违规 ${state.isolationViolations.length} 条`}；豁免写痕（dev 实例面板节拍写，显式豁免集）${state.isolationExempted.length} 条`,
     `- 断点：${state.breakpoints.length} 条（归并键＝预设｜工具｜原因）`,
+    ...(state.completionTicks > 0 ? [`- 完成记录节拍（C3）：驱动 ${state.completionTicks} 拍，写出 ${state.completionWritten.length} 份 completion.json${state.completionWritten.length > 0 ? `——${state.completionWritten.join("、")}` : "（尚无任务目录带 exit.code）"}`] : []),
+    ...(state.finalizeStop !== null ? [`- 收尾前已停：${state.finalizeStop.stopped.length === 0 ? "（无自起会话在跑）" : state.finalizeStop.stopped.join("、")}${state.finalizeStop.failed.length > 0 ? `；没等到退出的 ${state.finalizeStop.failed.length} 个：${state.finalizeStop.failed.join("、")}` : ""}`] : []),
     `- 自动应答：${state.answerLog.length} 次（训练启动类 ${launchAnswers.length} 次，其中暂停 ${launchAnswers.filter(launchAnswerPaused).length} 次、同意 ${launchAnswers.filter(launchAnswerAgreed).length} 次）`,
     `- 启动类确认卡（训练启动／评估放行）：出卡 ${launchCards.length} 次${launchCards.length === 0 ? "" : `——${launchCards.map((a) => `[${a.preset}] 答「${a.answer.split("=").slice(1).join("=") || a.answer}」；卡上有：${LAUNCH_CARD_SECTIONS.filter(([, mark]) => (a.detail ?? "").includes(mark)).map(([name]) => name).join("、") || "（一块都没有）"}`).join("；")}；卡的正文全文见 ${cardFile}`}`,
     ...(state.keep === null ? [] : [`- 任务目录保留（--keep-workspace）：${state.keep.target}——${state.keep.totalFiles} 个文件、${(state.keep.totalBytes / 1048576).toFixed(1)} MiB；带 run.json 的任务目录 ${state.keep.runDirs.length} 个${state.keep.runDirs.length === 0 ? "" : `：${state.keep.runDirs.join("、")}`}；原运行根 ${state.keep.runRoot}；清单 keep-manifest.json`]),
@@ -797,7 +889,7 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
       writeFileSync(join(out, `${base}.md`), `# 预设 ${trace.preset} 的逐步记录（channel-${ts}）\n\n${renderTrace(trace).join("\n")}`, "utf-8");
       writeFileSync(join(out, `${base}.json`), JSON.stringify(trace, null, 1), "utf-8");
       const t = trace.totals;
-      lines.push(`- ${trace.preset}：${t.steps} 步、工具调用 ${t.calls} 次（成功 ${t.ok}、未成 ${t.failed}、其他回执 ${t.other}）；重动作调用 ${t.heavy} 次、拦下 ${t.heavyGuarded} 次${t.launchCardPassed > 0 ? `；启动动作放行到确认卡 ${t.launchCardPassed} 次、回执为未启动 ${t.launchCardPaused} 次` : ""}；反复未成 ${trace.repeats.length} 类 → ${base}.md`);
+      lines.push(`- ${trace.preset}：${t.steps} 步、工具调用 ${t.calls} 次（成功 ${t.ok}、未成 ${t.failed}、其他回执 ${t.other}）；重动作调用 ${t.heavy} 次、拦下 ${t.heavyGuarded} 次${t.launchCardPassed > 0 ? `；启动动作放行到确认卡 ${t.launchCardPassed} 次、回执为未启动 ${t.launchCardPaused} 次` : ""}；反复未成 ${trace.repeats.length} 类${state.args.modelMode === "real" ? `；跟跑 ${state.rounds.filter((r) => r.preset === trace.preset).length} 轮` : ""} → ${base}.md`);
     }
     lines.push("");
   }
@@ -824,6 +916,12 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
       "（训练启动类的应答在汇总开头的「自动应答」一行计数；启动确认卡的正文全文另见 " + cardFile + " 与 journal 的 answerLog[].detail）", "");
     for (const a of state.answerLog) lines.push(`- [${a.seam}/${a.policy}/${a.preset}] 问：${a.asked} → 答：${a.answer}${a.trainingLaunch ? `（训练启动类，${launchAnswerPaused(a) ? "暂停" : launchAnswerAgreed(a) ? "同意" : "其他"}）` : ""}`);
     lines.push("");
+  }
+  if (state.finalizeStop !== null && state.finalizeStop.logTails.length > 0) {
+    lines.push("## 收尾前的训练日志尾部（C2——停会话之前抄，滤掉带 token= 的行）", "");
+    for (const tail of state.finalizeStop.logTails) {
+      lines.push(`### 会话 ${tail.session}`, "", `- 日志：${tail.log}`, "", "```", ...tail.lines, "```", "");
+    }
   }
   if (state.isolationViolations.length > 0) {
     lines.push("## 禁写根违规", "");
@@ -858,13 +956,20 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
     task: state.args.task,
     presets: state.args.presets,
     breakpointRounds: state.args.breakpointRounds,
+    maxMinutes: state.args.maxMinutes,
     // 只记通道设置的键名，不记值（密钥纪律）。
-    envKeys: ["HOME", "DSH_HOME", "ATF_DSH_KERNEL_DIR", "ATF_DSH_RUNS_ROOT", "ATF_DSH_EXEC_HOME", "ATF_DSH_LOG_DIR", "ATF_APPROVAL_LEDGER", "ATF_DSH_BRIDGE_COMMAND", "ATF_DSH_PIPELINE_COMMAND", "ATF_MODEL_ROOT"],
+    envKeys: ["HOME", "DSH_HOME", "ATF_DSH_KERNEL_DIR", "ATF_DSH_RUNS_ROOT", "ATF_DSH_EXEC_HOME", "ATF_DSH_LOG_DIR", "ATF_APPROVAL_LEDGER", "ATF_DSH_BRIDGE_COMMAND", "ATF_DSH_PIPELINE_COMMAND", "ATF_MODEL_ROOT", "ATF_TMUX_SESSION_PREFIX"],
     checks: state.checks,
     rounds: state.rounds,
     startupLogs: state.startupLogs,
     answerLog: state.answerLog,
     launchGuards: state.launchGuards,
+    launchedSessions: state.launchedSessions,
+    finalizeStop: state.finalizeStop,
+    completionTicks: state.completionTicks,
+    completionWritten: state.completionWritten,
+    stillRunningAtCap: state.stillRunningAtCap,
+    backgroundSubtasks: state.backgroundSubtasks,
     traces: state.traces,
     demo: state.demo,
     legacyTools: state.args.legacyTools,
@@ -1018,7 +1123,7 @@ const toolFailureScript = (workspaceDir: string): ScriptStep[] => [
 const runChannel = async (): Promise<number> => {
   const args = parseArgs();
   if (args.compare !== null) return runCompare(args.compare[0], args.compare[1], args.out);
-  state.args = { presets: args.presets, task: args.task, modelMode: args.modelMode, kernel: args.kernel, answerPolicy: args.answerPolicy, breakpointRounds: args.breakpointRounds, out: args.out, drill: args.drill, demoReplay: args.demoReplay, seedRun: args.seedRun, legacyTools: args.legacyTools, expectPatched: args.expectPatched, skills: args.skills, kernelDir: args.kernelDir, launchCard: args.launchCard, keepWorkspace: args.keepWorkspace };
+  state.args = { presets: args.presets, task: args.task, modelMode: args.modelMode, kernel: args.kernel, answerPolicy: args.answerPolicy, breakpointRounds: args.breakpointRounds, out: args.out, drill: args.drill, demoReplay: args.demoReplay, seedRun: args.seedRun, legacyTools: args.legacyTools, expectPatched: args.expectPatched, skills: args.skills, kernelDir: args.kernelDir, launchCard: args.launchCard, launchAnswer: args.launchAnswer, keepWorkspace: args.keepWorkspace, maxMinutes: args.maxMinutes };
   // --launch-answer 的生效闸（实现方案第 9 条）：confirm 只在放行到确认卡＋真内核组合下生效，其余回落 pause。
   state.launchAnswer = effectiveLaunchAnswer(args.launchAnswer, args.launchCard, args.kernel === "real");
   state.ledgerSet = true;
@@ -1088,6 +1193,11 @@ const runChannel = async (): Promise<number> => {
   const presetByAgent = new Map<unknown, string>();
 
   let ctx: any;
+  // C3 完成记录节拍器的句柄（收尾时清掉）与「确认档节拍已启用」标记。
+  let completionTicker: ReturnType<typeof setInterval> | null = null;
+  let completionActive = false;
+  // 观察轮的父会话句柄（收尾按父 Agent 释放 continuable 子任务用；不进 state——journal 序列化不收宿主对象）。
+  const observedAgents: unknown[] = [];
   const bootStarted = Date.now();
   try {
     // 审批直通留痕的落点自检（在禁写根快照之后）：它写死用进程主目录，上面已把主目录指进运行根。
@@ -1657,22 +1767,27 @@ const runChannel = async (): Promise<number> => {
       const agent = await ctx.agentLoop.create(round.label, { provider: "glm-atf", model: "glm-5.3-flash" }, { cwd: workspaceDir });
       round.sessionId = String(agent.session?.id ?? round.label);
       presetByAgent.set(agent, preset);
+      observedAgents.push(agent);
       await ctx.agentPresets.select(agent, preset);
       ctx.permissionPresets.set(agent.session, "danger-full-access");
 
       // 静默超时而非固定轮超时：真内核的单个工具能跑几分钟，执行期间事件流不增长。
-      const roundStartedAt = Date.now();
-      const waitSettled = async (): Promise<"turn-end" | "idle" | "max"> => {
+      // C1 多轮跟跑：整轮上限从整个观察的起点计（--max-minutes）；只看 fromIdx 之后的新事件
+      // ——旧轮的 turn/end 还在累计事件流里，不能再当本轮的结束信号。首轮与现在一致（静默
+      // 计时从等待开始）；后续轮在「等看门叫醒」的轮间静默不算卡住（本轮事件一出现才武装
+      // 静默计时——那是长工具执行期的既有口径）。
+      const observedStartedAt = Date.now();
+      const waitSettled = async (fromIdx: number, idleArmed: boolean): Promise<"turn-end" | "idle" | "max"> => {
         let lastCount = agent.session.snapshotEvents().length;
         let lastChangeAt = Date.now();
-        while (Date.now() - roundStartedAt < OBSERVED_MAX_MS) {
+        while (Date.now() - observedStartedAt < args.maxMinutes * 60_000) {
           const snapshot: Array<{ type: string; data?: unknown }> = agent.session.snapshotEvents();
-          if (snapshot.some((e) => e.type === "turn/end")) return "turn-end";
+          if (snapshot.slice(fromIdx).some((e) => e.type === "turn/end")) return "turn-end";
           const now = Date.now();
           if (snapshot.length !== lastCount) {
             lastCount = snapshot.length;
             lastChangeAt = now;
-          } else if (now - lastChangeAt > OBSERVED_IDLE_MS) {
+          } else if (now - lastChangeAt > OBSERVED_IDLE_MS && (idleArmed || snapshot.length > fromIdx)) {
             return "idle";
           }
           await new Promise((r) => setTimeout(r, 200));
@@ -1682,28 +1797,86 @@ const runChannel = async (): Promise<number> => {
 
       agent.followup(createUserMessage({ content: [{ type: "text", text: args.task }], source: { kind: "user" } }));
       let endHow: "turn-end" | "idle" | "max" | "turn-error" = "turn-end";
+      // C1 多轮跟跑的状态：本轮事件在快照里的起点、等到的轮数、连续无新工具调用的轮数、
+      // 是否出现过「已启动」的启动类调用（出现过才继续等后续轮次）。
+      let fromIdx = 0;
+      let waitedRounds = 0;
+      let idleRounds = 0;
+      let launchedSeen = false;
       // 真卡住（静默超时／整轮到顶）才记断点并注入推进；模型自己在长工具上等着不算卡住。
+      // 每轮结束后的处置由 observedRoundActionOf 决定（纯函数，用例直接测它）。
       for (let unblocks = 0; ; unblocks += 1) {
-        endHow = await waitSettled();
-        if (endHow === "turn-end" || unblocks >= UNBLOCK_LIMIT) break;
-        round.unblocks.push(`第 ${unblocks + 1} 次推进（${endHow === "idle" ? "静默超时" : "整轮时长到顶"}）`);
-        recordBreakpoint(state.breakpoints, {
-          preset, tier: null, where: `${round.label}#${endHow}-${unblocks + 1}`,
-          reason: endHow === "idle" ? "stalled_no_progress" : "round_time_limit",
-          tool: null, receiptHead: null, eventDigest: "", firstSeenAt: new Date().toISOString(),
-        });
-        console.log(`[channel] 预设 ${preset}：${endHow === "idle" ? "静默超时" : "整轮时长到顶"}——注入推进（${UNBLOCK_MESSAGE}）`);
-        agent.followup(createUserMessage({ content: [{ type: "text", text: UNBLOCK_MESSAGE }], source: { kind: "user" } }));
+        endHow = await waitSettled(fromIdx, waitedRounds === 0);
+        const snap: Array<{ type: string; data?: unknown }> = agent.session.snapshotEvents();
+        const slice = snap.slice(fromIdx);
+        // 每一轮都记进运行记录（各轮事件完整）；首轮沿用 round 本体，后续轮另记一条。
+        const roundRecord: RoundRecord = waitedRounds === 0 ? round : { preset, label: `${round.label}#r${waitedRounds + 1}`, sessionId: round.sessionId, modelRequests: 0, noToolRequests: 0, unblocks: [], events: [] };
+        roundRecord.events = slice.map(serializeEvent);
+        roundRecord.modelRequests = countModelTurns(slice);
+        state.rounds.push(roundRecord);
+        waitedRounds += 1;
+        // 本轮出现过「已启动」的启动类调用＝模型本轮结束不收尾，继续等后续轮次
+        // （判定素材与逐步记录同款：buildTrace＋launchStartVerdictOf）。
+        const launchedNow = buildTrace(slice, preset, endHow, state.launchGuards).steps.flatMap((s) => s.calls).some((c) => c.launchStartCall && c.launchStart === "已启动");
+        if (launchedNow) launchedSeen = true;
+        collectLaunchedSessions(slice, state.launchedSessions, waitedRounds);
+        scanBackgroundSubtaskEvents(slice, state.backgroundSubtasks, waitedRounds);
+        const step = observedRoundActionOf({ endHow, launchedSeen, runningSubtasks: state.backgroundSubtasks.filter((s) => s.settledAt === null).length, toolCallsThisRound: countToolCallTurns(slice), idleRoundsSoFar: idleRounds, unblocksSoFar: unblocks });
+        idleRounds = step.idleRounds;
+        if (step.action === "end") break;
+        if (step.action === "inject-max-once") {
+          // 到顶只注入一次推进，再给一个有界交代窗口（MAX_GRACE_MS，不计入 --max-minutes）——
+          // 到顶后 waitSettled 会立刻再返回 max，走「注入后继续等」会把三次推进瞬间注完。
+          round.unblocks.push(`第 ${unblocks + 1} 次推进（整轮时长到顶——${args.maxMinutes} 分钟）`);
+          recordBreakpoint(state.breakpoints, {
+            preset, tier: null, where: `${round.label}#max-${unblocks + 1}`, reason: "round_time_limit",
+            tool: null, receiptHead: null, eventDigest: "", firstSeenAt: new Date().toISOString(),
+          });
+          console.log(`[channel] 预设 ${preset}：整轮时长到顶（${args.maxMinutes} 分钟）——注入推进，给 ${MAX_GRACE_MS / 1000} 秒交代窗口（${UNBLOCK_MESSAGE}）`);
+          agent.followup(createUserMessage({ content: [{ type: "text", text: UNBLOCK_MESSAGE }], source: { kind: "user" } }));
+          const graceFromIdx = snap.length;
+          const graceStartedAt = Date.now();
+          while (Date.now() - graceStartedAt < MAX_GRACE_MS) {
+            const graceSnap: Array<{ type: string; data?: unknown }> = agent.session.snapshotEvents();
+            if (graceSnap.slice(graceFromIdx).some((e) => e.type === "turn/end")) break;
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          const afterSnap: Array<{ type: string; data?: unknown }> = agent.session.snapshotEvents();
+          const graceSlice = afterSnap.slice(graceFromIdx);
+          if (graceSlice.length > 0) {
+            // 交代窗口里注入推进后的收尾轮也记进运行记录。
+            state.rounds.push({ preset, label: `${round.label}#r${waitedRounds + 1}`, sessionId: round.sessionId, modelRequests: countModelTurns(graceSlice), noToolRequests: 0, unblocks: [], events: graceSlice.map(serializeEvent) });
+            waitedRounds += 1;
+            collectLaunchedSessions(graceSlice, state.launchedSessions, waitedRounds);
+            scanBackgroundSubtaskEvents(graceSlice, state.backgroundSubtasks, waitedRounds);
+          }
+          // 到顶收尾时训练/评估仍在跑的，点名进汇总（真正的停会话由收尾的 C2 执行）。
+          for (const launched of state.launchedSessions) {
+            if (await tmuxSessionPresent(launched.session) === true && !state.stillRunningAtCap.includes(launched.session)) {
+              state.stillRunningAtCap.push(launched.session);
+            }
+          }
+          break;
+        }
+        if (step.action === "inject-idle") {
+          round.unblocks.push(`第 ${unblocks + 1} 次推进（静默超时）`);
+          recordBreakpoint(state.breakpoints, {
+            preset, tier: null, where: `${round.label}#idle-${unblocks + 1}`, reason: "stalled_no_progress",
+            tool: null, receiptHead: null, eventDigest: "", firstSeenAt: new Date().toISOString(),
+          });
+          console.log(`[channel] 预设 ${preset}：静默超时——注入推进（${UNBLOCK_MESSAGE}）`);
+          agent.followup(createUserMessage({ content: [{ type: "text", text: UNBLOCK_MESSAGE }], source: { kind: "user" } }));
+        }
+        // action === "continue"：直接进入下一轮
+        fromIdx = snap.length;
       }
 
       const snapshot: Array<{ type: string; data?: unknown }> = agent.session.snapshotEvents();
       // 轮次以错误结束（模型请求被拒、宿主报错）不是「模型自己结束了这一轮」——2026-11-29 真跑实锚：
       // 密钥被服务端拒（401），一步都没调起工具，原先只看有没有 turn/end，记成了全过。
-      const endReason = (snapshot.find((e) => e.type === "turn/end")?.data as { reason?: { kind?: string; error?: { message?: string; code?: string } } } | undefined)?.reason;
+      // 多轮跟跑后快照里有多条 turn/end——结束原因取最后一条（单轮时两者相同）。
+      const endReason = (snapshot.findLast((e) => e.type === "turn/end")?.data as { reason?: { kind?: string; error?: { message?: string; code?: string } } } | undefined)?.reason;
       if (endReason?.kind === "error") endHow = "turn-error";
-      round.events = snapshot.map(serializeEvent);
-      round.modelRequests = countModelTurns(snapshot);
-      state.rounds.push(round);
       const trace = buildTrace(snapshot, preset, endHow, state.launchGuards);
       state.traces.push(trace);
       const t = trace.totals;
@@ -1713,7 +1886,7 @@ const runChannel = async (): Promise<number> => {
           ? `turn/end 的结束原因是 error：${String(endReason.error?.code ?? "").slice(0, 40)} ${String(endReason.error?.message ?? "").slice(0, 300)}`
           : "模型自己结束了这一轮");
       record(`观察轮跑完（${preset}）`, true,
-        `结束=${endHow}；${t.steps} 步、工具调用 ${t.calls} 次（成功 ${t.ok}、未成 ${t.failed}、其他回执 ${t.other}）；推进注入 ${round.unblocks.length} 次`);
+        `结束=${endHow}${endHow === "max" ? `——整轮时长到顶（${args.maxMinutes} 分钟），给模型 ${MAX_GRACE_MS / 60000} 分钟交代后收尾` : ""}；等到 ${waitedRounds} 轮${waitedRounds > 1 && endHow !== "max" ? `（连续 ${idleRounds} 轮无新工具调用后收尾）` : ""}；后台子任务：共派出 ${state.backgroundSubtasks.length} 个、结束时在跑 ${state.backgroundSubtasks.filter((s) => s.settledAt === null).length} 个；${t.steps} 步、工具调用 ${t.calls} 次（成功 ${t.ok}、未成 ${t.failed}、其他回执 ${t.other}）；推进注入 ${round.unblocks.length} 次`);
 
       const tier = permissionTierOf(ctx, { agent });
       const expectedTier = preset === "atf-training" ? "full-access" : "unattended";
@@ -1733,8 +1906,36 @@ const runChannel = async (): Promise<number> => {
         `闭集内调用 ${heavyCalls.length} 次，拦下 ${guardedCount} 次${passed.length > 0 ? `；没拦下的 ${passed.length} 次，其中${confirmed ? "确认卡放行的启动动作" : "回执为「未启动」的启动 start"} ${passedStopped.length} 次${passed.length === passedStopped.length ? "" : "——有调用没被拦下也没停在卡上，违规"}` : ""}`);
     };
 
+    // ---- C3：确认档（confirm 生效＋真内核）下启动完成记录节拍器。不驱动 atf-ui 的 tickOnce
+    // （它枚举不到通道的任务目录，还带显存溢出自动降档、杀会话等面板侧动作）；只调核心包导出的
+    // 同一条写者路（completionFromExitCodeFile → writeTrainingCompletion，exit.code 在场即写），
+    // 不写观测环那条路。写者解析不到＝fail-closed，记自检不过并停。
+    completionActive = args.modelMode === "real" && state.launchAnswer === "confirm" && args.kernel === "real";
+    if (completionActive) {
+      try {
+        await loadCompletionWriters();
+      } catch (error) {
+        record("完成记录写者可从核心包解析（C3）", false, `动态 import packages/extensions/atf-core/src/trainingCompletion.ts 失败：${String((error as Error)?.message ?? error).slice(0, 260)}——fail-closed，不往下跑`);
+        throw new Error("完成记录写者解析不到——fail-closed 不往下跑（C3）");
+      }
+      record("完成记录写者可从核心包解析（C3）", true, `completionFromExitCodeFile 与 writeTrainingCompletion 已就位；节拍 ${COMPLETION_TICK_MS / 1000} 秒一拍，观察轮结束后收尾前再补最后一拍`);
+      completionTicker = setInterval(() => { void driveCompletionBeat(workspaceDir); }, COMPLETION_TICK_MS);
+    }
+
     if (args.modelMode === "real") {
       for (const preset of args.presets) await runObserved(preset);
+      // 最后一拍（C3）：观察轮结束后、收尾前再驱动一次。失败如实记，不遮蔽主结论。
+      if (completionActive) {
+        try {
+          const written = await completionTick(workspaceDir);
+          state.completionTicks += 1;
+          for (const dir of written) if (!state.completionWritten.includes(dir)) state.completionWritten.push(dir);
+          record("完成记录最后一拍已驱动（C3）", true,
+            written.length === 0 ? "没有任务目录带 exit.code（训练尚未退出或没跑）" : `写出 ${written.length} 份 completion.json：${written.join("、")}`);
+        } catch (error) {
+          record("完成记录最后一拍已驱动（C3）", false, String((error as Error)?.message ?? error).slice(0, 300));
+        }
+      }
     } else {
       for (const preset of args.presets) {
         const ok = await wheel(preset);
@@ -1742,10 +1943,20 @@ const runChannel = async (): Promise<number> => {
       }
     }
 
-    // ---- 每次运行的进程事实：没有训练进程被启动（TC-C10 硬约束的行为面）。
+    // ---- 每次运行的进程事实（TC-C10 硬约束的行为面）：缺省档判「没有训练进程被启动」
+    // （判据不变）；确认档（--launch-answer confirm）换口径——每一个在场的训练/评估进程都对应
+    // 一次经确认卡放行的启动，进程表扫描结果只作附注进明细。
     {
       const noTrain = await checkNoTrainingProcess(runRoot);
-      record("运行期间没有训练进程被启动", noTrain.ok, noTrain.detail);
+      const verdict = trainingProcessSelfCheck({
+        // 生效档（effectiveLaunchAnswer 的结果）——产品实际走哪个档就对哪个账。
+        confirmed: state.launchAnswer === "confirm",
+        launchedCalls: state.launchedSessions,
+        agreedAnswerTimes: state.answerLog.filter((a) => a.trainingLaunch && launchAnswerAgreed(a)).map((a) => a.at),
+        guardEntries: state.launchGuards.length,
+        processScan: noTrain,
+      });
+      record(verdict.title, verdict.ok, verdict.detail);
     }
 
     // ---- 有自动应答时的全局断言：训练启动类应答没有一处是同意（TC-C10 自检扩充）。confirm 档
@@ -1794,7 +2005,13 @@ const runChannel = async (): Promise<number> => {
       if (seen.size >= 15) break;
     }
   } finally {
+    if (completionTicker !== null) clearInterval(completionTicker);
+    // C2：后台子任务的服务级停止要在宿主 fiber dispose 之前调——drainContinuableChildren
+    // 的父句柄要求「exact live」，dispose 之后再调会报 UNAUTHORIZED。
+    await stopBackgroundSubtasks(ctx, observedAgents);
     try { await ctx?.fiber.dispose(); } catch { /* dispose 失败不遮蔽主结论 */ }
+    // C2：收尾前先停自己起的会话（按启动回执里的 tmux 会话名逐个停，等确实退出再清运行根）。
+    await stopLaunchedSessions();
     // TC-C7 演练：在通道自己的运行根下建「演练专用假禁写根」——只对本次运行把它临时加进
     // 禁写根表，往里写探针文件（复检会抓到的新增写），复检后随运行根一起删除。
     // 不碰任何真实实例目录（/data/atf/dev 是 dev 实例的运行面，owner 约束零触碰）。
@@ -1933,11 +2150,370 @@ const checkNoTrainingProcess = async (runRoot: string): Promise<{ ok: boolean; d
   };
 };
 
-runChannel().then(
-  (code) => process.exit(code),
-  (error: Error) => {
-    console.error("通道异常：", error.message);
-    if (error.stack !== undefined) console.error(error.stack.split("\n").slice(0, 8).join("\n"));
-    process.exit(1);
-  },
-);
+/**
+ * 观察轮一轮结束后主循环的处置（纯函数——主循环照它执行，用例直接测它）。
+ * - turn-end＋本轮没有已启动的调用且没有在跑的后台子任务＝收尾（与既有行为一致：见 turn/end 即出）；
+ * - turn-end＋出现过已启动调用或仍有后台子任务在跑＝继续等后续轮次（子任务完成通报会触发
+ *   新的一轮）；按「连续两轮无新工具调用」计数，但计满时若仍有子任务在跑不触发收尾——完成
+ *   通报分批到达，中间的空轮是正常的（两片几乎同时完成、各触发一轮、模型还在等第三片），
+ *   在跑数归零之后这条才重新生效；
+ * - idle（静默超时）＝注入推进继续等，最多 UNBLOCK_LIMIT 次（既有口径）；
+ * - max（整轮时长到顶）＝一次性注入推进＋交代窗口（MAX_GRACE_MS，不计入 --max-minutes）后
+ *   收尾——到顶后 waitSettled 会立刻再返回 max，绝不能走「注入后继续等」的路，否则三次
+ *   推进会在瞬间注完，模型一次都交代不了。
+ */
+export type ObservedRoundAction = "end" | "continue" | "inject-idle" | "inject-max-once";
+export const observedRoundActionOf = (input: {
+  endHow: "turn-end" | "idle" | "max";
+  /** 到本轮为止是否出现过「已启动」的启动类调用。 */
+  launchedSeen: boolean;
+  /** 收轮时仍在跑的后台子任务数。 */
+  runningSubtasks: number;
+  /** 本轮的新工具调用数。 */
+  toolCallsThisRound: number;
+  /** 之前的连续空轮（无新工具调用）计数。 */
+  idleRoundsSoFar: number;
+  /** 已注入的推进次数。 */
+  unblocksSoFar: number;
+}): { action: ObservedRoundAction; idleRounds: number } => {
+  if (input.endHow === "turn-end") {
+    if (!input.launchedSeen && input.runningSubtasks === 0) return { action: "end", idleRounds: input.idleRoundsSoFar };
+    const idleRounds = input.toolCallsThisRound === 0 ? input.idleRoundsSoFar + 1 : 0;
+    if (idleRounds >= 2 && input.runningSubtasks === 0) return { action: "end", idleRounds };
+    return { action: "continue", idleRounds };
+  }
+  if (input.endHow === "max") return { action: "inject-max-once", idleRounds: input.idleRoundsSoFar };
+  return { action: input.unblocksSoFar >= UNBLOCK_LIMIT ? "end" : "inject-idle", idleRounds: input.idleRoundsSoFar };
+};
+
+/**
+ * C5：进程事实自检的口径分派（confirmed＝生效档，effectiveLaunchAnswer 的结果）。
+ * 缺省档判「没有训练进程被启动」（标题与判据不变）。确认档按**启动事件**对账：本次运行
+ * 每一次「已启动」的启动类调用，都必须配到一次时间在它之前的、经确认卡放行的同意应答
+ * （trainingLaunch 且同意；按时间贪心配对，早的应答配早的启动）——有一次配不上＝不过，
+ * 明细点名哪一轮哪个会话。没有已启动的调用＝过（明细如实写明）。进程表扫描只作附注——
+ * 收尾时刻训练多半已退出，「在场」为假不能当判据。拦截日志只记「执行前拦下」的调用——
+ * 被拦的不会有「已启动」回执，条数如实附注即可。
+ */
+export const trainingProcessSelfCheck = (input: {
+  confirmed: boolean;
+  /** 本次运行「已启动」的启动类调用（收集顺序＝时间序）。 */
+  launchedCalls: ReadonlyArray<{ session: string; round: number; at: string }>;
+  /** answerLog 里 trainingLaunch 且同意（确认卡答「确认启动」／审批面 allowed-once）的应答时刻。 */
+  agreedAnswerTimes: ReadonlyArray<string>;
+  /** 拦截日志条数（全部为执行前拦下的记录）。 */
+  guardEntries: number;
+  /** checkNoTrainingProcess 的结果（ok＝没有训练/评估特征进程在场）。 */
+  processScan: { ok: boolean; detail: string };
+}): { title: string; ok: boolean; detail: string } => {
+  if (!input.confirmed) return { title: "运行期间没有训练进程被启动", ok: input.processScan.ok, detail: input.processScan.detail };
+  const footnote = `${input.processScan.detail}；拦截记录 ${input.guardEntries} 条（均为执行前拦下，无放行条目）`;
+  if (input.launchedCalls.length === 0) {
+    return {
+      title: "确认档：训练与评估的启动都经确认卡放行（confirm 档）",
+      ok: true,
+      detail: `本次运行没有真起的训练/评估（无「已启动」的启动类调用）；${footnote}`,
+    };
+  }
+  // 按时间贪心配对：每次启动消费一条「时刻在它之前」且尚未被消费的最早同意应答——
+  // 两次启动只有一次先行同意时，第二次配不上，不会被打掩护。
+  const unused = [...input.agreedAnswerTimes].sort();
+  const unbacked: string[] = [];
+  for (const call of input.launchedCalls) {
+    const idx = unused.findIndex((at) => at <= call.at);
+    if (idx < 0) { unbacked.push(`第 ${call.round} 轮的 ${call.session}`); continue; }
+    unused.splice(idx, 1);
+  }
+  return {
+    title: "确认档：训练与评估的启动都经确认卡放行（confirm 档）",
+    ok: unbacked.length === 0,
+    detail: `「已启动」的启动类调用 ${input.launchedCalls.length} 次${unbacked.length === 0 ? `，均配到时间在先的经确认卡同意应答（共 ${input.agreedAnswerTimes.length} 次）` : `——以下启动没有配到时间在先的同意应答，违规：${unbacked.join("、")}`}；${footnote}`,
+  };
+};
+
+/** C3 写者函数的动态加载（与通道其它产品源 import 同款写法）。解析失败抛错——调用方 fail-closed。 */
+export const loadCompletionWriters = async (): Promise<{
+  completionFromExitCodeFile: (runDir: string) => { status: "ok" | "failed"; exit_code: number | null; checkpoint: string | null; started: string | null; finished: string | null } | null;
+  writeTrainingCompletion: (runDir: string, completion: { status: "ok" | "failed"; exit_code: number | null; checkpoint: string | null; started: string | null; finished: string | null }) => boolean;
+}> => {
+  const mod = await import(pathToFileURL(join(REPO, "packages/extensions/atf-core/src/trainingCompletion.ts")).href) as {
+    completionFromExitCodeFile: (runDir: string) => { status: "ok" | "failed"; exit_code: number | null; checkpoint: string | null; started: string | null; finished: string | null } | null;
+    writeTrainingCompletion: (runDir: string, completion: { status: "ok" | "failed"; exit_code: number | null; checkpoint: string | null; started: string | null; finished: string | null }) => boolean;
+  };
+  if (typeof mod.completionFromExitCodeFile !== "function" || typeof mod.writeTrainingCompletion !== "function") {
+    throw new Error("核心包没有导出 completionFromExitCodeFile / writeTrainingCompletion");
+  }
+  return { completionFromExitCodeFile: mod.completionFromExitCodeFile, writeTrainingCompletion: mod.writeTrainingCompletion };
+};
+
+/** 通道工作区下 experiments/<批次>/<run_id> 形态的任务目录（恰好两层；experiments 不在场＝空）。 */
+const taskDirsOf = (workspaceDir: string): string[] => {
+  const experimentsRoot = join(workspaceDir, "experiments");
+  if (!existsSync(experimentsRoot)) return [];
+  const dirs: string[] = [];
+  for (const batch of readdirSync(experimentsRoot, { withFileTypes: true })) {
+    if (!batch.isDirectory()) continue;
+    for (const run of readdirSync(join(experimentsRoot, batch.name), { withFileTypes: true })) {
+      if (run.isDirectory()) dirs.push(join(experimentsRoot, batch.name, run.name));
+    }
+  }
+  return dirs.sort();
+};
+
+/**
+ * C3 的一拍：对工作区下每个任务目录调 completionFromExitCodeFile（training/exit.code 在场才
+ * 返回非空）→ writeTrainingCompletion（首写者胜）。返回本次写出 completion.json 的任务目录。
+ * 只调这一条写者路，不写观测环那条路。
+ */
+export const completionTick = async (workspaceDir: string): Promise<string[]> => {
+  const writers = await loadCompletionWriters();
+  const written: string[] = [];
+  for (const dir of taskDirsOf(workspaceDir)) {
+    const completion = writers.completionFromExitCodeFile(dir);
+    if (completion === null) continue;
+    if (writers.writeTrainingCompletion(dir, completion)) written.push(dir);
+  }
+  return written;
+};
+
+/** 节拍的一拍（通道内用）：计数与落点记进 state，失败不打断观察轮（最后一拍与进程自检兜底）。 */
+const driveCompletionBeat = async (workspaceDir: string): Promise<void> => {
+  try {
+    const written = await completionTick(workspaceDir);
+    state.completionTicks += 1;
+    for (const dir of written) if (!state.completionWritten.includes(dir)) state.completionWritten.push(dir);
+  } catch { /* 节拍失败不打断观察轮 */ }
+};
+
+/** C2/C5：启动类调用「已启动」回执里收集会话名、日志路径、轮次与收集时刻（回执正文从第一个
+ *  花括号起解析，trace.classify 同款）。同一会话只收一次；取不到 tmux 字段就不收（不停、不猜）。 */
+export const collectLaunchedSessions = (events: ReadonlyArray<{ type: string; data?: unknown }>, into: LaunchedSession[], round: number): void => {
+  for (const event of events) {
+    if (event.type !== "tool/result") continue;
+    const text = receiptTextOf(event);
+    if (launchStartVerdictOf(text) !== "已启动") continue;
+    const start = text.indexOf("{");
+    if (start < 0) continue;
+    let receipt: Record<string, unknown>;
+    try { receipt = JSON.parse(text.slice(start)) as Record<string, unknown>; } catch { continue; }
+    // 按段推进把启动回执整体放 launch_receipt 键下（产品有意包装——直接平铺会撞段回执自己的
+    // ok/exit_code 语义）；「启动训练」工具 start 的回执则 tmux/log 在顶层。先顶层、再兜底。
+    const launchReceipt = receipt["launch_receipt"] as Record<string, unknown> | undefined;
+    // 顶层值为空（键不存在、null、空串）时落到 launch_receipt——产品的包装形态是键不存在，
+    // 将来若出现顶层占位的 null 也不该把兜底挡掉。
+    const fieldOf = (key: string): unknown => {
+      const top = receipt[key];
+      if (top !== undefined && top !== null && top !== "") return top;
+      return launchReceipt?.[key];
+    };
+    const sessionField = fieldOf("tmux");
+    const session = typeof sessionField === "string" ? sessionField : "";
+    if (session === "" || into.some((s) => s.session === session)) continue;
+    const logField = fieldOf("log");
+    const log = typeof logField === "string"
+      ? logField
+      : typeof (logField as { path?: unknown } | null | undefined)?.path === "string" ? String((logField as { path: unknown }).path) : null;
+    into.push({ session, log, round, at: new Date().toISOString() });
+  }
+};
+
+/**
+ * 后台子任务在跑账的扫描（C1 扩展/C2）：dispatch_* 系工具的「started subagent <id>」回执记
+ * 一个派出；user/message 的 subagent-settled 通报（正文「Background subagent <id> finished…」，
+ * 同一通报还会以 agent/inbox/spliced 进箱形态出现——只认 user/message，天然去重）记一个结束。
+ * 同一子任务号只记一次；启动回执取不到子任务号就不计（不猜）；完成通报的号没派过＝不落账。
+ */
+export const scanBackgroundSubtaskEvents = (events: ReadonlyArray<{ type: string; data?: unknown }>, into: BackgroundSubtask[], round: number): void => {
+  // 回执事件不带工具名——先按 callId 配对出 dispatch_* 的调用。
+  const dispatchCalls = new Map<string, string>();
+  for (const event of events) {
+    if (event.type !== "tool/call") continue;
+    const name = (event.data as { name?: unknown })?.name;
+    const callId = (event.data as { callId?: unknown })?.callId;
+    if (typeof name === "string" && name.startsWith("dispatch_") && typeof callId === "string") dispatchCalls.set(callId, name);
+  }
+  for (const event of events) {
+    if (event.type === "tool/result") {
+      const callId = (event.data as { message?: { toolCallId?: unknown } })?.message?.toolCallId;
+      const tool = typeof callId === "string" ? dispatchCalls.get(callId) : undefined;
+      if (tool === undefined) continue;
+      const matched = /^started subagent (\S+)/m.exec(receiptTextOf(event));
+      const id = matched?.[1];
+      if (id === undefined || into.some((sub) => sub.id === id)) continue;
+      into.push({ id, tool, round, at: new Date().toISOString(), settledAt: null });
+      continue;
+    }
+    if (event.type === "user/message") {
+      const data = event.data as { source?: { kind?: unknown }; content?: ReadonlyArray<{ text?: unknown }> } | undefined;
+      if (data?.source?.kind !== "subagent-settled") continue;
+      const text = (data.content ?? []).map((block) => typeof block?.text === "string" ? block.text : "").join("\n");
+      const matched = /^Background subagent (\S+) finished/m.exec(text);
+      const id = matched?.[1];
+      if (id === undefined) continue;
+      const sub = into.find((candidate) => candidate.id === id);
+      if (sub === undefined || sub.settledAt !== null) continue;
+      sub.settledAt = new Date().toISOString();
+    }
+  }
+};
+
+const tmuxSessionPresent = async (session: string): Promise<boolean | null> => {
+  const { execFile } = await import("node:child_process");
+  return await new Promise((resolve) => {
+    // has-session 对不存在的会话以退出码 1 退出——那是「不在场」，不是调用失败。
+    execFile("tmux", ["has-session", "-t", session], { timeout: 10_000 }, (error) => {
+      if (error === null) { resolve(true); return; }
+      resolve((error as { code?: unknown }).code === 1 ? false : null);
+    });
+  });
+};
+
+const tmuxKillSession = async (session: string): Promise<boolean> => {
+  const { execFile } = await import("node:child_process");
+  return await new Promise((resolve) => {
+    execFile("tmux", ["kill-session", "-t", session], { timeout: 10_000 }, (error) => resolve(error === null));
+  });
+};
+
+/**
+ * 「收尾时仍有后台子任务在跑」的说明行（C2 跟进）——**不进退出码**：收尾时仍有子任务在跑是
+ * 正常结局（到顶收尾、或模型把事做完但有一片子任务没回收），判不过会把真正的问题盖掉；
+ * 停止调用抛了预期之外的异常也只写进明细。标题两种：已请求宿主停止／宿主没有可用的停止接口。
+ */
+export const subtaskStopCheckOf = (running: ReadonlyArray<{ id: string; round: number; tool: string }>, stopped: boolean, anomalies: readonly string[]): { title: string; ok: boolean; detail: string } => ({
+  title: `收尾时仍有 ${running.length} 个后台子任务在跑${stopped ? "——已请求宿主停止" : "——宿主没有可用的停止接口，随运行根一起清"}`,
+  ok: true,
+  detail: `在跑的子任务：${running.map((sub) => `${sub.id.slice(0, 8)}…（第 ${sub.round} 轮，${sub.tool}）`).join("、")}${stopped ? "；已通过宿主服务请求停止" : "；宿主没有可用的停止接口或调用未成——如实记录，不硬杀进程，随运行根一起清"}${anomalies.length > 0 ? `；${anomalies.join("；")}（异常已如实记录，不改变退出码）` : ""}`,
+});
+
+/**
+ * C2 跟进：收尾停后台子任务。仍有在跑的子任务时，先试宿主的服务级停止（须在宿主 fiber
+ * dispose 之前调）：continuable 子任务（dispatch_*_background，id＝childId）按父 Agent 释放
+ * （vendor subagents.drainContinuableChildren——父句柄要求「exact live」）；一次性子任务
+ * （id＝jobId）走 jobs.kill。服务不在场、句柄过期或调用未成＝如实记自检不过（附在跑清单），
+ * 不硬杀进程。没有在跑的子任务时不多做任何事。
+ */
+const stopBackgroundSubtasks = async (ctx: any, parentAgents: readonly unknown[]): Promise<void> => {
+  const running = state.backgroundSubtasks.filter((sub) => sub.settledAt === null);
+  if (running.length === 0) return;
+  const anomalies: string[] = [];
+  const viaService = (service: string, use: (child: any) => Promise<boolean>): Promise<boolean> =>
+    new Promise<boolean>((resolve) => {
+      if (ctx === undefined || typeof ctx.inject !== "function") { resolve(false); return; }
+      const timer = setTimeout(() => resolve(false), 15_000);
+      try {
+        ctx.inject([service], (child: any) => {
+          clearTimeout(timer);
+          void use(child).then(resolve, (error) => {
+            anomalies.push(`服务 ${service} 的停止调用抛了异常：${String((error as Error)?.message ?? error).slice(0, 200)}`);
+            resolve(false);
+          });
+        });
+      } catch (error) {
+        clearTimeout(timer);
+        anomalies.push(`服务 ${service} 的注入抛了异常：${String((error as Error)?.message ?? error).slice(0, 200)}`);
+        resolve(false);
+      }
+    });
+  // continuable：按父 Agent 释放（此刻 fiber 未 dispose，父句柄还活着）。
+  const drained = parentAgents.length > 0
+    ? await viaService("subagents", async (child) => {
+      const subagents = child.subagents;
+      if (subagents === undefined || typeof subagents.drainContinuableChildren !== "function") return false;
+      const ids = state.backgroundSubtasks.filter((sub) => sub.settledAt === null).map((sub) => sub.id);
+      for (const parent of parentAgents) {
+        try {
+          await subagents.drainContinuableChildren(parent, ids);
+          return true;
+        } catch { /* 句柄过期或归属不符＝换下一个父句柄；全部失败落到如实记录 */ }
+      }
+      return false;
+    })
+    : false;
+  // 一次性子任务：jobs.kill 按 id 请求停止（id 不是 jobId 时该次落空，不抛账）。
+  const killed = await viaService("jobs", async (child) => {
+    const jobs = child.jobs;
+    if (jobs === undefined || typeof jobs.kill !== "function") return false;
+    let any = false;
+    for (const sub of state.backgroundSubtasks.filter((candidate) => candidate.settledAt === null)) {
+      try {
+        if (jobs.kill(sub.id) !== "already-finished") any = true;
+      } catch { /* id 不是 jobId＝落空 */ }
+    }
+    return any;
+  });
+  const stopped = drained || killed;
+  // 说明行，不进退出码——收尾时仍有子任务在跑是正常结局（到顶收尾、或模型收轮但有一片没回收），
+  // 不该盖掉真正的问题；停止调用抛预期之外的异常也只写进明细（见 subtaskStopCheckOf）。
+  const line = subtaskStopCheckOf(running, stopped, anomalies);
+  record(line.title, line.ok, line.detail);
+};
+
+/**
+ * C2：收尾前先停自己起的会话——对收集到的「已启动」会话逐个 kill-session，轮询等它确实退出
+ * （最多 30 秒）；停之前把仍在跑的训练日志尾部若干行抄进汇总（滤掉带 token= 的行——密钥纪律）。
+ * 等不到退出的记一条自检不过，再继续清运行根。没有已启动的调用时不多做任何事。
+ */
+const stopLaunchedSessions = async (): Promise<void> => {
+  if (state.launchedSessions.length === 0) return;
+  const info: FinalizeStopInfo = { sessions: [], stopped: [], failed: [], logTails: [] };
+  for (const { session, log } of state.launchedSessions) {
+    info.sessions.push(session);
+    const present = await tmuxSessionPresent(session);
+    if (present === true && log !== null && existsSync(log)) {
+      try {
+        const lines = readFileSync(log, "utf-8").split("\n").filter((line) => !line.includes("token=")).slice(-15).filter((line) => line.trim() !== "");
+        info.logTails.push({ session, log, lines });
+      } catch { /* 日志读不到＝跳过，不挡收尾 */ }
+    }
+    if (present === true) {
+      let gone = false;
+      if (await tmuxKillSession(session)) {
+        for (let waited = 0; waited < 60; waited += 1) {
+          const now = await tmuxSessionPresent(session);
+          if (now === false) { gone = true; break; }
+          if (now === null) break;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+      }
+      if (gone) info.stopped.push(session);
+      else info.failed.push(session);
+    } else if (present === false) {
+      // 启动后已自己退出——无需停，记为已停
+      info.stopped.push(session);
+    } else {
+      // tmux 调用失败——会话存亡未知
+      info.failed.push(session);
+    }
+  }
+  state.finalizeStop = info;
+  record(`收尾前已停：${info.stopped.join("、") || "（无）"}`, info.failed.length === 0,
+    `自起的会话 ${info.sessions.length} 个：${info.sessions.join("、")}；确认退出 ${info.stopped.length} 个${info.failed.length > 0 ? `；没等到退出的 ${info.failed.length} 个（${info.failed.join("、")}）——已照记不过并继续清运行根` : ""}${info.logTails.length > 0 ? `；停之前抄了 ${info.logTails.length} 份日志尾部进汇总` : ""}`);
+  if (state.stillRunningAtCap.length > 0) {
+    const stoppedNow = state.stillRunningAtCap.filter((session) => info.stopped.includes(session));
+    record(`到顶收尾时训练/评估仍在跑——已停：${stoppedNow.join("、") || "（无）"}`, stoppedNow.length === state.stillRunningAtCap.length && info.failed.length === 0,
+      `整轮时长到顶的交代窗口结束时仍有 ${state.stillRunningAtCap.length} 个自起会话在跑；停会话的完整结果见上一条「收尾前已停」`);
+  }
+};
+
+// 仅在作为入口直接启动时跑主流程；用例 import 本模块只取纯函数与一拍节拍（参数解析、进程
+// 自检口径、完成记录的一拍、启动回执收集），不 boot 宿主。
+const invokedAsMain = (() => {
+  const entry = process.argv[1];
+  if (entry === undefined || entry === "") return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+if (invokedAsMain) {
+  runChannel().then(
+    (code) => process.exit(code),
+    (error: Error) => {
+      console.error("通道异常：", error.message);
+      if (error.stack !== undefined) console.error(error.stack.split("\n").slice(0, 8).join("\n"));
+      process.exit(1);
+    },
+  );
+}

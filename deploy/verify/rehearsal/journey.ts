@@ -8,7 +8,7 @@
  * 的完成判据置位，不再看「目录非空」）。今日八坑全部转为预演步骤断言；
  * 段间 IO 三面对账（段×参数矩阵×StageIoContract×实际产物）进预演断言。
  *
- * 用法：node --import <tsx> deploy/verify/rehearsal/journey.ts [--break-step <步骤名>]
+ * 用法：vendor/dsh/deepseek-harness/node_modules/.bin/tsx deploy/verify/rehearsal/journey.ts [--break-step <步骤名>]
  *   --break-step：拦截演练——人为断开指定步骤的前置产物，证明预演拦得住（演练证据专用）。
  * 输出：<evidence-dir>/rehearsal-<ts>.md（deploy-rehearsal-gate 消费形态：逐项 PASS/FAIL）
  *       <evidence-dir>/rehearsal-<ts>.detail.json（逐步 journal）
@@ -16,7 +16,7 @@
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 
 // ---------------------------------------------------------------- 常量与 env
 
@@ -179,9 +179,8 @@ const assemble = async (): Promise<Map<string, DshToolLike>> => {
       return undefined;
     },
   };
-  // 延迟 require——env 注入后装配；解析根=worktree（node_modules 软链在位）
-  const workRequire = createRequire(join(WORKTREE, "package.json"));
-  const mod = workRequire(`${WORKTREE}/packages/extensions/atf-tools/src/index.js`) as {
+  // 延迟加载——env 注入后装配；与通道脚本同款（ESM 动态 import .ts 源，不靠加载器映射）
+  const mod = await import(pathToFileURL(`${WORKTREE}/packages/extensions/atf-tools/src/index.ts`).href) as {
     apply: (ctx: unknown, config: unknown) => void;
   };
   const config = {
@@ -216,14 +215,13 @@ interface KernelConnectionLike {
 }
 
 const buildAdjudicationFace = async (ws: string): Promise<DshToolLike> => {
-  const workRequire = createRequire(join(WORKTREE, "package.json"));
-  const { BridgeManager, buildMcpTools } = workRequire(`${WORKTREE}/packages/extensions/atf-tools/src/mcpToolFace.js`) as {
+  const { BridgeManager, buildMcpTools } = await import(pathToFileURL(`${WORKTREE}/packages/extensions/atf-tools/src/mcpToolFace.ts`).href) as {
     BridgeManager: new (command: readonly string[], cwd: string, childEnv?: Readonly<Record<string, string>>) => {
       transport: () => Promise<KernelConnectionLike>;
     };
     buildMcpTools: (ctx: unknown, manager: unknown, localRoots?: { runsRoot: string; kernelDir: string; execHome: string }) => Promise<unknown[]>;
   };
-  const { resolveMcpDeployment } = workRequire(`${WORKTREE}/src/mcp/bridgeCommand.js`) as {
+  const { resolveMcpDeployment } = await import(pathToFileURL(`${WORKTREE}/src/mcp/bridgeCommand.ts`).href) as {
     resolveMcpDeployment: (inputs: {
       commandValue: string; kernelDir: string; env: Readonly<Record<string, string | undefined>>;
     }) => { mode: "mock" | "real"; argv: readonly string[]; childEnv: Readonly<Record<string, string>> };
@@ -1257,8 +1255,7 @@ const runJourney = async (): Promise<void> => {
 
     // —— 三面对账第二面（矩阵×StageIoContract 交叉）：harness 组装闭集 ⊆ 内核消费闭集语义 ——
     await runStep("90-matrix-cross-check", async () => {
-      const workRequire2 = createRequire(join(WORKTREE, "package.json"));
-      const { SOURCE_ROOT_ARGV_STAGES } = workRequire2(`${WORKTREE}/packages/extensions/atf-tools/src/pipelineFace.js`) as {
+      const { SOURCE_ROOT_ARGV_STAGES } = await import(pathToFileURL(`${WORKTREE}/packages/extensions/atf-tools/src/pipelineFace.ts`).href) as {
         SOURCE_ROOT_ARGV_STAGES: ReadonlySet<string>;
       };
       const kernelRequired = new Set((kernelMatrix["stage_source_root_required"] as string[]) ?? []);
