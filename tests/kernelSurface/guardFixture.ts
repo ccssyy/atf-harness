@@ -80,6 +80,9 @@ export const FLAG_BY_PARAM: Readonly<Record<string, string>> = {
   // B3c：用户组数意愿（agent 理解原话后显式传入；工具落 run 级 marker，不传内核 argv）
   requested_group_count: "--requested-group-count",
   grouping_confirm: "--grouping-confirm",
+  // 298 条：分组重选开关（resolveGroupingFace 本地消费——跳账本继承重出卡，训练已起过即拒）。
+  // 不下传内核 argv——非透传哨兵（n/a：不是旗标，不入契约文档段）。
+  grouping_reconfirm: "n/a",
   mode5_random: "--mode5-random",
   mode5_advice_stats: "--mode5-advice-stats",
   targeted_advice: "--targeted-advice",

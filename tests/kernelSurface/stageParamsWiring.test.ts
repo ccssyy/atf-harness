@@ -54,6 +54,7 @@ describe("A6 codegen 生成物↔手写面装接对账", () => {
       "prompt_material_hint", // D181 段内路由非透传键
       "visual_plan_only",     // 视觉计划态工具面开关（组合自内核双旗标）
       "requested_group_count", // B3c 用户组数意愿（agent 理解原话后显式传入；工具落 marker，不传内核）
+      "grouping_reconfirm", // 298 条：分组重选开关（resolveGroupingFace 本地消费；不传内核）
       "oversample",           // 装配参数：倍率由 harness 应用到内核装配的合并数据上，不传内核
       "seed",                 // 装配参数：随机种子只记倍率账，不传内核
       "proposal",             // 入口并一：界面侧参数，不传内核脚本（迭代建议全文，第 17 段）
