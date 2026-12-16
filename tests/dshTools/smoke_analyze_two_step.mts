@@ -2,7 +2,7 @@
  *  脚本一律 pin（.atf-pinned/skills）；只读评估产物，写 analysis/（旧产物先备份）。
  *  运行：npx tsx tests/dshTools/smoke_analyze_two_step.mts            */
 import { cpSync, existsSync, statSync } from "node:fs";
-import { buildEvalTools } from "/data/sam/ATF-Harness/packages/extensions/atf-tools/src/trainingFace.js";
+import { buildEvalTools } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 
 const runsRoot = "/data/sam/atf-walkthrough/ws-walkthrough-pipeline/runs";
 const runId = "run-regress-formal-02";

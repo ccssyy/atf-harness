@@ -10,7 +10,7 @@
  * 白名单自动放行、管线写仍逐卡——永不全免）。切换即时生效于新 turn；已挂起卡不受影响。
  */
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 
 // ---------------------------------------------------------------- 类型
 
@@ -34,7 +34,7 @@ export interface EnvProfileSettings {
   base_model_dir: string;
 }
 
-/** 批㊶-S5：存储与运行环境设置块（§二区块 1/2/3——五字段；""＝未配置）。
+/** 批㊶-S5：存储与运行环境设置块（§二区块 1/2/3——六字段；""＝未配置）。
  *  单源纪律：本块只存设置面值；运行时生效值以 instance env > env-profile 现行优先级读取
  *  （effectiveStorageValues 解析器投影），设置面保存不改写 boot env——漂移在只读区显性呈现。 */
 export interface StorageSettings {
@@ -46,6 +46,8 @@ export interface StorageSettings {
   train_env: string;
   /** 评估环境（venv 绝对路径） */
   eval_env: string;
+  /** 量化基座（模型目录绝对路径；""＝未配置。评估必填——未配置＝评估会停下来要环境） */
+  awq_base: string;
   /** 训练卡数基线（""＝探测可用卡数拉满；确认卡照旧逐次可改） */
   train_gpu_baseline: string;
 }
@@ -55,6 +57,7 @@ export const EMPTY_STORAGE_SETTINGS: StorageSettings = {
   model_root: "",
   train_env: "",
   eval_env: "",
+  awq_base: "",
   train_gpu_baseline: "",
 };
 
@@ -252,12 +255,7 @@ export const computeContextUsage = (usedTokens: number, contextWindow: number): 
   return { usedTokens, contextWindow: safeWindow, remainingTokens: remaining, remainingRatio: remaining / safeWindow, low: remaining / safeWindow < 0.2 };
 };
 
-/** env-profile 回写路径（内核既有档案机制 `~/.atf/env-profiles/webui-default.json`——不新造存储）。 */
-export const envProfilePath = (home: string): string => join(home, ".atf", "env-profiles", "webui-default.json");
-
-export const writeEnvProfile = (home: string, profile: EnvProfileSettings): string => {
-  const path = envProfilePath(home);
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${JSON.stringify({ schema_version: "EnvProfile/webui-default/v1", ...profile }, null, 1)}\n`, "utf8");
-  return path;
-};
+// C2（20261216）：webui-default 环境档案的唯一写面＝内核建档脚本
+// `build_env_profile.py new`（设置页保存链 execFile 调用，落点与解析单源都在实例根）。
+// 本文件曾有的两个档案直写导出（HOME 层直写、扁平形态缺 connect 段过不了内核读面）
+// 全仓零调用方，已删——设置页不再自写档案文件。

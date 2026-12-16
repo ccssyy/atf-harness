@@ -70,6 +70,36 @@ export const validateGpuBaseline = (raw: string, gpuCount: number | null): Valid
   return { ok: true };
 };
 
+/** 评估环境三件校验（C3）：eval_env 非空时其下 bin/python、bin/activate、bin/vllm 三件同在
+ *  （口径同内核 generate_eval_service.py _EVAL_ENV_REQUIRED_ENTRIES——缺任一件评估生成期即拒，
+ *  保存当场拦下免得档案带着死 venv 落盘）。空串合法（未配置＝评估停下问——现行行为保持）。 */
+export const validateEvalEnvPath = (path: string): Validation => {
+  if (path.trim() === "") return { ok: true };
+  if (!existsSync(path)) return { ok: false, reason: `路径不存在：${path}` };
+  try {
+    if (!statSync(path).isDirectory()) return { ok: false, reason: `不是目录：${path}` };
+    const missing = (["python", "activate", "vllm"] as const).filter((entry) => !existsSync(join(path, "bin", entry)));
+    if (missing.length > 0) {
+      return { ok: false, reason: `不是可用的评估环境（缺 bin/${missing.join("、bin/")}——评估需 bin/python、bin/activate、bin/vllm 三件同在）：${path}` };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: `路径不可探测：${path}` };
+  }
+};
+
+/** 量化基座目录校验（C3）：awq_base 非空时目录存在（只验存在——内核生成面另有本地目录复核）。空串合法。 */
+export const validateAwqBasePath = (path: string): Validation => {
+  if (path.trim() === "") return { ok: true };
+  if (!existsSync(path)) return { ok: false, reason: `目录不存在：${path}` };
+  try {
+    if (!statSync(path).isDirectory()) return { ok: false, reason: `不是目录：${path}` };
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: `路径不可探测：${path}` };
+  }
+};
+
 /** 约定子目录（§三.3 固定命名——仅新建生效；存量位置一律不动）。 */
 export const CONVENTION_SUBDIRS: readonly string[] = ["datasets", "runs", "logs"];
 
@@ -117,12 +147,15 @@ export const effectiveStorageValues = (
     model_root: modelRoot.value,
     train_env: trainEnv.value,
     eval_env: evalEnv.value,
+    // awq_base 无 env 覆写键（ATF_AWQ_BASE 运行时消费方现无——两态投影，同 train_gpu_baseline）
+    awq_base: stored.awq_base,
     train_gpu_baseline: stored.train_gpu_baseline,
     sources: {
       atf_root: root.source,
       model_root: modelRoot.source,
       train_env: trainEnv.source,
       eval_env: evalEnv.source,
+      awq_base: stored.awq_base.trim() !== "" ? "settings" : "unset",
       train_gpu_baseline: stored.train_gpu_baseline.trim() !== "" ? "settings" : "unset",
     },
   };

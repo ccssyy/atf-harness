@@ -49,6 +49,7 @@ const SETTINGS_PAYLOAD = {
       model_root: "/data/models",
       train_env: "/opt/venv-train",
       eval_env: "/opt/venv-eval",
+      awq_base: "/data/awq-base",
       train_gpu_baseline: "2",
     },
   },
@@ -197,15 +198,17 @@ describe("D11-1 训练配置页迁原生 settings.section（client.js 真加载�
       expect(container.textContent).toContain(t);
     }
     // 用户可见文案零键名（业务表述）
-    for (const t of ["数据根目录", "模型库位置", "训练环境（venv 绝对路径）", "评估环境（venv 绝对路径）", "训练卡数基线"]) {
+    for (const t of ["数据根目录", "模型库位置", "训练环境（venv 绝对路径）", "评估环境（venv 绝对路径）", "量化基座（模型目录绝对路径）", "训练卡数基线"]) {
       expect(container.textContent).toContain(t);
     }
+    expect(container.textContent).toContain("评估必填——未配置＝评估会停下来要环境");
     expect(container.textContent).not.toContain("atf_root");
     const fields = inputs();
-    expect(fields.length).toBe(5);
+    expect(fields.length).toBe(6);
     expect(fields[0]!.value).toBe("/data/atf-root");
-    expect(fields[4]!.value).toBe("2"); // train_gpu_baseline 缺省＝探测拉满（gpu_baseline_effective）
-    // 修改→保存：POST 请求体逐字（键闭集＝五字段，storage 分区；无 effort_defaults 混入）
+    expect(fields[4]!.value).toBe("/data/awq-base");
+    expect(fields[5]!.value).toBe("2"); // train_gpu_baseline 缺省＝探测拉满（gpu_baseline_effective）
+    // 修改→保存：POST 请求体逐字（键闭集＝六字段，storage 分区；无 effort_defaults 混入）
     await typeInto(fields[2]!, "/opt/venv-train-new");
     await clickSave();
     expect(posts().length).toBe(1);
@@ -216,6 +219,7 @@ describe("D11-1 训练配置页迁原生 settings.section（client.js 真加载�
         model_root: "/data/models",
         train_env: "/opt/venv-train-new",
         eval_env: "/opt/venv-eval",
+        awq_base: "/data/awq-base",
         train_gpu_baseline: "2",
       },
     });

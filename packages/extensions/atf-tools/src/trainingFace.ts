@@ -1082,15 +1082,20 @@ export const envProfileCatalogLineOf = (env: Readonly<Record<string, string | un
     const summary = envProfileSummaryOf(file, join(dir, file));
     return `${summary.name}(eval_env=${summary.eval_env ?? "缺"})`;
   });
-  return `实例档案：${entries.join("、")}`;
+  // C4：设置页保存的 webui-default 在场且可用时优先派生——自动派生说明同步这句，
+  // 让模型在多份档案里知道谁会被自动选中（不再要人选）。
+  return `实例档案：${entries.join("、")}；设置页保存的 webui-default 在场且可用时优先派生它（env_profile_source=webui_default(webui-default)）`;
 };
 
 export type EnvProfileResolution =
   | { ok: true; name: string; source: string }
   | { ok: false; payload: Record<string, unknown> };
 
-/** env_profile 解析（评估启动执行体——checkpoint_eval 段承接）：显式值＞实例目录派生。
- *  派生只在**目录内恰一份**含 eval_env 的档案时成立（回执带 instance_default(<名>)）；
+/** env_profile 解析（评估启动执行体——checkpoint_eval 段承接）：显式值＞webui-default（可用）＞
+ *  实例目录恰一份可用派生。webui-default（设置页保存链经内核建档脚本落盘的那份）在场且
+ *  train.eval_env 可用（可用判定复用 envProfileSummaryOf——eval_env null 即不可用）时优先
+ *  选它（回执带 webui_default(webui-default)——owner 裁定：谁在实例设置页保存过，评估就用
+ *  这份，不再多份要人选）；不可用即回落现行序。恰一份可用＝instance_default(<名>)；
  *  多份＝env_profile_ambiguous（列候选：文件名＋eval_env＋绑卡摘要，交上层出选项卡）；
  *  零份／无目录＝env_profile_not_found（列目录内**全部**档案名及各自 eval_env——
  *  让调用方从实存档案里挑，禁编名字）。 */
@@ -1104,6 +1109,12 @@ export const resolveEvalEnvProfile = (
   const files = dir === null ? [] : envProfileFilesOf(dir);
   const profiles = files.map((file) => envProfileSummaryOf(file, join(dir as string, file)));
   const usable = profiles.filter((profile) => profile.eval_env !== null);
+  // C4：webui-default 优先档——可用判定与目录里其他档案同一把尺（train.eval_env 在场），
+  // 不可用（文件缺/坏 JSON/无 eval_env）即当不存在，回落「恰一份可用」现行序。
+  const webuiDefault = usable.find((profile) => profile.name === "webui-default");
+  if (dir !== null && webuiDefault !== undefined) {
+    return { ok: true, name: webuiDefault.name, source: `webui_default(${webuiDefault.name})` };
+  }
   if (dir !== null && usable.length === 1) {
     const only = usable[0] as EnvProfileSummary;
     return { ok: true, name: only.name, source: `instance_default(${only.name})` };
@@ -3903,7 +3914,7 @@ export function buildEvalTools(ctx: { get(service: string): unknown }, cfg: Eval
       lane: { type: "string", description: "评估 lane（可选——缺省从任务事实取 run 内训练数据 lane 记录；判定不了会停下来问；显式给值可覆盖）" },
       prompt_mode: { type: "string", enum: ["mode0", "mode1"], description: "抽取方式（可选——缺省继承训练声明，无声明即每页一条全字段）：每页一条全字段＝每页一次、全字段抽取；按分组逐组各一条＝按字段分组、每页×每组，适合字段多/相互干扰时。默认跟训练一致，不要自行切换" },
       service_config: { type: "string", description: "EvalServiceConfig/v1 JSON 路径（状态查询不读。按 SKILL.md 作者声明：port/TP/gpu_memory_utilization/max_model_len/mm 像素对/adapters 挂载表——adapters[].path 即本次 staging 的 adapter 源；checkpoint_eval 段的 eval_config 参数承接）" },
-      env_profile: { type: "string", description: `环境档案名（状态查询不读——checkpoint_eval 段同名参数承接）——评估环境配置层，确认报告九必报项⑤端口/连接的数据源。省略时按实例目录 <ATF_INSTANCE_ROOT|ATF_HOME>/.atf/env-profiles 自动派生：目录内恰一份含 eval_env 的档案即自动选用（回执带 env_profile_source=instance_default(<名>)）；多份＝返回 env_profile_ambiguous 列候选（让用户选），此时不要自拟档案名——${envProfileCatalog}` },
+      env_profile: { type: "string", description: `环境档案名（状态查询不读——checkpoint_eval 段同名参数承接）——评估环境配置层，确认报告九必报项⑤端口/连接的数据源。省略时按实例目录 <ATF_INSTANCE_ROOT|ATF_HOME>/.atf/env-profiles 自动派生：目录里 webui-default（设置页保存的那份）在场且可用（含 eval_env）时优先选它（回执带 env_profile_source=webui_default(webui-default)）；否则恰一份含 eval_env 的档案即自动选用（回执带 env_profile_source=instance_default(<名>)）；多份＝返回 env_profile_ambiguous 列候选（让用户选），此时不要自拟档案名——${envProfileCatalog}` },
       deploy: { type: "string", description: "可选 deploy.local.yaml 路径（显式机器事实，优先于环境档案）" },
       // 批D17：并发参数（透传 prelaunch --concurrency/--concurrency-recommended/--concurrency-reason
       // 与编排 --concurrency；容量门＝service_config.max_num_seqs，超容量零落盘零审批快败）
@@ -4160,8 +4171,9 @@ if (typeof args.service_config !== "string" || args.service_config.trim() === ""
   return ({ started: false, error: "service_config_missing", note: "缺 service_config——评估启动段必带（EvalServiceConfig/v1 路径；status 查询只按 run/轮次，无需启动参数）" });
 }
 // env_profile 由必填降为可选：省略时按实例档案目录派生（ATF_INSTANCE_ROOT／ATF_HOME，
-// **不读 HOME**）——恰一份可用即自动选用并回报来源；多份＝env_profile_ambiguous（列候选
-// 交上层出选项卡）；零份＝env_profile_not_found（列全量档案名＋eval_env，禁编名字）。
+// **不读 HOME**）——webui-default（设置页保存）在场且可用优先，否则恰一份可用即自动选用
+// 并回报来源；多份＝env_profile_ambiguous（列候选交上层出选项卡）；零份＝
+// env_profile_not_found（列全量档案名＋eval_env，禁编名字）。
 const envProfileResolved = resolveEvalEnvProfile(args.env_profile);
 if (!envProfileResolved.ok) return (envProfileResolved.payload);
 const envProfile = envProfileResolved.name;

@@ -233,6 +233,11 @@ interface Args {
   maxMinutes: number;
   /** 把本轮的工作区（含任务目录）与实例配置根保留到这个目录（清运行根之前复制；缺省不保留）。 */
   keepWorkspace: string | null;
+  /** 评估环境 venv 绝对路径（--eval-env；缺省 null）。真内核＋两参都有时在运行根预置
+   *  channel-eval 环境档案（C9），缺一参不预置（评估段将停在机器事实指路）。 */
+  evalEnv: string | null;
+  /** 量化基座模型目录绝对路径（--awq-base；缺省 null）——与 --eval-env 配对使用（C9）。 */
+  awqBase: string | null;
 }
 
 // function 声明而非箭头常量：never 返回的收窄效果（if (x === undefined) failArgs() 之后
@@ -276,6 +281,9 @@ const parseArgs = (): Args => {
       "  --launch-answer pause|confirm  启动类卡（训练启动卡／评估放行卡）的应答：pause＝答「暂停，我要改参数」（缺省）；",
       "                             confirm＝答「确认启动」真起训练与评估——只在 --launch-card allow-attended＋--kernel real 时生效",
       "  --keep-workspace <目录>    清运行根之前，把本轮工作区（含任务目录）与实例配置根复制到这个目录，并写一份清单",
+      "  --eval-env <venv 绝对路径> 评估环境 venv 根（C9：真内核＋两参都有时在运行根预置 channel-eval 档案；",
+      "                             缺一参不预置，评估段将停在机器事实指路）",
+      "  --awq-base <模型目录绝对路径> 量化基座模型目录（C9：与 --eval-env 配对使用）",
       "  --no-skills                不把内核技能包链进试跑环境（缺省链）",
       "  --answer-policy …          自动应答策略 script|allow-all|pause-all|none（缺省 script；训练启动类恒暂停）",
       "  --breakpoint-rounds <n>    连续 N 轮无新工具调用记断点（缺省 3）",
@@ -294,7 +302,7 @@ const parseArgs = (): Args => {
     const b = argv[i + 2];
     if (a === undefined || b === undefined) failArgs("--compare 需要两份 journal.json 路径");
     const out = take("--out") ?? mkdtempSync(join(tmpdir(), "atf-channel-out-"));
-    return { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, ledger: "", out, drill: undefined, compare: [a, b], demoReplay: null, seedRun: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", launchAnswer: "pause", keepWorkspace: null, maxMinutes: DEFAULT_MAX_MINUTES };
+    return { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, ledger: "", out, drill: undefined, compare: [a, b], demoReplay: null, seedRun: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", launchAnswer: "pause", keepWorkspace: null, maxMinutes: DEFAULT_MAX_MINUTES, evalEnv: null, awqBase: null };
   }
   const ledger = take("--ledger");
   // TC-C6：放行账本位置必须显式指定——ATF 工具面没配时会回退到真实账本位置
@@ -342,11 +350,15 @@ const parseArgs = (): Args => {
     const forbidden = FORBIDDEN_WRITE_ROOTS.find((root) => keepWorkspace === root || keepWorkspace.startsWith(`${root}${sep}`));
     if (forbidden !== undefined) failArgs(`--keep-workspace 不能落在禁写根内：${keepWorkspace}（命中 ${forbidden}）`);
   }
+  const evalEnvRaw = take("--eval-env");
+  const awqBaseRaw = take("--awq-base");
+  const evalEnv = evalEnvRaw !== undefined && evalEnvRaw.trim() !== "" ? resolve(evalEnvRaw.trim()) : null;
+  const awqBase = awqBaseRaw !== undefined && awqBaseRaw.trim() !== "" ? resolve(awqBaseRaw.trim()) : null;
   return {
     presets, task: take("--task") ?? DEFAULT_TASK, modelMode, kernel, answerPolicy: policyArg as AnswerPolicy, breakpointRounds, ledger, out,
     drill: drillName as Drill | undefined, compare: null, demoReplay, seedRun, legacyTools: legacyArg as LegacyMode, expectPatched: has("--expect-patched"),
     skills: !has("--no-skills"), kernelDir, launchCard: launchCardArg as LaunchCardMode, launchAnswer: launchAnswerArg as LaunchAnswerMode, keepWorkspace,
-    maxMinutes,
+    maxMinutes, evalEnv, awqBase,
   };
 };
 
@@ -416,6 +428,41 @@ export const applyChannelEnv = (runRoot: string, ledger: string, kernel: "mock" 
   // 形如 atf-channel-abc123-，整串只含字母、数字、连字符且以「-」结尾。冒烟（替身内核）不注入，
   // 冒烧行为不变。本函数在 isolateEnv 之后调用（先清后设），不会被洗掉。
   if (kernel === "real") process.env["ATF_TMUX_SESSION_PREFIX"] = `atf-channel-${basename(runRoot).replace(/^atf-channel-run-/, "")}-`;
+};
+
+/** C9：通道评估环境档案预置（导出纯函数——用例可 import 直调）。
+ *  真内核＋--eval-env/--awq-base 两参都有时，在运行根写 `.atf/env-profiles/channel-eval.json`
+ *  （EnvProfile/v1、connect.mode=local、train_env=system、eval_env/awq_base=参数值、
+ *  master_port=29765、eval_service_mode=self——逐项可过内核读面校验）。绑卡键默认**不下发**
+ *  （不带 visible_devices：内核评估投影与 harness 摘要同把空/缺视 null——评估绑卡走
+ *  nvidia-smi 实测 free，不被档案压过；与 C2 设置页空串键同口径）。缺一参＝不预置返回 null
+ *  （评估段会停在 machine_facts_missing 指路——比 env_profile_not_found 后干等强）。
+ *  mock 内核分支不调本函数。返回档案名（"channel-eval"）或 null；路径值不进任何产物。 */
+export const seedEvalEnvProfile = (
+  runRoot: string,
+  evalEnv: string | null,
+  awqBase: string | null,
+): string | null => {
+  if (evalEnv === null || evalEnv.trim() === "" || awqBase === null || awqBase.trim() === "") return null;
+  // ATF_INSTANCE_ROOT 在真内核分支设为 realpathSync(runRoot)——目录沿同一正典化落点写，
+  // 派生面（evalEnvProfilesDirOf）与写面才指同一个目录。
+  const instanceRoot = realpathSync(runRoot);
+  const dir = join(instanceRoot, ".atf", "env-profiles");
+  mkdirSync(dir, { recursive: true });
+  const profile = {
+    schema_version: "EnvProfile/v1",
+    name: "channel-eval",
+    connect: { mode: "local" },
+    train: {
+      train_env: "system",
+      eval_env: evalEnv,
+      awq_base: awqBase,
+      master_port: 29765,
+      eval_service_mode: "self",
+    },
+  };
+  writeFileSync(join(dir, "channel-eval.json"), `${JSON.stringify(profile, null, 1)}\n`, "utf-8");
+  return "channel-eval";
 };
 
 /**
@@ -704,6 +751,9 @@ interface ReportState {
   hideWrapped: boolean;
   /** --keep-workspace 的复制结果（没给参数＝null）。 */
   keep: KeepInfo | null;
+  /** C9：评估环境档案预置的档案名（已预置＝"channel-eval"，来源＝通道参数；未预置＝null）。
+   *  只记档案名不记路径值（journal/汇总同口径——密钥纪律维持）。 */
+  evalEnvProfilePreset: string | null;
   breakpoints: Breakpoint[];
   isolationViolations: string[];
   isolationExempted: string[];
@@ -764,7 +814,7 @@ export interface FinalizeStopInfo {
 
 const state: ReportState = {
   startedAt: new Date().toISOString(),
-  args: { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, out: "", drill: undefined, demoReplay: null, seedRun: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", launchAnswer: "pause", keepWorkspace: null, maxMinutes: DEFAULT_MAX_MINUTES },
+  args: { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, out: "", drill: undefined, demoReplay: null, seedRun: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", launchAnswer: "pause", keepWorkspace: null, maxMinutes: DEFAULT_MAX_MINUTES, evalEnv: null, awqBase: null },
   launchAnswer: "pause",
   ledgerSet: false,
   checks: [],
@@ -784,6 +834,7 @@ const state: ReportState = {
   skillsLinked: [],
   hideWrapped: false,
   keep: null,
+  evalEnvProfilePreset: null,
   breakpoints: [],
   isolationViolations: [],
   isolationExempted: [],
@@ -861,6 +912,7 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
     `- 重动作拦截：真实训练启动／评估／发布的调用被拦在执行之前 ${heavyGuards.length} 次${heavyGuards.length === 0 ? "" : `（${heavyGuards.map((g) => `${g.preset}/${g.tool}`).join("、")}）`}`,
     `- 旧流程工具：${legacyText}${legacyGuards.length > 0 ? `；被挡回 ${legacyGuards.length} 次` : ""}`,
     `- 内核技能包：${state.args.skills ? `已链 ${state.skillsLinked.length} 个到试跑环境的主目录` : "未链（--no-skills）"}`,
+    `- 评估环境档案：${state.evalEnvProfilePreset !== null ? `已预置（${state.evalEnvProfilePreset}，来源＝通道参数）` : "未预置（评估段将停在机器事实指路）"}`,
     ...(state.args.expectPatched ? ["- 代码：已机检，含高危修复的三处标志（启动训练的预演校验、启动确认卡通道缺席即不启动、启动预检）"] : []),
     ...(state.args.kernel === "real" ? ["- 实例配置根：运行根下的一份最小配置，只有工作区根一项有值（不带 dev 的底座模型清单与密钥目录）——与 dev 的一处差异"] : []),
     `- 预设：${state.args.presets.join("、") || "（比对模式，无预设）"}`,
@@ -974,6 +1026,9 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
     demo: state.demo,
     legacyTools: state.args.legacyTools,
     skillsLinked: state.skillsLinked,
+    // C9：只记档案名（null＝未预置）；--eval-env/--awq-base 的路径值不进 journal（envKeys
+    // 「只记通道设置的键名，不记值」的密钥纪律维持）。
+    evalEnvProfilePreset: state.evalEnvProfilePreset,
     expectPatched: state.args.expectPatched,
     hideWrapped: state.hideWrapped,
     breakpoints: state.breakpoints,
@@ -1123,7 +1178,7 @@ const toolFailureScript = (workspaceDir: string): ScriptStep[] => [
 const runChannel = async (): Promise<number> => {
   const args = parseArgs();
   if (args.compare !== null) return runCompare(args.compare[0], args.compare[1], args.out);
-  state.args = { presets: args.presets, task: args.task, modelMode: args.modelMode, kernel: args.kernel, answerPolicy: args.answerPolicy, breakpointRounds: args.breakpointRounds, out: args.out, drill: args.drill, demoReplay: args.demoReplay, seedRun: args.seedRun, legacyTools: args.legacyTools, expectPatched: args.expectPatched, skills: args.skills, kernelDir: args.kernelDir, launchCard: args.launchCard, launchAnswer: args.launchAnswer, keepWorkspace: args.keepWorkspace, maxMinutes: args.maxMinutes };
+  state.args = { presets: args.presets, task: args.task, modelMode: args.modelMode, kernel: args.kernel, answerPolicy: args.answerPolicy, breakpointRounds: args.breakpointRounds, out: args.out, drill: args.drill, demoReplay: args.demoReplay, seedRun: args.seedRun, legacyTools: args.legacyTools, expectPatched: args.expectPatched, skills: args.skills, kernelDir: args.kernelDir, launchCard: args.launchCard, launchAnswer: args.launchAnswer, keepWorkspace: args.keepWorkspace, maxMinutes: args.maxMinutes, evalEnv: args.evalEnv, awqBase: args.awqBase };
   // --launch-answer 的生效闸（实现方案第 9 条）：confirm 只在放行到确认卡＋真内核组合下生效，其余回落 pause。
   state.launchAnswer = effectiveLaunchAnswer(args.launchAnswer, args.launchCard, args.kernel === "real");
   state.ledgerSet = true;
@@ -1177,6 +1232,16 @@ const runChannel = async (): Promise<number> => {
     const configDir = join(process.env["HOME"] ?? join(runRoot, "home"), ".atf");
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, "config.json"), `${JSON.stringify({ workspace_root: workspaceDir, base_models: "", awq_base: "", key_dir: "" }, null, 1)}\n`, "utf-8");
+    // C9：评估环境档案预置（真内核＋两参都有才写；record 只记档案名＋来源标记，不记路径值）。
+    // 两参都缺＝钩子不触发（record 都不写——通道缺省档照常全过）；只给一参＝不预置，record 如实。
+    const seeded = seedEvalEnvProfile(runRoot, args.evalEnv, args.awqBase);
+    if (seeded !== null) {
+      state.evalEnvProfilePreset = seeded;
+      record("评估环境档案已预置", true, `${seeded}（来源＝通道参数；绑卡不下发——评估走实测 free）`);
+    } else if (args.evalEnv !== null || args.awqBase !== null) {
+      const missing = args.evalEnv === null ? "--eval-env" : "--awq-base";
+      record("评估环境档案已预置", false, `缺 ${missing}——未预置，评估段将停在机器事实指路（machine_facts_missing）`);
+    }
   }
   if (args.demoReplay !== null) {
     state.demo = seedDemoWorkspace(args.demoReplay, workspaceDir);

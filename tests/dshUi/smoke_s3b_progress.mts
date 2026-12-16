@@ -4,7 +4,7 @@
  *  panel.html 四态渲染＋评估进度行。运行：vendor tsx tests/dshUi/smoke_s3b_progress.mts */
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import { tickOnce } from "/data/sam/ATF-Harness/packages/extensions/atf-ui/src/server.js";
+import { tickOnce } from "../../packages/extensions/atf-ui/src/server.js";
 
 const runsRoot = "/tmp/s3b-smoke/runs";
 await tickOnce({ runsRoot, intervalMs: 60_000 });

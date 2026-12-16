@@ -1,7 +1,9 @@
 /**
  * 批㊶-S5 测试锚——设置面数据层（B1/B3：五字段校验·实例派生·生效值投影）／§九基模型锚
  * （卡键基线注入·agentRecommend 本地目录校验·iteration-config base_model.path 嵌套写回）。
+ * C1-C3 增补：评估环境三件与量化基座校验、awq_base 生效值投影、保存即写档案（内核脚本）。
  */
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +13,8 @@ import {
   deriveAtfRoot,
   validateDirWritable,
   validateVenvPath,
+  validateEvalEnvPath,
+  validateAwqBasePath,
   validateGpuBaseline,
   ensureConventionSubdirs,
   effectiveStorageValues,
@@ -19,7 +23,8 @@ import { openSettingsStore, EMPTY_STORAGE_SETTINGS } from "@atf/dsh-atf-core";
 import { DEFAULT_BASE_MODEL_NAME, defaultBaseModelPath } from "@atf/dsh-atf-core";
 import { CONFIG_CONFIRM_KEYS, buildConfigConfirmFields } from "@atf/dsh-atf-core";
 import { evalAgentRecommend, RECOMMENDABLE_KEYS } from "@atf/dsh-atf-core";
-import { buildSettingsReadonlyBlock } from "../../packages/extensions/atf-ui/src/server.js";
+import { buildSettingsReadonlyBlock, persistWebuiEnvProfile } from "../../packages/extensions/atf-ui/src/server.js";
+import { resolveInstanceKernelDir } from "../../src/core/workspace/instancePin.js";
 
 const tempRoots: string[] = [];
 const tempRoot = (): string => {
@@ -97,7 +102,7 @@ describe("批㊶-S5 B3——fail-fast 校验集", () => {
   it("生效值投影：instance env 优先于设置值（漂移显性呈现的数据源）", () => {
     const effective = effectiveStorageValues(
       { ATF_MODEL_ROOT: "/data/LLM_model", ATF_DSH_RUNS_ROOT: "/data/atf/uat/runs" },
-      { atf_root: "", model_root: "/other", train_env: "", eval_env: "", train_gpu_baseline: "8" },
+      { atf_root: "", model_root: "/other", train_env: "", eval_env: "", awq_base: "", train_gpu_baseline: "8" },
     );
     expect(effective.atf_root).toBe("/data/atf/uat");
     expect(effective.model_root).toBe("/data/LLM_model");
@@ -179,5 +184,98 @@ describe("批㊶-U §五范围升级——共用双段式 helper 四卡统一（
     // 批C2 E5：评估审批卡 reason 由 buildApprovalReason 模板构造（dualStageNote 退问题卡域）
     expect(training).toContain("buildApprovalReason({");
     expect(training).not.toContain("dualStageNote(\"评估服务 EVAL_RELEASE 确认");
+  });
+});
+
+describe("C1/C3——评估环境三件与量化基座校验（训练配置页回写面的数据层）", () => {
+  it("validateEvalEnvPath：bin 三件同在过；缺 vllm 拒且文案带缺件；不存在拒；空＝合法", () => {
+    const root = tempRoot();
+    const venv = join(root, "venv");
+    mkdirSync(join(venv, "bin"), { recursive: true });
+    for (const entry of ["python", "activate", "vllm"]) {
+      writeFileSync(join(venv, "bin", entry), "#!/bin/sh\nexit 0\n");
+    }
+    expect(validateEvalEnvPath(venv).ok).toBe(true);
+    const noVllm = join(root, "no-vllm");
+    mkdirSync(join(noVllm, "bin"), { recursive: true });
+    writeFileSync(join(noVllm, "bin", "python"), "");
+    writeFileSync(join(noVllm, "bin", "activate"), "");
+    const v = validateEvalEnvPath(noVllm);
+    expect(v.ok).toBe(false);
+    if (!v.ok) expect(v.reason).toContain("vllm");
+    const missing = validateEvalEnvPath(join(root, "nope"));
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) expect(missing.reason).toContain("不存在");
+    expect(validateEvalEnvPath("").ok).toBe(true); // 空串＝未配置（评估停下问——现行行为保持）
+  });
+  it("validateAwqBasePath：目录在过；不存在拒且文案带原因；空＝合法", () => {
+    const root = tempRoot();
+    mkdirSync(join(root, "model-dir"), { recursive: true });
+    expect(validateAwqBasePath(join(root, "model-dir")).ok).toBe(true);
+    const miss = validateAwqBasePath(join(root, "nope"));
+    expect(miss.ok).toBe(false);
+    if (!miss.ok) expect(miss.reason).toContain("不存在");
+    expect(validateAwqBasePath("").ok).toBe(true);
+  });
+  it("effectiveStorageValues：awq_base 无 env 覆写键——source 只有 settings/unset 两态", () => {
+    const configured = effectiveStorageValues(
+      {},
+      { atf_root: "", model_root: "", train_env: "", eval_env: "", awq_base: "/data/awq", train_gpu_baseline: "" },
+    );
+    expect(configured.awq_base).toBe("/data/awq");
+    expect(configured.sources.awq_base).toBe("settings");
+    const unset = effectiveStorageValues(
+      {},
+      { atf_root: "", model_root: "", train_env: "", eval_env: "", awq_base: "", train_gpu_baseline: "" },
+    );
+    expect(unset.awq_base).toBe("");
+    expect(unset.sources.awq_base).toBe("unset");
+  });
+});
+
+describe("C2/F1——保存即写档案（设置页唯一写面＝内核建档脚本）", () => {
+  it("两值齐 → 调真内核脚本落盘 webui-default：connect local、空串绑卡键、过内核读面校验", async () => {
+    const root = tempRoot();
+    const venv = join(root, "venv");
+    mkdirSync(join(venv, "bin"), { recursive: true });
+    for (const entry of ["python", "activate", "vllm"]) {
+      writeFileSync(join(venv, "bin", entry), "#!/bin/sh\nexit 0\n");
+    }
+    const awq = join(root, "awq-base");
+    mkdirSync(awq, { recursive: true });
+    const kernelDir = resolveInstanceKernelDir(process.env, import.meta.dirname);
+    if (kernelDir === "") throw new Error("内核目录解析不到——本测试要求 ATF_KERNEL_SOURCE 指向内核仓");
+    const result = await persistWebuiEnvProfile(
+      { train_env: "", eval_env: venv, awq_base: awq },
+      kernelDir,
+      { ATF_INSTANCE_ROOT: root },
+    );
+    expect(result.ok).toBe(true);
+    const profile = JSON.parse(readFileSync(join(root, ".atf", "env-profiles", "webui-default.json"), "utf8")) as {
+      connect: { mode: string };
+      train: Record<string, unknown>;
+    };
+    expect(profile.connect.mode).toBe("local");
+    expect(profile.train.train_env).toBe("system"); // train_env 未配置＝system（训练侧认可值）
+    expect(profile.train.eval_env).toBe(venv);
+    expect(profile.train.awq_base).toBe(awq);
+    expect(profile.train.visible_devices).toBe(""); // 绑卡不下发＝空串键（内核投影滤除，评估走实测 free）
+    // 产物过内核读面校验（脚本 show 走同一读面单源；读不到即 fail-closed）
+    const show = spawnSync(
+      "python3",
+      [join(kernelDir, "skills", "atf-prepare-training", "scripts", "build_env_profile.py"), "show", "--name", "webui-default"],
+      { env: { ...process.env, ATF_INSTANCE_ROOT: root }, encoding: "utf8" },
+    );
+    expect(show.status).toBe(0);
+  });
+  it("内核目录不存在 → ok:false 且字段/原因在（400 errors 挂回的映射源）", async () => {
+    const result = await persistWebuiEnvProfile(
+      { train_env: "", eval_env: "/x", awq_base: "/y" },
+      "/nonexistent-kernel-dir",
+      {},
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.field === "eval_env" || result.field === "awq_base").toBe(true);
+    if (!result.ok) expect(result.reason).not.toBe("");
   });
 });

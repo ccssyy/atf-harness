@@ -10,7 +10,7 @@
  * 汇总文件上，不锚内部符号）。
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -21,11 +21,13 @@ import {
   observedRoundActionOf,
   parseMaxMinutesArg,
   scanBackgroundSubtaskEvents,
+  seedEvalEnvProfile,
   subtaskStopCheckOf,
   trainingProcessSelfCheck,
   type BackgroundSubtask,
   type LaunchedSession,
 } from "../../deploy/verify/channel/channel.js";
+import { resolveEvalEnvProfile } from "../../packages/extensions/atf-tools/src/trainingFace.js";
 
 const scratchRoots: string[] = [];
 const scratch = (): string => {
@@ -390,4 +392,41 @@ describe("C4 会话前缀注入（真内核注入、冒烟不注入；前缀取�
     expect(process.env["ATF_TMUX_SESSION_PREFIX"]).toBeUndefined();
   });
 
+});
+
+describe("C9/F6——通道评估环境档案预置（seedEvalEnvProfile 纯函数直调）", () => {
+  it("两参都有 → 运行根 .atf/env-profiles 恰一份 channel-eval，resolveEvalEnvProfile 能派生到它", () => {
+    const runRoot = scratch();
+    const name = seedEvalEnvProfile(runRoot, "/data/venvs/channel-eval", "/data/LLM_model/awq-base");
+    expect(name).toBe("channel-eval");
+    const dir = join(realpathSync(runRoot), ".atf", "env-profiles");
+    expect(readdirSync(dir).filter((f) => /\.json$/i.test(f))).toEqual(["channel-eval.json"]);
+    const profile = JSON.parse(readFileSync(join(dir, "channel-eval.json"), "utf8")) as {
+      schema_version: string;
+      connect: Record<string, unknown>;
+      train: Record<string, unknown>;
+    };
+    expect(profile.schema_version).toBe("EnvProfile/v1");
+    expect(profile.connect).toEqual({ mode: "local" });
+    expect(profile.train).toEqual({
+      train_env: "system",
+      eval_env: "/data/venvs/channel-eval",
+      awq_base: "/data/LLM_model/awq-base",
+      master_port: 29765,
+      eval_service_mode: "self",
+    });
+    // 绑卡键默认不下发（内核投影滤除集——评估绑卡走实测 free，不被档案压过）
+    expect("visible_devices" in profile.train).toBe(false);
+    // 通道 ATF_INSTANCE_ROOT=realpathSync(runRoot)（真内核分支同设）→ 派生恰一份可用
+    const r = resolveEvalEnvProfile(undefined, { ATF_INSTANCE_ROOT: realpathSync(runRoot) });
+    expect(r).toEqual({ ok: true, name: "channel-eval", source: "instance_default(channel-eval)" });
+  });
+
+  it("只给一参或都缺 → 不预置（返回 null，运行根无档案目录）", () => {
+    const runRoot = scratch();
+    expect(seedEvalEnvProfile(runRoot, "/data/venvs/eval", null)).toBeNull();
+    expect(seedEvalEnvProfile(runRoot, null, "/data/awq")).toBeNull();
+    expect(seedEvalEnvProfile(runRoot, null, null)).toBeNull();
+    expect(existsSync(join(runRoot, ".atf", "env-profiles"))).toBe(false);
+  });
 });

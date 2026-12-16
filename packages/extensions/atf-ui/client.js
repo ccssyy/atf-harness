@@ -1277,6 +1277,7 @@ window.__ModuleLoader__.load({
               model_root: (d.storage.effective.model_root || ''),
               train_env: (d.storage.effective.train_env || ''),
               eval_env: (d.storage.effective.eval_env || ''),
+              awq_base: (d.storage.effective.awq_base || ''),
               train_gpu_baseline: (d.gpu_baseline_effective || ''),
             })
           })
@@ -1319,7 +1320,7 @@ window.__ModuleLoader__.load({
             setErrors({})
             setMsg({
               kind: 'ok',
-              text: '已保存' + ((r.body.created_subdirs || []).length > 0 ? '（已创建约定子目录：' + r.body.created_subdirs.join('、') + '）' : '') + (r.body.warning ? '。' + r.body.warning : ''),
+              text: '已保存' + ((r.body.created_subdirs || []).length > 0 ? '（已创建约定子目录：' + r.body.created_subdirs.join('、') + '）' : '') + (r.body.warning ? '。' + r.body.warning : '') + (r.body.env_profile_note ? '。' + r.body.env_profile_note : ''),
             })
           })
           .catch(function() { setMsg({ kind: 'err', text: '保存失败（网络/服务不可用）' }) })
@@ -1333,6 +1334,7 @@ window.__ModuleLoader__.load({
         blockTitle('运行环境'),
         field('train_env', '训练环境（venv 绝对路径）', '未配置＝任务发起时询问'),
         field('eval_env', '评估环境（venv 绝对路径）', '未配置＝任务发起时询问'),
+        field('awq_base', '量化基座（模型目录绝对路径）', '模型目录绝对路径', { note: '评估必填——未配置＝评估会停下来要环境' }),
         blockTitle('训练基线'),
         field('train_gpu_baseline', '训练卡数基线', '默认＝探测可用卡数拉满（' + String((data && data.gpu_detected) || '—') + ' 卡）；确认卡仍可逐次改'),
         blockTitle('只读信息'),

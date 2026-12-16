@@ -10,6 +10,7 @@
  */
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import * as net from "node:net";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,6 +55,8 @@ import {
   effectiveStorageValues,
   validateDirWritable,
   validateVenvPath,
+  validateEvalEnvPath,
+  validateAwqBasePath,
   validateGpuBaseline,
   ensureConventionSubdirs,
 } from "@atf/dsh-atf-core";
@@ -1991,6 +1994,42 @@ export const buildSettingsReadonlyBlock = (
   };
 };
 
+/** C2（20261216）：保存即写档案——设置页的唯一写面＝内核建档脚本。
+ *  eval_env 与 awq_base 都非空时由保存链调用：起子进程跑
+ *  `build_env_profile.py new --name webui-default --local …`（--force 幂等覆盖）。
+ *  档案落点由脚本按实例根单源解析（ATF_INSTANCE_ROOT > ATF_HOME > HOME 兼容回退），
+ *  设置页不自己拼档案路径、不自己写档案文件。绑卡显式给 `--visible-devices ""`
+ *  空串键＝不下发（内核评估投影 :395 空串滤除 → 评估绑卡走 nvidia-smi 实测 free，
+ *  不被档案缺省全 8 卡压过）。脚本退出码非 0 → ok:false（field/reason 供保存链 400
+ *  errors 挂回对应字段；原因取 stderr 尾部——脚本错误码自带头，stderr 无密钥）。
+ *  测试可 import 直调（envOverrides 注入临时实例根；传参为空串的调用方校验在保存链）。 */
+export const persistWebuiEnvProfile = async (
+  values: { train_env: string; eval_env: string; awq_base: string },
+  kernelDir: string,
+  envOverrides: Record<string, string> = {},
+): Promise<{ ok: true } | { ok: false; field: "eval_env" | "awq_base"; reason: string }> => {
+  const script = join(kernelDir, "skills", "atf-prepare-training", "scripts", "build_env_profile.py");
+  const runEnv = { ...process.env, ...envOverrides };
+  try {
+    // 异步 API：保存响应前必须拿到退出码——promisify(execFile) 等待子进程结束。
+    await promisify(execFile)("python3", [
+      script, "new", "--name", "webui-default", "--local",
+      "--train-env", values.train_env.trim() !== "" ? values.train_env : "system",
+      "--eval-env", values.eval_env,
+      "--awq-base", values.awq_base,
+      "--visible-devices", "",
+      "--force",
+    ], { timeout: 30_000, maxBuffer: 4 * 1024 * 1024, env: runEnv });
+    return { ok: true };
+  } catch (error) {
+    const err = error as { stderr?: string; message?: string };
+    const reason = (typeof err.stderr === "string" && err.stderr.trim() !== "" ? err.stderr : (err.message ?? "建档脚本调用失败")).trim();
+    const tail = reason.split("\n").slice(-8).join("\n").slice(-400);
+    const field: "eval_env" | "awq_base" = /awq/i.test(tail) ? "awq_base" : "eval_env";
+    return { ok: false, field, reason: tail };
+  }
+};
+
 /** 前置服务（cordis 注入声明）：webServer 在场时经 tapIndex 把 monitor 路径注入 index——
  *  client 半据此轮询 per-instance 快照（批㉘；无 webServer 的裸挂载面——如 vitest 直调——跳过注入）。
  *  批㉛段1 增 connection：viewer 静态路由沿用壳既有信任面（requestRejection → 401/403），
@@ -2884,7 +2923,7 @@ export function apply(
           // （键＝模型 id 非空，值＝闭集四值——不造档位，非法键值 400 如实报）。
           let body = "";
           req.on("data", (chunk: Buffer) => { body += String(chunk); });
-          req.on("end", () => {
+          req.on("end", async () => {
             let incoming: Record<string, unknown> = {};
             try { incoming = JSON.parse(body === "" ? "{}" : body) as Record<string, unknown>; } catch { /* 空体容忍 */ }
             const hasStorage = Object.prototype.hasOwnProperty.call(incoming, "storage");
@@ -2895,9 +2934,10 @@ export function apply(
               return;
             }
             const errors: Record<string, string> = {};
-            let next = { atf_root: "", model_root: "", train_env: "", eval_env: "", train_gpu_baseline: "" };
+            let next = { atf_root: "", model_root: "", train_env: "", eval_env: "", awq_base: "", train_gpu_baseline: "" };
             let rootChanged = false;
             let created: string[] = [];
+            let envProfileKernelDir = "";
             if (hasStorage) {
               const raw = (incoming["storage"] ?? {}) as Record<string, unknown>;
               const str = (k: string): string => (typeof raw[k] === "string" ? (raw[k] as string).trim() : "");
@@ -2906,13 +2946,23 @@ export function apply(
                 model_root: str("model_root"),
                 train_env: str("train_env"),
                 eval_env: str("eval_env"),
+                awq_base: str("awq_base"),
                 train_gpu_baseline: str("train_gpu_baseline"),
               };
               if (next.atf_root !== "") { const v = validateDirWritable(next.atf_root); if (!v.ok) errors["atf_root"] = v.reason; }
               if (next.model_root !== "") { const v = validateDirWritable(next.model_root); if (!v.ok) errors["model_root"] = v.reason; }
               const vTrain = validateVenvPath(next.train_env); if (!vTrain.ok) errors["train_env"] = vTrain.reason;
-              const vEval = validateVenvPath(next.eval_env); if (!vEval.ok) errors["eval_env"] = vEval.reason;
+              const vEval = validateEvalEnvPath(next.eval_env); if (!vEval.ok) errors["eval_env"] = vEval.reason;
+              const vAwq = validateAwqBasePath(next.awq_base); if (!vAwq.ok) errors["awq_base"] = vAwq.reason;
               const vGpu = validateGpuBaseline(next.train_gpu_baseline, gpuCountNow()); if (!vGpu.ok) errors["train_gpu_baseline"] = vGpu.reason;
+              // C2：eval_env 与 awq_base 都配齐才建档；kernelDir 解析不到＝保存报错如实
+              // （resolveInstanceKernelDir 现成单源，落盘前 fail-fast，零写副作用）。
+              if (next.eval_env !== "" && next.awq_base !== "" && Object.keys(errors).length === 0) {
+                envProfileKernelDir = resolveInstanceKernelDir(process.env, repoRoot);
+                if (envProfileKernelDir === "") {
+                  errors["eval_env"] = "内核目录解析不到（ATF_DSH_KERNEL_DIR／ATF_CLI_PATH／ATF_KERNEL_SOURCE 均未设且兄弟目录不在）——未能生成实例环境档案";
+                }
+              }
             }
             let effortNext: Record<string, string> | null = null;
             if (hasEffortDefaults) {
@@ -2943,14 +2993,28 @@ export function apply(
             if (hasStorage) patch["storage"] = next;
             if (effortNext !== null) patch["effort_defaults"] = effortNext;
             const savedDoc = (settingsStore as SettingsStore).put(patch as Partial<SettingsDoc>);
+            let envProfileNote = "";
             if (hasStorage) {
               created = next.atf_root !== "" ? ensureConventionSubdirs(next.atf_root) : [];
-              rootChanged = next.atf_root !== "" && next.atf_root !== effectiveStorageValues(process.env, { atf_root: "", model_root: "", train_env: "", eval_env: "", train_gpu_baseline: "" }).atf_root;
+              rootChanged = next.atf_root !== "" && next.atf_root !== effectiveStorageValues(process.env, { atf_root: "", model_root: "", train_env: "", eval_env: "", awq_base: "", train_gpu_baseline: "" }).atf_root;
+              // C2：保存即写档案（put 之后）——唯一写面＝内核建档脚本，设置页不自己写档案文件；
+              // 任一没填 → 不调脚本照常保存，响应如实说明（评估会停下来要环境）。
+              if (next.eval_env !== "" && next.awq_base !== "") {
+                const persisted = await persistWebuiEnvProfile(next, envProfileKernelDir);
+                if (!persisted.ok) {
+                  res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+                  res.end(JSON.stringify({ saved: false, errors: { [persisted.field]: `实例环境档案生成失败（webui-default）：${persisted.reason}` } }));
+                  return;
+                }
+                envProfileNote = "已生成实例环境档案 webui-default（评估派生优先选它）";
+              } else {
+                envProfileNote = "评估环境／量化基座未配齐——未生成实例环境档案，评估会停下来要环境";
+              }
             }
             res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
             res.end(JSON.stringify({
               saved: true,
-              ...(hasStorage ? { storage: next, created_subdirs: created, warning: rootChanged ? "根目录已变更：影响新建任务的目录归属，历史记录仍指向原位置" : "" } : {}),
+              ...(hasStorage ? { storage: next, created_subdirs: created, warning: rootChanged ? "根目录已变更：影响新建任务的目录归属，历史记录仍指向原位置" : "", env_profile_note: envProfileNote } : {}),
               effort_defaults: savedDoc.effort_defaults ?? {},
             }));
           });

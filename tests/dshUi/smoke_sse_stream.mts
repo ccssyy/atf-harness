@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { apply, tickOnce } from "/data/sam/ATF-Harness/packages/extensions/atf-ui/src/server.js";
+import { apply, tickOnce } from "../../packages/extensions/atf-ui/src/server.js";
 
 const root = mkdtempSync(join(tmpdir(), "atf-sse-smoke-"));
 const runsRoot = join(root, "runs");
