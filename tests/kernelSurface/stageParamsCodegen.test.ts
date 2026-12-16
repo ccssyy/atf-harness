@@ -29,7 +29,7 @@ describe("A6 段参数 codegen 单源锚", () => {
       resolve(process.cwd(), "src/core/generated/stageParams.ts"),
       "utf-8",
     );
-    const m = generated.match(/STAGE_CLI_PARAMS[^=]*= (\{.*\});/s);
+    const m = generated.match(/STAGE_CLI_PARAMS[^=]*= (\{.*?\});/s);
     expect(m, "生成物形态异常:找不到 STAGE_CLI_PARAMS").toBeTruthy();
     const parsed = JSON.parse(m![1]!) as { script: string; params: SurfaceEntry["args"] };
     const kernel = kernelWalkthroughParams();

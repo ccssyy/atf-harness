@@ -69,18 +69,19 @@ fi
 
 # ── 4 A5 生成物确定性（连两次生成 diff 干净）────────────────────────────────
 if [[ -n "${ATF_KERNEL_SOURCE:-}" ]]; then
-  node tools/codegen-reason-categories.mjs >/dev/null 2>&1
-  if git diff --exit-code -- src/core/generated >/dev/null 2>&1; then
-    pass "A5 codegen 第 1 次生成 diff 干净"
-  else
-    fail "A5 codegen 第 1 次生成有漂移（生成物未随源更新？）"
-  fi
-  node tools/codegen-reason-categories.mjs >/dev/null 2>&1
-  if git diff --exit-code -- src/core/generated >/dev/null 2>&1; then
-    pass "A5 codegen 第 2 次生成 diff 干净（确定性）"
-  else
-    fail "A5 codegen 第 2 次生成有漂移（不确定性回归）"
-  fi
+  # C7（定义单源片 2）：连两次生成从只跑 reason-categories 扩为遍历全部四个 codegen
+  # 生成器（stage-order/stage-params/stage-matrix/reason-categories）——「上线预检连
+  # 生成两次结果一致」的落点扩到全生成器面；diff 保持全目录。
+  for round in 1 2; do
+    for gen in codegen:stage-order codegen:stage-params codegen:stage-matrix codegen:reason-categories; do
+      npm run "$gen" >/dev/null 2>&1
+    done
+    if git diff --exit-code -- src/core/generated >/dev/null 2>&1; then
+      pass "A5 codegen 四生成器第 ${round} 轮 diff 干净$( [[ "$round" == 2 ]] && echo '（确定性）' )"
+    else
+      fail "A5 codegen 第 ${round} 轮生成有漂移$( [[ "$round" == 1 ]] && echo '（生成物未随源更新？）' || echo '（不确定性回归）' )"
+    fi
+  done
 else
   skip "A5 codegen（ATF_KERNEL_SOURCE 未设置——内核源不在场）"
 fi

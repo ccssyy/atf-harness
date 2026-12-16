@@ -13,6 +13,7 @@ import { SEGMENT_ORDER } from "@atf/dsh-atf-core";
 import { SEGMENT_FACT_BY_KERNEL_STAGE } from "@atf/dsh-atf-core";
 import { KERNEL_ERROR_FACE_CODES } from "@atf/dsh-atf-core";
 import { CONFIG_CONFIRM_KEYS, READONLY_CONFIG_KEYS } from "@atf/dsh-atf-core";
+import { STAGE_TOOL_FLAG_BY_PARAM } from "../../src/core/generated/stageParams.js";
 import type { HarnessSurfaceFacts, SurfaceSnapshot } from "./guard.js";
 
 const WALKTHROUGH = "skills/atf-admit-training-data/scripts/walkthrough_pipeline.py";
@@ -53,91 +54,11 @@ export const errorFaceCaseKeys = [...kernelErrorFaceSource.matchAll(/case "([a-z
   (hit) => hit[1] ?? "",
 );
 
-/** 工具参数键 → 内核旗标单源映射（参数面护栏的登记表；新增工具参数键必须同步在册）。 */
-export const FLAG_BY_PARAM: Readonly<Record<string, string>> = {
-  stage: "--stage",
-  run_id: "--run-id",
-  workspace_path: "--workspace",
-  source_root: "--source-root",
-  contract_candidate: "--contract-candidate", // D317b 补登（护栏当场修）：contract 段候选信封路径通道
-  base_model_path: "--base-model",
-  auto_style_cluster: "--auto-style-cluster",
-  allow_small_cluster_test: "--allow-small-cluster-test",
-  // b20/b21 补登（护栏当场修）：分组候选卡与簇合并开关都是段工具参数，旗标映射此前缺行
-  // → kernelSurface 参数面恒定两条违例（工具参数键在册、映射断链）。映射即内核真旗标。
-  grouping_proposal: "--grouping-proposal",
-  merge_small_clusters: "--merge-small-clusters",
-  grouping_preset: "--grouping-preset",
-  // T4 放宽：像素下限例外的理由位——**harness 侧账**，从不下传内核（无对应旗标），
-  // 故在 PARAM_FACE_WAIVERS 登记为前瞻豁免键（只跳过「旗标落内核声明面」单项对账，
-  // 映射完整性与其它对账照旧）。
-  pixel_pair_reason: "--pixel-pair-reason",
-  // A 面：构造参数通道（内核 --grouping-confirm／--mode5-random／--mode5-advice-stats
-  // ／--targeted-advice／--risk-signals；advice 两条为 b25 新增声明面）
-  // D163 出处模型：分组出处与用户原话（替代按文件路径猜来路）
-  grouping_provenance: "--grouping-provenance",
-  grouping_quote: "--grouping-quote",
-  // B3c：用户组数意愿（agent 理解原话后显式传入；工具落 run 级 marker，不传内核 argv）
-  requested_group_count: "--requested-group-count",
-  grouping_confirm: "--grouping-confirm",
-  // 298 条：分组重选开关（resolveGroupingFace 本地消费——跳账本继承重出卡，训练已起过即拒）。
-  // 不下传内核 argv——非透传哨兵（n/a：不是旗标，不入契约文档段）。
-  grouping_reconfirm: "n/a",
-  mode5_random: "--mode5-random",
-  mode5_advice_stats: "--mode5-advice-stats",
-  targeted_advice: "--targeted-advice",
-  // D145/D163：重点字段组合计划（T/K/N 由 agent 给）与登记期输入声明
-  targeted_plan: "--targeted-plan",
-  style_clusters_source: "--style-clusters-source",
-  // 看图通道：判读件直传 / 只导出页清单 / 波次容量 / 核查件(label_qc 双通道,D235 工具面)
-  visual_readings: "--visual-readings",
-  visual_check: "--visual-check",
-  visual_plan_only: "--visual-sample-plan",
-  visual_wave_size: "--visual-wave-size",
-  targeted_accept: "--targeted-accept",
-  risk_signals: "--risk-signals",
-  negative_ratio_target: "--negative-ratio-target",
-  // E3：experiment_setup 预算五参（b8 起三参；预算五参同门窗扩 cutoff_len／max_model_len）
-  max_total_tokens: "--max-total-tokens",
-  cutoff_len: "--cutoff-len",
-  max_model_len: "--max-model-len",
-  image_min_pixels: "--image-min-pixels",
-  image_max_pixels: "--image-max-pixels",
-  // H7h：卡位显式通道（内核 b16 walkthrough --visible-devices；快照随 b17 同批）
-  visible_devices: "--visible-devices",
-  doc_type: "--doc-type",
-  unit_bindings: "--unit-bindings",
-  field_config: "--field-config",
-  train_all: "--train-all",
-  assignment_source: "--assignment-source",
-  reuse_experiment_setup: "--reuse-experiment-setup",
-  // B2 收口补登记:批㊶-D/--split-id 与 experiment 落座;prompt_material_hint 为
-  // 非透传键(D181 段内路由,不映射内核旗标)——guard 侧哨兵跳过声明面对账
-  experiment: "--experiment",
-  split_id: "--split-id",
-  prompt_material_hint: "n/a",
-  token_provider: "--token-provider",
-  retry_coordinate_pending: "--retry-coordinate-pending",
-  // E4-乙（改动 1）＋E5·H1 D139：training_prep 段训练参数单源桥——flag 属内核
-  // generate_iteration_config.py 声明面（b9 K1-1），b10 起 walkthrough 段命令接线
-  // 并随段 argv 下传（re-pin b10 后快照已含该声明面——豁免同步退役）
-  training_overrides: "--training-overrides",
-  // E8·H1：training_prep 段装配旗标（内核 b12 walkthrough 声明面 store_true；显式给，
-  // 或没带 doc-type 时自动给——与 --doc-type 互斥，显式装配时不下传 doc-type）
-  assemble: "--assemble",
-  // E8·H2 配套：基模型家族全局参数（内核缺省 qwen3_vl；显式给才追加）
-  base_model_family: "--base-model-family",
-  // 装配参数（2026-11-29）：倍率由 harness 应用到内核装配的合并数据上、随机种子只记
-  // 倍率账——都不下传内核 argv，非透传哨兵 n/a
-  oversample: "n/a",
-  seed: "n/a",
-  // 入口并一（2026-12-04）：按段推进的三个界面侧参数——只在本工具内消费、不落内核
-  // argv（proposal 供第 17 段上建议卡与落盘；eval_config/env_profile 供第 15 段接
-  // 启动评估执行体），非透传哨兵 n/a（与 prompt_material_hint 同款）
-  proposal: "n/a",
-  eval_config: "n/a",
-  env_profile: "n/a",
-};
+/** 工具参数键 → 内核旗标单源映射（参数面护栏的登记表）。C4-⑤（定义单源片 2）起从生成物派生——单源＝tools/codegen-stage-params.mjs 的 PARAM_TO_FLAG 迁移表（以本文件 2026-12-16 手写现值逐条迁出），手写第三份副本退役；键集＝工具 52 键。
+ *  历史登记 targeted_accept/risk_signals 两键不在工具 52 键内，迁移对账后清理：
+ *  --targeted-accept 内核参数面已退役（pipelineFace yes/no 采纳链注释），
+ *  --risk-signals 只入回执账面（data/risk-signals），两者不再进映射表。 */
+export const FLAG_BY_PARAM: Readonly<Record<string, string>> = STAGE_TOOL_FLAG_BY_PARAM;
 
 /** 参数面前瞻豁免集（E5·H1 D139 已退役——空集）：b9 快照无 walkthrough 声明面的
  *  下传旗标曾在此登记（行为面＋映射面双跳过）；re-pin b10 随快照补齐声明面后置空

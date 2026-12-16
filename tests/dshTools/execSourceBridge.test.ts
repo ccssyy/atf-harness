@@ -75,10 +75,18 @@ describe("D317 补——--source-root 段×参数矩阵跨仓连接断言", () =
 
 describe("D317b 补——contract_candidate 工具通道断言", () => {
   it("contract 段候选信封路径通道在参数面在场（跨仓文本锚：内核指路可执行）", async () => {
+    // C2 同款换装（定义单源片 2·主会话裁定）：参数键面从源码字面量改对合成参数表
+    // 运行时 properties——pipelineFace parameters 字面量已由「生成结构∪手写
+    // description」合成取代（键级源码锚随之失准）；argv 组装仍对 execute 源码字面量。
     const { readFileSync } = await import("node:fs");
+    const { buildPipelineTool } = await import("../../packages/extensions/atf-tools/src/pipelineFace.js");
+    const tool = buildPipelineTool(
+      { get: (service: string) => (service === "approval" ? { request: async () => "allowed-once" } : undefined) },
+      "node tests/fixtures/mock_pipeline_params.mjs",
+      30_000,
+    ) as unknown as { parameters: { properties?: Record<string, unknown> } };
+    expect(Object.keys(tool.parameters.properties ?? {})).toContain("contract_candidate");
     const face = readFileSync(new URL("../../packages/extensions/atf-tools/src/pipelineFace.ts", import.meta.url), "utf-8");
-    // 工具参数面声明+argv 组装两处在场
-    expect(face).toContain("contract_candidate: {");
     expect(face).toContain('argv.push("--contract-candidate"');
     // D318 M4：内核指路可执行性由 M1 单源承载（段参数面矩阵化后，信封通道=contract
     // 段参数声明的一部分，契约级追溯归 stage_registry 段定义；此处保留工具面两处在场）

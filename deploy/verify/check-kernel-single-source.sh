@@ -50,10 +50,9 @@ else
   fail=1
 fi
 
-# 锚点新鲜度(批4 遗留收口):harness 跨仓参数锚点摘录时的内核 surface 摘要 vs 当前
-# 内核仓 surface 实文摘要——不一致=内核参数面已变而锚点未同步(#27 温床),部署前必须重摘。
+# 生成物新鲜度(C6·定义单源片 2):GEN_PARAMS 内嵌源 sha256 供下方跨仓对账。
 HARNESS_REPO_ROOT="$(cd "$(dirname "$ENV_FILE")/../.." && pwd)"
-ANCHOR_META="${HARNESS_REPO_ROOT}/tests/fixtures/kernel-stage-arg-surface.json"
+GEN_PARAMS="${HARNESS_REPO_ROOT}/src/core/generated/stageParams.ts"
 # 段序双源断言(1107 第二轮实锚):内核 STAGE_ORDER 与 harness PIPELINE_STAGES
 # 跨仓双源逐项对账——内核加段而 harness 闭集未同步时 agent 编排整段跳过。
 if [[ -f "${HARNESS_REPO_ROOT}/deploy/verify/stage-order-parity.py" ]]; then
@@ -62,19 +61,18 @@ if [[ -f "${HARNESS_REPO_ROOT}/deploy/verify/stage-order-parity.py" ]]; then
   fi
 fi
 
-# 锚点新鲜度(批4 遗留收口):harness 跨仓参数锚点摘录时的内核 surface 摘要 vs 当前
-# 内核仓 surface 实文摘要——不一致=内核参数面已变而锚点未同步(#27 温床),部署前必须重摘。
-HARNESS_REPO_ROOT="$(cd "$(dirname "$ENV_FILE")/../.." && pwd)"
-
-if [[ -f "$ANCHOR_META" && -f "${ATF_KERNEL_SOURCE}/tools/argparse_surface.json" ]]; then
-  ANCHOR_SHA="$(node -e "const d=require(process.argv[1]);console.log(d.source_surface_sha256)" "$ANCHOR_META" 2>/dev/null || true)"
+# 锚点新鲜度(C6·定义单源片 2 换装):stageParams 生成物内嵌源 sha256 vs 当前内核仓
+# surface 实文 sha——不一致=内核参数面已变而生成物未重生成（旧 fixture 手摘锚点随 C5
+# 退役,新鲜度职能由生成器写入的内嵌 sha 承接）,部署前必须重跑 codegen 并随批提交。
+if [[ -f "$GEN_PARAMS" && -f "${ATF_KERNEL_SOURCE}/tools/argparse_surface.json" ]]; then
+  GEN_SHA="$(grep -o '源快照 sha256:[0-9a-f]*' "$GEN_PARAMS" | head -1 | cut -d: -f2)"
   SURFACE_SHA="$(sha256sum "${ATF_KERNEL_SOURCE}/tools/argparse_surface.json" | cut -d" " -f1)"
-  if [[ -n "$ANCHOR_SHA" && "$ANCHOR_SHA" != "$SURFACE_SHA" ]]; then
-    echo "[红] 跨仓参数锚点过期:锚点摘录 sha $ANCHOR_SHA ≠ 内核 surface 实文 sha $SURFACE_SHA" >&2
-    echo "    内核参数面已变——重摘锚点(内核 surface → tests/fixtures/kernel-stage-arg-surface.json)再部署" >&2
+  if [[ -n "$GEN_SHA" && "$GEN_SHA" != "$SURFACE_SHA" ]]; then
+    echo "[红] 跨仓参数面过期:生成物内嵌 sha $GEN_SHA ≠ 内核 surface 实文 sha $SURFACE_SHA" >&2
+    echo "    内核参数面已变——ATF_KERNEL_SOURCE 在场重跑 npm run codegen:stage-params 并随批提交生成物再部署" >&2
     fail=1
   else
-    echo "[绿] 跨仓参数锚点新鲜(surface sha 一致:$SURFACE_SHA)"
+    echo "[绿] 跨仓参数面新鲜(stageParams 生成物内嵌 sha=内核 surface:$SURFACE_SHA)"
   fi
 fi
 

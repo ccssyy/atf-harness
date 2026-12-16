@@ -1,0 +1,261 @@
+{
+  "type": "object",
+  "properties": {
+    "stage": {
+      "type": "string",
+      "description": "要触发的内核管线段（段名原文，单段）",
+      "enum": [
+        "contract",
+        "ingest",
+        "inspect",
+        "register",
+        "label_qc",
+        "snapshot",
+        "style_split",
+        "experiment_setup",
+        "family_split",
+        "candidate_build",
+        "publish",
+        "admission",
+        "training_prep",
+        "training_run",
+        "checkpoint_eval",
+        "badcase_analysis",
+        "iteration_proposal"
+      ]
+    },
+    "run_id": {
+      "type": "string",
+      "description": "run 标识（落点 <workspace_path>/experiments/<exp>/<run_id>·RunLayout/v3；未指定实验归入当日「未命名实验」）"
+    },
+    "experiment": {
+      "type": "string",
+      "description": "实验名（可选；显式给定时内核把 run 归属该实验——register 建 run 与摘要落点单源。缺省不传：内核按「复用该 run 既有归属→当日未命名实验」解析。#26 r2 实锤：指定实验名但段驱动不转发→run 落 adhoc）"
+    },
+    "workspace_path": {
+      "type": "string",
+      "description": "workspace 根（可选覆盖——缺省按会话 cwd→工作区身份→实例配置解析，并回显所用根与依据；显式给时必须是已初始化的工作区——含 .atf/workspace.json、datasets+splits、runs、experiments、workspace/runs(v1 存量) 任一标记，裸目录被 workspace_path_invalid 拒绝、不在错路径上静默建骨架）。注意：会话未绑定工作区时本参数**必须显式传**（绝对路径）——漏传会在段入口被拒（workspace_path_missing），白白多一轮"
+    },
+    "source_root": {
+      "type": "string",
+      "description": "数据批根（**不是单据目录**）：内核拼 <批根>/<单据类型>/ 作为单据所在目录，其下可再有多层子目录（递归）。例：批根 …/batch ＋ doc_type awb → 实际读 …/batch/awb/。传成单据目录会拼出 …/awb/awb 并报目录不可解析。register+contract/ingest/inspect（链首三段——早于 register 无登记件可再水合）必填；其余段可省（内核经登记件 refs 再水合）。"
+    },
+    "contract_candidate": {
+      "type": "string",
+      "description": "候选合同信封路径（仅 contract 段；JSON，信封 ContractCandidateSubmission/v1 或裸候选）——候选=agent 判读产物（按段一回执导出的候选工单生产：workorder_digest 原样抄回+23 键闭集）。工单落点见 contract 段首跑回执（candidate_workorder）。"
+    },
+    "base_model_path": {
+      "type": "string",
+      "description": "本地模型目录绝对路径（含 config.json）；模型家族名（如 qwen3_vl）不可当路径用（training_prep 段必填，其它段忽略；本次装配时豁免——不带 doc_type 或显式 assemble=true：装配的基模型由内核盘上再水合，恢复不了内核 blocked 指路）"
+    },
+    "assemble": {
+      "type": "boolean",
+      "description": "装配（仅 training_prep 段有效，其它段忽略）：下传 --assemble——内核枚举 run 的单据槽位（prep/variants/<doc>/）合并生成训练数据、迭代配置与启动件。训练流程：每类各准备一次（带 doc_type）→ 最后不带 doc_type 再跑一次完成装配并生成启动件。不给本参时：没带 doc_type＝装配（回执 assemble_auto=no_doc_type）；带了 doc_type＝只给这一类做准备、不装配（assemble_auto=doc_type_given）。与 doc_type 互斥：显式给 true 时不下传 doc_type（给了也在回执里标注已忽略）；回执的 launch_artifacts 恒说明启动件是否已生成"
+    },
+    "base_model_family": {
+      "type": "string",
+      "description": "基模型家族标识（内核全局参数，渲染口径用，缺省 qwen3_vl 不下传；显式给且非空才追加）"
+    },
+    "auto_style_cluster": {
+      "type": "string",
+      "description": "版式聚类三态（仅 family_split 段有意义，其它段忽略该参）：auto＝先检测（缺省）——已聚类则不复聚；未聚类/占位簇自动补齐版式聚类后按簇分层（D168：版式聚类好的数据是后续必要强制条件；聚类无法形成有效分组时 blocked 并给出路＝确认合并相近小类或补充各版式样本，此时如实转述用户）。on＝显式开启内核自动补簇。off＝声明已聚类（与事实矛盾会被拒）。每页图片是独立样本：同份文档多页分跨 train/test 是版式簇内等比的正确行为，不是数据泄露；泄露仅指像素重复副本跨集。禁止以「同份文档不泄露」为由自行发明划分方案。family_split 的 blocked 回执 user_message 原样转述用户；对用户表述用业务语言：问「这批数据是否已经按版式分好组」，不要念枚举值",
+      "enum": [
+        "auto",
+        "on",
+        "off",
+        "no_cluster"
+      ]
+    },
+    "style_clusters_source": {
+      "type": "string",
+      "description": "版式簇来源声明（仅 register 段有效，其它段忽略）：不给＝按目录形态判——来源目录分了多个子目录时会拒绝，回执列出各目录页数并问明「这些子目录是按版式分的吗」；答是就传 directory 重跑（目录名即簇，切分按你的划分走），答否就传 placeholder（目录只是批次/来源/时间组织，不参与切分分层）。layout=版式按标注框布局聚类（版式=布局结构，弱化文字内容与缩放——目录/自带簇过度碎片化时的布局口径通道，StyleClusterManifest 落盘可重放）；回执出现 layout_recluster_hint（目录划分碎片化、布局口径显著更少簇）时，把对比讲给用户听，用户认可布局口径就传 layout 重跑。对用户表述用业务语言：问「这些子目录是按版式分的吗」，不要念枚举值",
+      "enum": [
+        "auto",
+        "directory",
+        "placeholder",
+        "layout"
+      ]
+    },
+    "split_id": {
+      "type": "string",
+      "description": "登记切分目录名（缺省＝walkthrough-<doc_type>）：同工作区多批内容不同的数据分别登记时必须换新名，否则撞既有切分证据 immutable 冲突（split_manifest_immutable_conflict——旧证据不可覆写）。登记段给值即透传；内容相同的重跑不需要传（同内容幂等）。对用户表述用业务语言：问「这批数据的切分目录叫什么名」，不要念参数名"
+    },
+    "merge_small_clusters": {
+      "type": "boolean",
+      "description": "版式分组过碎时的出路之一：把过小的分组并入最近的组再切分（仅 family_split 段有意义，其它段忽略）。收到「每类不足 N 页无法留出测试集」类拒绝时，先问用户选哪条出路：合并相近小类／全部用于训练／每个小类各留 1 页做测试；用户明确说「合并小类」才传 true，缺省不开、不自动推断"
+    },
+    "allow_small_cluster_test": {
+      "type": "boolean",
+      "description": "当所有版式分组都太小、无法留出测试集时，用户坚持要测试集才用；每个小类只留 1 页，测试样本很少（仅 family_split 段有意义，其它段忽略；缺省不开，不由系统自动推断）"
+    },
+    "grouping_preset": {
+      "type": "string",
+      "description": "实验分组方案标识（仅 experiment_setup 段有意义，其它段忽略该参）：取值集合与各方案的分组构成均由训练内核声明（本工具不复制词表——按内核报错回流取值即可）。内核无内置预设，不给＝不预设（分组唯一来源是 field-config 的 group 键；不静默——返回体如实标 undeclared，审批卡亦明示）"
+    },
+    "grouping_proposal": {
+      "type": "object",
+      "description": "分组建议（候选制）：{schema_version:'GroupingProposal/v1', candidates:[{name, recommended, groups:[{name, fields}], reason}]}——name＝候选名（卡面标题）、recommended 有且仅一个候选为 true（推荐首选）、groups 逐组给组名与字段 id 列表、reason 给候选理由。传了就按候选出卡让用户选；不传且字段自带 group＝用户已给，不出卡（仅 experiment_setup 段有意义，其它段忽略该参）",
+      "additionalProperties": true
+    },
+    "grouping_provenance": {
+      "type": "string",
+      "description": "这套字段分组是谁定的：user_stated＝用户在本次任务里说过（必须同时给 grouping_quote 原话）——用户给分组没有固定形态，口头说的、贴的一份表、一张截图都算，你负责把它落成配置并留下原话；agent_inferred＝你自己推断的（缺省）。声称用户说过却拿不出原话会被拒。",
+      "enum": [
+        "user_stated",
+        "agent_inferred"
+      ]
+    },
+    "grouping_quote": {
+      "type": "string",
+      "description": "用户说分组时的原话（一句话即可，原样，不要改写）——只用于回执与审计，不参与解析。grouping_provenance=user_stated 时必填。"
+    },
+    "requested_group_count": {
+      "type": "number",
+      "description": "用户明确要求的组数（仅 experiment_setup 段有意义）。传入时本工具落 run 级 marker (runtime/webui/grouping-request.json)，下一轮出卡以它为硬约束。不填＝无组数约束。"
+    },
+    "grouping_confirm": {
+      "type": "boolean",
+      "description": "确认当前分组方案为选定方案（仅 experiment_setup 段有意义）：确认后内核按分组逐组各生成一条样本；不给＝未确认，本轮不生成分组样本（卡面明示）。分组必须用户确认——agent 给出的只是候选，不得默认成立。分组确认走分组卡（两次触发的参数流由内核固定）：第一次触发 experiment_setup 只带 grouping_proposal（不带本参），卡上让用户选定后，重跑 experiment_setup 才带 grouping_confirm=true——两次触发是设计内流程，不是浪费。聊天确认不落分组卡账本，实验门来源只能标助手推断，且候选没有字段风险信号支撑（问了也白问）。【凭据制】user-confirmed 只认分组卡账本:用户在卡上选定即落 <run>/runtime/webui/grouping-choice.json,内核实验门读该回执且分组内容逐字一致才落 user-confirmed——本旗标无论何时都只落 agent-confirmed,不再构成用户确认事实。凭据在场匹配时旗标可省(内核凭据自主成立)。用户在聊天里主动说了分组意愿时，如实转成 grouping_proposal 候选走卡，让用户在卡上正式确认"
+    },
+    "grouping_reconfirm": {
+      "type": "boolean",
+      "description": "重新确认分组（仅 experiment_setup 段有意义，其它段忽略该参）：只在用户明确说要改分组时才用——不带本参时，同一次 run 里已选定的分组沿用账本不重复问。仅在训练启动前可用：本 run 训练已经起过（在跑或跑完）时带本参会被拒绝并指路开一个新 run（作为一个新的对照实验实例）。带上后照常出分组卡让用户改选（推荐候选预置为账本里已选的那套，卡面注明是重选），用户选定后覆写分组账本，后续链路照旧"
+    },
+    "mode5_random": {
+      "type": "number",
+      "description": "随机子集增强的倍数（仅 experiment_setup 段有意义，其它段忽略；0=不启用）：倍数＝产出总量相对「基线行数」的倍数，基线行数＝每页一条全字段的行数（一页一行，即页数）；分组样本与重点字段组合样本产出的行不计入基线。倍数不固定：显式给定 > 统计件里的建议倍数 > 默认最低倍数。不给＝按默认最低倍数生成（这是标准构造动作），卡面会问你沿用还是改"
+    },
+    "prompt_material_hint": {
+      "type": "string",
+      "description": "用户已提供抽取说明(prompt)时必传——把来源与要点摘要传入(如「用户在对话中提供的抽取说明:以航空运单字段表为准」);不传而材料 schema 也无 template 时,卡面按「没有抽取说明」推荐内置模板——用户明明给了还被推荐内置=违背用户已表达语义(T10 及其 UAT 二发教训:确认卡必须忠实用户已提供的信号)"
+    },
+    "mode5_advice_stats": {
+      "type": "object",
+      "description": "随机子集增强建议所依据的数据规模统计（Mode5AdviceStats/v1：images／full_field_baseline_rows／可选 suggested_mode5_random）。【形态】传内容对象全文（含 images 键），不是文件路径/引用——引用/局部形态当场拒绝（param_shape_invalid）。（仅 experiment_setup 段有意义）。【owner 2026-11-07 裁定】分析归你(看图判读→风险件)、数值映射归引擎：引擎已按你的判读风险件自动推导建议值(来源标 engine_derived,随卡呈现)——你不需要也不应自己编建议数值,把判读做实即可;本参仅在你有更优确定性统计时显式覆盖(来源标 agent_advice,超上限执行标 *_capped)。可直接给对象，无需自行落盘",
+      "additionalProperties": true
+    },
+    "targeted_advice": {
+      "type": "object",
+      "description": "重点字段组合的 agent 建议（TargetedRulesAdvice/v1）（仅 experiment_setup 段有意义）。【形态】传内容对象全文（含 suggested_carry_fields 键），不是文件路径/引用——引用/局部形态当场拒绝（param_shape_invalid）。字段 suggested_carry_fields／suggested_min_fields／suggested_max_fields／reason／evidence（形如 container_no:occurrence_rate，须能在本批风险信号里查到）／effective（必须 false）。建议不自动生效、随卡呈现；必带字段与区间须由风险分析得出，无理由或无出处会被拒。可直接给对象，无需自行落盘",
+      "additionalProperties": true
+    },
+    "visual_check": {
+      "type": "object",
+      "description": "label_qc 看图核查件 LabelQcVisualCheck/v1（仅 label_qc 段有意义，其它段忽略）。【形态】传内容对象全文（含 results 键）或用 path 键引用盘上已有 JSON 文件（桥读原文零转写失真）；file/__ref 引用与局部摘要当场拒绝（param_shape_invalid）。机械检测之外的第二检查通道。两段式流程：先不带本参数触发 label_qc（裸跑导出核查清单 qc-visual-checklist.json——机械冲突项全量＋每字段抽样）；看图核查（框位对不对、值抄录是否一致、字段归属是否正确——这类问题只有看图能查出）后，按清单回填 results[{key, verdict(ok|issue), note}] 并带上 checklist_digests（按清单原值，单类 checklist_digest/多类逐类 digests map）。核查工单（qc-parallel-workorders.json）在场=页数达并行阈值：必须按工单分片走 dispatch_parallel 并行派发，不许逐张串行 read_image——机械零冲突不免除看图核查；含 issue 项会被并入披露面。缺本参数时该段 blocked 并附清单路径指路（非失败，按指路补件重跑）",
+      "additionalProperties": true
+    },
+    "visual_readings": {
+      "type": "object",
+      "description": "看图判读结果（仅候选构造段有意义）。【形态】传内容对象全文（含 fields 键）或用 path 键引用盘上已有 JSON 文件（桥读原文零转写失真）；file/__ref 引用与局部摘要当场拒绝（param_shape_invalid）。你直接看数据原图后，把结论按结构化回填——fields[{field_id, signals[], evidence[{page, note}]}] 逐个字段报「找得到吗、分得清吗」，pages[{page, signals[], note}] 报整页形态（版式风格、表格形态、成像质量），coverage{pages_reviewed[], pages_remaining, incomplete_reason} 报看过多少页。字段级与页级信号是两套闭集，写错位置会被拒并指路。必须带页名证据，不许只报结论",
+      "additionalProperties": true
+    },
+    "visual_plan_only": {
+      "type": "boolean",
+      "description": "只要看图清单（仅候选构造段有意义）：为 true 时本步只导出页清单与看图包（整页图 + 每字段局部图），返回清单路径与各自路径；看完图后再带 visual_readings 调一次做正式构造"
+    },
+    "visual_wave_size": {
+      "type": "number",
+      "description": "看图波次容量（配合 visual_plan_only）：每波多少页由你按本次能看多少张决定，不设固定阈值；清单会按此给你的页分批，便于逐波看完并报覆盖"
+    },
+    "targeted_plan": {
+      "type": "object",
+      "description": "重点字段组合的规模计划（TargetedPlan/v1）（仅 experiment_setup 段有意义）。【形态】传内容对象全文（含 target_rows 键），不是文件路径/引用——引用/局部形态当场拒绝（param_shape_invalid）。target_rows／per_page／coverage_floor（三键均为正整数）／可选 covered_fields（缺省=全部参与训练字段）／可选 fields_band 与 carry_fields／reason／evidence（形如 container_no:occurrence_rate，须能在本批风险信号里查到）。规模是**你的判断**：按覆盖缺口（哪些字段还没练过组合）与数据规模定，不要套固定倍数；引擎只做确定性与上限护栏（每页条数不超该页可生成组合数、条数×单行长度不超预算、单页/单字段曝光占比上限）。不给则按「页数×倍率（缺省 1 倍）」反推。可直接给对象，无需自行落盘",
+      "additionalProperties": true
+    },
+    "negative_ratio_target": {
+      "type": "string",
+      "description": "负样本目标带 <下限,上限>（仅 experiment_setup 段有意义，其它段忽略该参）：用户确认的负样本构造配额带（如 0.03,0.05）。显式给定时实验门以该值锁定并标注来源为用户指定；不给时按构造器内置常量带（0.02,0.05）兜底（不静默——审批卡与返回体如实标注来源）。本次训练方案卡的 negative_ratio_target 值在本段触发时应原样带入"
+    },
+    "pixel_pair_reason": {
+      "type": "string",
+      "description": "像素下限偏离惯例基线时的理由（仅 experiment_setup 段有意义；**不传给内核**，只进本工具回执与卡面账）：下限默认锚定惯例基线（训练/评估用同一对值）。若确需别的下限，在此写清原因即可放行；不写原因即拒（不静默放行、也不静默改回基线）"
+    },
+    "visible_devices": {
+      "type": "string",
+      "description": "训练绑卡（仅 training_prep 段有意义，其它段忽略该参）：形如 0-7 或 4,5,6,7。显式给定时原样下传内核 --visible-devices（nproc ≤ 卡数 由内核校验）；不给时读 run 目录 webui/config-snapshot.json 的确认值兜底（本次训练方案卡选的卡位即由此生效）；两者皆无＝不下传（回退 deploy 层 cuda_visible_devices）。形态非法即拒（不静默纠正）"
+    },
+    "max_total_tokens": {
+      "type": "number",
+      "description": "单样本 token 上限（仅 experiment_setup 段有意义，其它段忽略该参；安全正整数）：与截断/推理窗口、像素对成组进实验门。未显式给定时读 run 目录 webui/config-snapshot.json 确认快照兜底（方案确认值通路——原样带入）；两者皆无则不下传（内核按缺省处理，来源如实标注 unspecified）"
+    },
+    "cutoff_len": {
+      "type": "number",
+      "description": "训练截断长度（仅 experiment_setup 段有意义，其它段忽略该参；安全正整数，须 ≥ max_total_tokens）：系统惯例基线 **9000**（上限 12800）。与 max_model_len 独立取值、禁互相推导。**用户没给就不要传**——不传即按基线走；自行编一个数（如 8192）等于替用户改训练口径，且卡面会标成「本次调用传入（非你在方案卡确认的值）」，用户一眼看出不是他要的。进实验门后由内核落 <run>/prep/token_budget.json 并注入训练配置；未显式给定时读确认快照兜底；皆无则不下传（内核按缺省＝基线处理）"
+    },
+    "max_model_len": {
+      "type": "number",
+      "description": "推理窗口（仅 experiment_setup 段有意义，其它段忽略该参；安全正整数，须 ≥ max_total_tokens）：系统惯例基线 **12800**（这就是用户口中的「默认 12800」）。独立取值、禁由 cutoff 推导；**用户没给就不要传**——不传即按 12800；自行编 16384 之类属于替用户改推理口径。进实验门后由内核落预算文件并被评估服务引用；未显式给定时读确认快照兜底；皆无则不下传（内核按缺省＝基线处理）"
+    },
+    "image_min_pixels": {
+      "type": "number",
+      "description": "最小像素下限。**固定 65536，不接受任何改动**（数据构造/训练/评估必须用同一对象素值，改下限会让三段各说各话）。⚠ 802816 与 1605632 是 **image_max_pixels 的两个可选档位**，与下限没有任何关系——不要把 802816 当 min 传（真机发生过：传了就被内核以 pixel_pair_min_not_pinned_without_reason 拦下）。一般根本不用传这个参数（不传即 65536；未显式给定时读确认快照兜底，皆无则不下传）。"
+    },
+    "image_max_pixels": {
+      "type": "number",
+      "description": "最大像素上限，两个可选档位 **802816／1605632**（这是「像素对」里唯一可调的那一端）。与 image_min_pixels 成对提供（单端即卡前快败），且须 65536 < 本值。改值影响坐标换算与 token 预算。未显式给定时读确认快照兜底；皆无则不下传（内核按第一档 802816）"
+    },
+    "doc_type": {
+      "type": "string",
+      "description": "单据类型（可缺省——缺省不上送，内核按数据/登记面推断，无法确定即 blocked；给了则显式指定）。training_prep 段例外：带了＝只给这一类做准备（不装配）；不带＝装配（合并数据、生成训练配置与启动件）——每类各带类型准备完之后，再不带类型跑一次"
+    },
+    "unit_bindings": {
+      "type": "object",
+      "description": "显式 unit 捆绑声明（JSON:unit_id 到页列表的映射；数据图片无特殊说明时默认一页一独立切分单元，多页捆绑或整数据集共用一个切分单元时才需要本参数；不给=全部按页独立）",
+      "additionalProperties": true
+    },
+    "field_config": {
+      "type": "string",
+      "description": "字段配置 JSON 路径（可缺省——缺省不上送，内核走 run 内／登记面既有来源）。显式给出时须为 PromptFieldConfig/v1：顶层 document_type／document_zh／template（含 {extraction_info} 占位符）／training_excluded_fields（不排除写 []）／fields[]，fields 每项须含 field_id／zh／definition／group；group 键声明语义分组（按分组逐组各生成一条）。传入其他形态会得到一次性全量缺失清单与最小合法骨架。"
+    },
+    "train_all": {
+      "type": "boolean",
+      "description": "全部样本入训（后置全量置 train 分区；缺省不开。与 assignment_source 互斥——二选一，同时给会被内核拒绝）"
+    },
+    "assignment_source": {
+      "type": "string",
+      "description": "外部划分清单目录绝对路径（含 train.txt 与 test.txt 两份页名清单——高级用法，仅显式给定才生效；与 train_all 互斥）"
+    },
+    "reuse_experiment_setup": {
+      "type": "boolean",
+      "description": "复用 run 内已有用户确认态实验配置、跳过实验门重生成（配置不在场时内核拒绝；缺省不开）"
+    },
+    "token_provider": {
+      "type": "string",
+      "description": "token 真算门禁 provider 脚本路径（CPU-only；传入即对变体行真算 token，超实验门上限拒绝落账）。显式通道——预检之外需要真算门禁时给；walkthrough 演示链可经内核豁免通道跳过（本参数与豁免互斥，内核裁决）"
+    },
+    "retry_coordinate_pending": {
+      "type": "boolean",
+      "description": "坐标换算待处理清单重试（训练准备段只重试 pending 清单里的图，成功自动并入 transforms.jsonl 并从清单移除，不重跑全批；清单缺席即无事可做）。缺省不开"
+    },
+    "training_overrides": {
+      "type": "object",
+      "description": "训练参数覆盖（仅 training_prep 段消费，其它段忽略并记 note）：九键白名单 per_device_train_batch_size／gradient_accumulation_steps／nproc_per_node／num_train_epochs／learning_rate／lora_rank／lora_alpha／deepspeed／warmup_ratio——像素对（image_min_pixels/image_max_pixels）与 TokenBudget 三键（max_total_tokens/cutoff_len/max_model_len）不得出现（分别走 experiment_setup 段预算三参与 token 预算链路，混入即卡前拒绝）；卡位 visible_devices 走 deploy/launch 亦不收。未显式给时读 run 目录 webui/config-snapshot.json 确认快照构造（方案确认值通路——快照是训练参数唯一出口，本桥不做任何代写）；accum 缺而 bs×nproc 在场时按 global_batch=256 派生（除不尽停点）；bs 缺按内核缺省（cutoff<10000→2）、deepspeed 缺按 ds_z3_offload——逐键来源 user_confirmed/config_snapshot/derived/convention 在审批卡与返回体呈现（convention 态只呈现，缺省单源在内核）。注入通路（E5·H1 D139）：终值随本段命令 argv 直接下传内核生成器（--training-overrides）——被采纳键内核落账 param_sources user_confirmed(ref=stage:training_overrides)；本段命令完成后无需任何后续注入步骤",
+      "additionalProperties": true
+    },
+    "oversample": {
+      "type": "object",
+      "description": "按单据类型的倍率（可选，缺省全 1；如 {\"pl\":1,\"swb\":2}）：装配合并之后，在该类的训练数据上按倍率重复行（行内容逐字不动），并写倍率账。倍率须为 ≥1 的整数；键集须与任务里的单据槽位类型一致（缺键、多键都拒）。只在 training_prep 段且本次实际装配时生效——带了 doc_type 的那一次是给这一类做准备、不装配，倍率不生效（回执会说明）；其它段忽略",
+      "additionalProperties": true
+    },
+    "seed": {
+      "type": "integer",
+      "description": "随机种子（可选；记入倍率账，缺省 0）。只在 training_prep 段且本次实际装配时生效，其它情况忽略"
+    },
+    "proposal": {
+      "type": "string",
+      "description": "迭代建议全文（可选；只在 iteration_proposal 段消费）：按技能说明结合指标摘要与坏例报告写好的建议文本，带上它调本段才会上建议卡与落盘；其它段忽略"
+    },
+    "eval_config": {
+      "type": "string",
+      "description": "评估服务配置文件路径（EvalServiceConfig/v1 JSON，可选；只在 checkpoint_eval 段消费）：按技能说明写好配置（port/TP/显存/mm 像素对/adapters 挂载表等必填项）后带上路径调本段，没带时回执说明要写什么；其它段忽略"
+    },
+    "env_profile": {
+      "type": "string",
+      "description": "环境档案名（可选；只在 checkpoint_eval 段消费）：评估环境配置层——端口/连接机器事实的数据源，缺省按实例档案目录派生；其它段忽略"
+    }
+  },
+  "required": [
+    "stage",
+    "run_id"
+  ]
+}
