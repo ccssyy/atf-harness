@@ -1559,8 +1559,8 @@ const runChannel = async (): Promise<number> => {
       }
     }
 
-    // 技能目录跟着预设走：训练预设挂了技能插件，模型从那里读内核每一步的指引——要求内核技能包
-    // 都在目录里；全自动预设按声明去掉了技能面，只如实记录看到多少。不挂预设的会话没有技能目录。
+    // 技能目录跟着预设走：两个训练预设都挂了技能插件（撤两行后同开启形态），模型从那里读内核
+    // 每一步的指引——要求内核技能包都在目录里。不挂预设的会话没有技能目录。
     const recordSkillsInFace = (preset: PresetId, snapshot: Array<{ type: string; data?: unknown }>): void => {
       if (!args.skills) return;
       const catalog = skillCatalogOf(snapshot);
@@ -1569,8 +1569,8 @@ const runChannel = async (): Promise<number> => {
         record("模型看得到内核技能包（训练预设的技能目录）", state.skillsLinked.length > 0 && missing.length === 0,
           `技能目录 ${catalog.length} 条；内核技能包 ${state.skillsLinked.length} 个${missing.length > 0 ? `；不在目录里=[${missing.join("、")}]` : "，都在"}`);
       } else {
-        record("技能目录（全自动预设不挂技能面，只记录）", true,
-          `技能目录 ${catalog.length} 条；内核技能包在目录里 ${state.skillsLinked.length - missing.length} 个`);
+        record("模型看得到内核技能包（全自动预设——撤两行后与训练预设同形态）", state.skillsLinked.length > 0 && missing.length === 0,
+          `技能目录 ${catalog.length} 条；内核技能包 ${state.skillsLinked.length} 个${missing.length > 0 ? `；不在目录里=[${missing.join("、")}]` : "，都在"}`);
       }
     };
 

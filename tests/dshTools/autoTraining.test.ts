@@ -2,7 +2,7 @@
  * 训练自动驾驶测试锚（owner 2026-10-26 两轴裁定后的回归面）。
  *
  * 段1 预设面：权限轴回三档（auto_training 权限档退役）；Agent 预设 atf-training 在模板声明，
- *   其与 standard 的工具集差异（vendor 技能面关闭）与九段流程约束全在配置里；免审工具清单
+ *   其与 standard 的工具集差异（技能面 B17 原生化开启形态）与九段流程约束全在配置里；免审工具清单
  *   由 atf-tools config.approvalPolicy 显式列举（零前缀匹配、零治理点）。
  * 段2 两轴判据：预设 + 权限档**同时**齐备才算自动驾驶（任一缺席 fail-closed）；确认链路
  *   免阻塞落快照＋通报写入＋agent 推荐护栏；人工档 recommend 不消费＋审批链零变化。
@@ -11,7 +11,7 @@
  * 段4 OOM 自动降档重发：批参解析/补丁纯函数＋编排护栏（通报前置·每 run 一次·bs1 不重发·
  *   端口占用停手·DRY_RUN 不过不重发）。
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -39,6 +39,10 @@ const presetPatch = (): string =>
   );
 
 const repoRoot = join(import.meta.dirname, "..", "..");
+
+/** 预设文本里两个条目 id 之间的插件块（块内形态断言用——disabled 混进块内即被抓住）。 */
+const pluginBlockOf = (text: string, id: string, nextId: string): string =>
+  text.slice(text.indexOf(`- id: ${id}`), text.indexOf(`- id: ${nextId}`));
 
 const tempRoots: string[] = [];
 const tempRoot = (prefix: string): string => {
@@ -162,9 +166,47 @@ const template = readFileSync(join(repoRoot, "deploy", "profiles", "web", "cordi
       expect(bundle).toContain(stage);
     }
     expect(bundle).toContain("训练链固定十七段");
-    // 工具集差异：vendor 技能面关（atf_skill_read 单源）
-    expect(bundle).toMatch(/- id: skill-filesystem\n\s+name: '@deepseek-ai\/dsh-skill-filesystem'/);
+    // 工具集差异：技能面开启形态在场（B17 原生化——vendor skill-filesystem 带 watch: true、
+    // tool-skill 启用；atf_skill_read 已退役）；disabled 关闭形态不得回归（插件块内零 disabled）
+    expect(bundle).toMatch(/- id: skill-filesystem\n\s+name: '@deepseek-ai\/dsh-skill-filesystem'\n\s+config:\n\s+watch: true/);
     expect(bundle).toMatch(/- id: tool-skill\n\s+name: '@deepseek-ai\/dsh-tool-skill'/);
+    expect(pluginBlockOf(bundle, "skill-filesystem", "tool-skill")).not.toContain("disabled: true");
+    expect(pluginBlockOf(bundle, "tool-skill", "tool-goal")).not.toContain("disabled: true");
+  });
+  it("Agent 预设 atf-unattended 技能面同开启形态：全自动档撤两行 disabled（与 atf-training 同形态）", () => {
+    const unattended = readFileSync(
+      join(import.meta.url.replace("file://", ""), "..", "..", "..", "packages", "extensions", "atf-ui", "presets", "atf-unattended.patch.yml"),
+      "utf8",
+    );
+    expect(unattended).toMatch(/- id: skill-filesystem\n\s+name: '@deepseek-ai\/dsh-skill-filesystem'\n\s+config:\n\s+watch: true/);
+    expect(unattended).toMatch(/- id: tool-skill\n\s+name: '@deepseek-ai\/dsh-tool-skill'/);
+    // 旧关闭形态不得回归：把 disabled: true 加回任一插件即红（对抗用例）
+    expect(pluginBlockOf(unattended, "skill-filesystem", "tool-skill")).not.toContain("disabled: true");
+    expect(pluginBlockOf(unattended, "tool-skill", "tool-goal")).not.toContain("disabled: true");
+  });
+  it("全自动预设装配后技能目录无非 atf- 前缀条目（引导面纯度——混入非 atf- 目录即红）", () => {
+    const kernelSkillsDir = join(process.env["ATF_KERNEL_SOURCE"] ?? join(repoRoot, "..", "AgenticTrainingFlow"), "skills");
+    if (!existsSync(kernelSkillsDir)) throw new Error("内核技能目录解析不到——本测试要求 ATF_KERNEL_SOURCE 指向内核仓");
+    // 装配口径＝试跑环境同款：内核 skills/ 下带 SKILL.md 的目录链进 <HOME>/.agents/skills，
+    // 宿主从那里把技能目录报给模型——条目名即技能目录名（channel skillCatalogOf 同口径）。
+    const linkInto = (home: string): void => {
+      const target = join(home, ".agents", "skills");
+      mkdirSync(target, { recursive: true });
+      for (const entry of readdirSync(kernelSkillsDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !existsSync(join(kernelSkillsDir, entry.name, "SKILL.md"))) continue;
+        symlinkSync(join(kernelSkillsDir, entry.name), join(target, entry.name), "dir");
+      }
+    };
+    const impureOf = (home: string): string[] =>
+      readdirSync(join(home, ".agents", "skills")).sort().filter((name) => !/^atf-/.test(name));
+    const home = tempRoot("atf-skill-purity-");
+    linkInto(home);
+    const clean = impureOf(home);
+    expect(clean, `装配后技能目录混入非 atf- 前缀条目：${clean.join("、")}`).toEqual([]);
+    // 红路径自证：同一条纯度判据跑在混入非 atf- 技能的装配上必须点名违例
+    mkdirSync(join(home, ".agents", "skills", "evil-guide"), { recursive: true });
+    writeFileSync(join(home, ".agents", "skills", "evil-guide", "SKILL.md"), "# 非 ATF 技能（对抗注入）\n");
+    expect(impureOf(home)).toEqual(["evil-guide"]);
   });
   it("免审清单在 atf-tools config.approvalPolicy：显式工具名、零 atf_ 前缀、零治理点", () => {
     const block = template.slice(template.indexOf("approvalPolicy:"), template.indexOf("# —— M3 品牌定稿"));

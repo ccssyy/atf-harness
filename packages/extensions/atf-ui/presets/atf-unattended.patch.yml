@@ -1,12 +1,12 @@
 # 系统预设 atf-unattended——bundle 层声明（与 standard/ptc/minimal/cordis 同级）。
 # 必须走 `- insert:`：profile 的 cordis.patch.yml 只按 id 覆盖已有行，新增预设不会被加载。
 # 与 standard 的差异全部落在配置里（禁 TS 分支）：① persona 追加十七段流程约束；
-# ② 工具集去掉 vendor 技能面（skill-filesystem／tool-skill）。免审资格的工具清单
+# ② 工具集技能面与 atf-training 同开启形态（skill-filesystem／tool-skill）。免审资格的工具清单
 # 一律由 atf-tools config.approvalPolicy 声明，此处不重复列举工具名。
 - insert:
 # —— Agent 预设 atf-training（owner 2026-10-26 裁定：训练形态＝预设轴，不是权限档）——
 # 与 standard 的差异**全部落在配置里**（禁 TS 分支）：① persona 追加十七段流程约束；
-# ② 工具集去掉 vendor 技能面（skill-filesystem／tool-skill）。免审资格的工具清单一律
+# ② 工具集技能面与 atf-training 同开启形态（skill-filesystem／tool-skill）。免审资格的工具清单一律
 # 由文件顶部 atf-tools config.approvalPolicy 声明，此处不重复列举工具名。
     - id: preset-atf-unattended
       name: '@deepseek-ai/dsh-agent-preset'
@@ -76,14 +76,15 @@
               sampleOverCapGlobResults: false
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
-      # 工具集差异（配置声明，禁 TS 分支）：训练链读技能只走 atf_skill_read（桥接契约面，
-      # 带内核技能包版本）；vendor 技能目录会引入非 ATF 技能，属错误引导面——本预设关闭。
+      # 技能面：B17 原生化后与 atf-training 同开启形态——vendor skill-filesystem 挂载（watch
+      # 自动发现）＋ tool-skill 启用；引导面闸在部署期只链内核 atf-* 技能（带 SKILL.md 的目录），
+      # 非 ATF 技能进不来（纯度由 autoTraining 的装配用例守）。
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
-            disabled: true
+            config:
+              watch: true
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
-            disabled: true
       # 批㊶-I 段 B：goal 产品收敛——自主多轮循环是能力面开关，须显式开启。
       # 三行齐关（模型工具＋人类命令＋host 续轮引擎）才彻底；重开＝模板按实例
       # 显式开启三行＋收敛 maxGoalRounds（vendor 自报 blocked ≥3 轮机制照用）。
