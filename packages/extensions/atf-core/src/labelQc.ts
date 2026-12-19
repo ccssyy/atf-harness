@@ -8,7 +8,7 @@
  * 单源纪律：报告/裁决产物的权威＝内核登记面；`report_digest` 以 inspect 返回值为单源
  * （本模块只在卡面一致性校验用）；九项 disposition 闭集与检查类组合表是**呈现层镜像**
  * （权威在内核 label_qc.py，漂移由内核 invalid_params fail-closed 拦截如实暴露——同
- * approvalCopy.CLUSTER_PARAM_LABELS 的呈现层引用口径）。未决项绝不默认处置：合成 params
+ * 呈现层镜像的引用口径）。未决项绝不默认处置：合成 params
  * 只含显式确认项（分批 partial 由内核 §13.14 支持同一 report_digest 增量提交）。
  * 裁定 B：Q2 判断＝整图理解——卡片只展示 `image_workspace_ref`（仅 workspace 内来源给值），
  * harness 不做裁切、不代做 multimodal 判定（judgement basis=user＝人裁决）。

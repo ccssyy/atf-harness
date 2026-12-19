@@ -1,6 +1,6 @@
 /**
- * 桥接工具面（6 个契约工具：workspace_status / admit_data / label_qc_inspect /
- * scratch_exec / skill_read / gate）——逻辑零重写：直接复用手搓执行径
+ * 桥接工具面（3 个契约工具：workspace_status / label_qc_resolve / fact_scan——
+ * 2026-12-19 旧流程工具退役后留 3）——逻辑零重写：直接复用手搓执行径
  * toAtfAgentTool（src/agent/atfAgentTools.ts：参数校验 → 桥接 request → canonical
  * 校验 → 结构化 rejected 回填），本层只做 DSH defineTool 包装＋DSH 审批 seam 前置。
  */
@@ -29,8 +29,6 @@ import { APPROVAL_SEMANTICS_BY_TOOL } from "@atf/dsh-atf-core";
 import { permissionTierOf } from "./permissionTier.js";
 import { appendExemptionRecord } from "./approvalExempt.js";
 import { isTrainingAutopilot } from "./trainingPreset.js";
-import { appendSegmentFact } from "@atf/dsh-atf-core";
-import { appendBinding } from "@atf/dsh-atf-core";
 import { resolveRunDir, sessionWorkspaceSlug } from "@atf/dsh-atf-core";
 import { resolvePipelineRunDir } from "./pipelineFace.js";
 import { SCOPE_UNRESOLVED_NOTE, resolveSessionWorkspace, sessionCwdOfExec } from "./scopeFace.js";
@@ -112,26 +110,12 @@ export const resolveCardGroupSummary = (ds: Array<Record<string, unknown>>): str
 };
 export const MODEL_TOOL_NAMES: readonly string[] = [
   "atf_workspace_status",
-  "atf_admit_data",
-  "atf_label_qc_inspect",
-  // F14（2026-10-28）：裁决入口必须与 inspect 同面开放——只给 inspect 等于"看得到冲突、
-  // 提交不了裁决"，agent 只能把任务当新的重开，于是同实验下不断新增 run 目录（现场
-  // run-awb-01/03/04）。内核方法 atf_label_qc.resolve 早已就绪（tools.py 的
-  // registry.register 登记位），harness 定义与审批文案也在
-  // （toolDefinition.ts:394、approvalCopy.ts:93），缺的只是这张名单。
   "atf_label_qc_resolve",
-  "atf_gate",
   // 目录结构 v1 工具链（设计基线 D4/D5/D6）：工作区治理两件对 DSH 面开放——七件→九件。
   // 同为本地治理径（WORKSPACE_TOOL_HANDLERS），确定性文件操作单源 workspaceRegistry.ts；
   // 注册表写入语义（备份/原子落盘/实例重启生效）随工具回执如实携带。
   "atf_create_experiment",
-  // G5 阶段 2（D6 基线并集=9 模型面+5 本地治理面）：其余四件模型面工具经 MCP
-  // tools/list 进装配——此前仅在 webui/pi 线可达，MCP 化后与内核 15 方法模型面
-  // 完全对齐（fact_scan/data_admission_request/preparation_propose/style_cluster_execute）。
   "atf_fact_scan",
-  "atf_data_admission_request",
-  "atf_preparation_propose",
-  "atf_style_cluster_execute",
 ];
 
 /** 定义查找单源：桥接契约面（TOOL_DEFINITIONS）＋工作区治理分册（WORKSPACE_TOOL_DEFINITIONS，
@@ -337,17 +321,11 @@ export const localHostFor = (localRoots: { runsRoot: string; kernelDir: string; 
   };
 };
 
-/** G5 MCP 工厂装配面门控（阶段 1：atf_workspace_status 先行验证；阶段 2 扩至 9 件）。
+/** G5 MCP 工厂装配面门控（2026-12-19 旧流程工具退役后余 3 件）。
  *  导出给两份参数表的守卫（tests/guards/bridgeToolSchemaParity.test.ts）用——名单不另抄一份。 */
 export const MCP_FACTORY_NAMES: ReadonlySet<string> = new Set([
   "atf_workspace_status",
   "atf_fact_scan",
-  "atf_gate",
-  "atf_admit_data",
-  "atf_data_admission_request",
-  "atf_preparation_propose",
-  "atf_style_cluster_execute",
-  "atf_label_qc_inspect",
   "atf_label_qc_resolve",
 ]);
 
@@ -473,8 +451,7 @@ export const buildMcpTools = async (
         parameters: translateParameters(definition.parameters),
         output: {
           // 声明面（保守——候裁默认动作：族并集共有键）：本位一位多工具（MODEL_TOOL_NAMES
-          // 十件：workspace_status/admit_data/label_qc_inspect/label_qc_resolve/scratch_exec/
-          // skill_read/gate/create_experiment/rebind_workspace），各工具成功
+          // 四件：workspace_status/label_qc_resolve/create_experiment/fact_scan），各工具成功
           // details 形态由内核 canonical 各自定义（run_id/admitted_count/counts/scope_ref 等）
           // ——单工具特有键不入声明。跨全族稳定的顶层键＝包装层守卫早退与桥接执行径
           // rejected 面的并集：resolve 缺参 {error,tool,missing,how_to_fix}；确认卡暂停两态
@@ -768,7 +745,6 @@ const userDecisionConfirmCardOf = async (
               }
             }
           }
-          // 批㊶-M M-3 段事实轨：桥接面工具成功即登记（register/label_qc——run 归属取参数）
           const details = result.details as Record<string, unknown> | undefined;
           // D81-B（指令 §二.4）：状态面附加当前会话归属工作区身份（atf_workspace_status 显示
           // 当前 workspace_id）。附加在内核返回体之上（canonical root strict:false 放行附加
@@ -781,115 +757,6 @@ const userDecisionConfirmCardOf = async (
               details["workspace_path"] = sessionScope.root;
             } else {
               details["workspace_scope_note"] = SCOPE_UNRESOLVED_NOTE;
-            }
-          }
-          // D318 挂卡（1117-2 死锁实锚）：inspect 回执 pending>0 时把待裁决项直接以
-          // 确认卡呈现（用户逐项点选→写 dataset_dir 侧凭据账本→同 run 重跑 label_qc
-          // 段放行）——确认卡与 resolve 调用解耦（此前卡只在 resolve 调用时弹出：模型
-          // 调用生成塌缩=卡不存在=用户无处确认=死锁；内核凭据读取的 dataset_dir 侧
-          // fallback 与本写入配对）。幂等：已确认项不重复问。
-          if (definition.name === "atf_label_qc_inspect" && details !== undefined && details !== null && typeof details === "object" && !("error" in details)) {
-            try {
-              const countsObj = details["counts"] as { pending?: number } | undefined;
-              const pendingCount = Number(countsObj?.pending ?? 0);
-              const scopeForCard = resolveSessionWorkspace(sessionCwdOfExec(exec));
-              const reportRef = String(details["report_ref"] ?? "");
-              if (pendingCount > 0 && scopeForCard !== null && reportRef !== "") {
-                const reportPath = join(scopeForCard.root, reportRef);
-                const report = JSON.parse(readFileSync(reportPath, "utf-8")) as { items?: Array<Record<string, unknown>> };
-                const pendingItems = (report["items"] ?? []).filter((i) => String(i["status"] ?? "") === "pending");
-                if (pendingItems.length > 0) {
-                  const datasetDirRel = reportRef.split("/").slice(0, 2).join("/");
-                  const credDir = join(scopeForCard.root, datasetDirRel, "runtime", "webui");
-                  const credPath = join(credDir, "label-qc-decisions.json");
-                  let confirmedIds = new Set<string>();
-                  try {
-                    const existing = JSON.parse(readFileSync(credPath, "utf-8")) as { decisions?: Array<{ item_id?: string }> };
-                    for (const d of existing.decisions ?? []) confirmedIds.add(String(d.item_id ?? ""));
-                  } catch { /* 账本缺席=全 pending 待问 */ }
-                  const open = pendingItems.filter((i) => !confirmedIds.has(String(i["item_id"] ?? "")));
-                  if (open.length > 0) {
-                    const svcCard = ctx.get("userQuestions") as { ask?: (payload: unknown) => Promise<{ answers: Array<{ selected?: string[]; custom?: string }> }> } | undefined;
-                    if (svcCard !== undefined && typeof svcCard.ask === "function") {
-                      const zhOf = (i: Record<string, unknown>): string => {
-                        const sa = (i["suggested_action"] ?? {}) as Record<string, unknown>;
-                        return String(sa["review_hint"] ?? "") !== "" ? String(sa["review_hint"])
-                          : String(i["value_summary"] ?? "") !== "" ? `现值「${String(i["value_summary"])}」` : String(i["human_label"] ?? i["check_class"] ?? i["item_id"]);
-                      };
-                      const rows = open.map((i, idx) => {
-                        const itemCell = `${String(i["item_id"] ?? "?")}——${String(i["human_label"] ?? i["check_class"] ?? "")}`;
-                        return `| ${idx + 1} | ${itemCell} | ${zhOf(i)} |`;
-                      }).join("\n");
-                      const answers = await svcCard.ask({
-                        questions: [{
-                          id: `label-qc-pending-card-${String(Date.now())}`,
-                          question: `标注体检待确认（共 ${open.length} 项）——确认后落账并放行重跑`,
-                          header: "标注体检裁决确认",
-                          detail: [
-                            `| # | 待裁决项 | agent 看图结论/建议 |`,
-                            `|---|---|---|`,
-                            rows,
-                            "",
-                            "确认=逐项按上表建议处置提交并留账（decided_by=user_confirmed）；暂停则在对话里说明想怎么改。",
-                          ].join("\n"),
-                          options: [
-                            { label: "确认按建议处置", description: `逐项按上表 agent 建议提交并留账（${open.length} 项）` },
-                            { label: "暂停，我要调整", description: "不提交；在对话里说明调整意见" },
-                          ],
-                          multiSelect: false,
-                        }],
-                      });
-                      const picked = answers.answers[0]?.selected?.[0] ?? "";
-                      if (picked.startsWith("确认")) {
-                        // P-修9：条目构造单源 labelQcCardEntryOf——建议不带处置码的项落
-                        // reject（不是 modify＋缺省 no_action），条目补 judgements（basis=user）。
-                        const confirmed = open.map((i) => labelQcCardEntryOf(i));
-                        mkdirSync(credDir, { recursive: true });
-                        let merged: Array<Record<string, unknown>> = confirmed;
-                        try {
-                          const existing = JSON.parse(readFileSync(credPath, "utf-8")) as { decisions?: Array<Record<string, unknown>> };
-                          merged = [...(existing.decisions ?? []), ...confirmed];
-                        } catch { /* 首写 */ }
-                        writeFileSync(credPath, `${JSON.stringify({
-                          schema_version: "LabelQcUserDecisions/v1", decided_by: "user_confirmed",
-                          decided_at: new Date().toISOString(),
-                          // P-修9：补顶层 report_digest（取体检回执 details 的）——与确认卡写的
-                          // 键集对齐，跨代重映射对挂卡凭据生效。
-                          report_digest: String(details["report_digest"] ?? ""),
-                          decisions: merged,
-                        }, null, 1)}\n`, "utf8");
-                        details["pending_card_note"] = `卡面已确认 ${confirmed.length} 项并落账（${datasetDirRel}/runtime/webui/label-qc-decisions.json，decided_by=user_confirmed）——同 run 重跑 label_qc 段即放行（有看图核查时重跑带 --visual-check）`;
-                      } else {
-                        details["pending_card_note"] = "卡面选择暂停——pending 维持；调整意见确认后可重跑本工具重新出卡";
-                      }
-                    }
-                  }
-                }
-              }
-            } catch (cause) {
-              // 挂卡失败不阻断 inspect 回执（回执与 resolve 指路完整在——agent 可走 resolve 通路或重试出卡）
-              if (details !== undefined && details !== null && typeof details === "object") {
-                details["pending_card_note"] = `挂卡未完成（${String(cause).slice(0, 120)}）——待裁决项仍在，可重跑本工具重新出卡或走 atf_label_qc_resolve 通路`;
-              }
-            }
-          }
-          if (details !== undefined && details !== null && typeof details === "object" && !("error" in details)) {
-            const segmentByTool: Record<string, string> = { atf_admit_data: "register", atf_label_qc_inspect: "label_qc" };
-            const segment = segmentByTool[definition.name];
-            const runIdForFact = typeof args["run_id"] === "string" && args["run_id"] !== "" ? args["run_id"] : "default";
-            if (segment !== undefined && localRoots !== undefined) {
-              // 段事实/绑定落实际 run 目录（多形态解析单源——dir 已由 scratch 建立或存量平铺；
-              // canonical 档带注册工作区根，否则 v3 实验树内的 run 会落到 legacy 同名目录）
-              const factRunDir = resolveRunDir(localRoots.runsRoot, runIdForFact, {
-                workspace: sessionWorkspaceSlug(exec),
-                canonicalRoots: registeredWorkspaceRoots(),
-              });
-              appendSegmentFact(factRunDir, segment, definition.name);
-              // 批㊶-N N-5：会话绑定（桥接面——run_id 显式给出时才绑定；default 归属不明不绑）
-              const sessionIdBridge = sessionIdOfExec(exec);
-              if (sessionIdBridge !== undefined && runIdForFact !== "default") {
-                appendBinding(factRunDir, sessionIdBridge);
-              }
             }
           }
           return asToolValue(result.details);

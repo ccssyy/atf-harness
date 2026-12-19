@@ -15,6 +15,8 @@ import { MODEL_TOOL_NAMES } from "../../packages/extensions/atf-tools/src/mcpToo
  * 本地治理 5 件（不经内核）。切换后 MCP 注册名必须逐字复现 mcpModelTools。
  * 2026-11-29：训练编排执行点（atf_launch_execute）退役，localWorkspaceTools 去掉它（原因见基线
  * 文件的 _retired）；atf_joint_train 同批退役、本就不在这份基线里。
+ * 2026-12-19：旧流程工具退役（6 件退出产品装配面），mcpModelTools 收窄到留 3 件
+ * （resolve/fact_scan/workspace_status）；内核 15 方法不动。
  *
  * 内核 15 方法名（KERNEL_METHODS）作为期望常量写在测试里——这是断言数据
  * （对照 G1 内核 session/tools.py registry 逐字清单），不是产品 schema 复制。
@@ -68,15 +70,13 @@ describe("G5 D6 工具名基线机检", () => {
     expect(MODEL_TOOL_NAMES.filter((n) => workspaceNames.has(n))).toEqual(baseline.localWorkspaceTools);
   });
 
-  it("基线 9 件经 rpcMethodFor 映射 = 内核 15 方法的模型面子集（逐字）", () => {
+  it("留 3 件经 rpcMethodFor 映射各自命中内核 15 方法（逐字）", () => {
     const mapped = baseline.mcpModelTools.map(rpcMethodFor);
+    expect([...mapped].sort()).toEqual(["atf_fact_scan", "atf_label_qc.resolve", "atf_workspace_status"]);
     for (const method of mapped) {
       expect(KERNEL_METHODS).toContain(method);
       expect(INTERNAL_METHODS.has(method)).toBe(false);
     }
-    // 反向闭包：模型面方法 = 15 - 内部 6，映射必须恰覆盖
-    const modelSide = KERNEL_METHODS.filter((m) => !INTERNAL_METHODS.has(m));
-    expect([...mapped].sort()).toEqual([...modelSide].sort());
   });
 
   it("映射表仅含点号方法且目标都在内核 15 方法内（防漂移）", () => {

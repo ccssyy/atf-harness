@@ -16,25 +16,17 @@ const defOf = (name: string): Parameters<typeof requiresUserConfirmationOf>[0] =
 
 describe("D170v2 §4.1 确认卡语义分类表（ADR-0022 退役后）", () => {
   it("只读面直通", () => {
-    for (const name of ["atf_workspace_status", "atf_label_qc_inspect"]) {
+    for (const name of ["atf_workspace_status"]) {
       expect(requiresUserConfirmationOf(defOf(name), {})).toBe(false);
     }
   });
 
   it("链内推进直通（原档位审批轴退役——直通留痕由 mcpToolFace 分支承载）", () => {
-    expect(requiresUserConfirmationOf(defOf("atf_admit_data"), {})).toBe(false);
     expect(requiresUserConfirmationOf(defOf("atf_pipeline_stage"), { stage: "register" })).toBe(false);
     expect(requiresUserConfirmationOf(defOf("atf_create_experiment"), {})).toBe(false);
   });
 
   it("user_decision 任何档位走确认卡（D243 防回潮）", () => {
     expect(requiresUserConfirmationOf(defOf("atf_label_qc_resolve"), {})).toBe(true);
-  });
-
-  it("atf_gate 参数面分派：query/advance 均直通（ADR-0022）", () => {
-    const def = defOf("atf_gate");
-    expect(requiresUserConfirmationOf(def, { action: "query" })).toBe(false);
-    expect(requiresUserConfirmationOf(def, { action: "advance" })).toBe(false);
-    expect(requiresUserConfirmationOf(def, {})).toBe(false);
   });
 });

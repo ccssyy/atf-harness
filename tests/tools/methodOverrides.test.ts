@@ -16,14 +16,6 @@ const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 
 /** 过闸入参表（全量注册面逐名可过 checkSchema；甲线审批面由桩账本放行）。 */
 const DRIVE_PARAMS: Record<string, unknown> = {
-  atf_admit_data: {},
-  atf_data_admission_request: { dataset_id: "ds-guard" },
-  atf_preparation_propose: { dataset_id: "ds-guard" },
-  atf_style_cluster_execute: {
-    dataset_id: "ds-guard",
-    cluster_params: { algorithm_version: "v1", granularity: "page", metric: "layout", linkage: "ward", threshold: "auto", min_cluster_size: "2" },
-  },
-  atf_label_qc_inspect: { dataset_id: "ds-guard" },
   atf_label_qc_resolve: {
     dataset_id: "ds-guard",
     actor: "guard",
@@ -33,7 +25,6 @@ const DRIVE_PARAMS: Record<string, unknown> = {
     run_id: "run-guard",
     workspace_path: "/tmp/ws-guard",
   },
-  atf_gate: { gate: "G2", action: "query" },
   atf_fact_scan: {},
   atf_workspace_status: {},
 };
@@ -41,12 +32,8 @@ const DRIVE_PARAMS: Record<string, unknown> = {
 const SCOPE_REF = { project_id: "proj-guard", scope_type: "run", scope_id: "run-guard", scope_mode: "headless" } as const;
 
 describe("镜像面① 单源真值（TOOL_METHOD_OVERRIDES／rpcMethodFor）", () => {
-  it("表内容恰为五对点号方法；全部键 ∈ 注册表；表外注册名（含丙线本地治理面）恒等折叠", () => {
+  it("表内容恰为一对点号方法；全部键 ∈ 注册表；表外注册名（含丙线本地治理面）恒等折叠", () => {
     expect({ ...TOOL_METHOD_OVERRIDES }).toEqual({
-      atf_data_admission_request: "atf_data_admission.request",
-      atf_preparation_propose: "atf_preparation.propose",
-      atf_style_cluster_execute: "atf_style_cluster.execute",
-      atf_label_qc_inspect: "atf_label_qc.inspect",
       atf_label_qc_resolve: "atf_label_qc.resolve",
     });
     const names = ToolRegistry.createDefault().names();

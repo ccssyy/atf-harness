@@ -92,25 +92,17 @@ const collect = async (): Promise<void> => {
 };
 
 describeIfKernel(`B-基3／B-基4 桥接类工具两份参数表对账 ${where}`, () => {
-  it("B-基3 直接比：九个工具逐节点，模型照内核表填的任何输入 harness 不得拒", async () => {
+  it("B-基3 直接比：三个工具逐节点，模型照内核表填的任何输入 harness 不得拒", async () => {
     await collect();
-    expect(toolNames).toHaveLength(9);
+    expect(toolNames).toHaveLength(3);
     const report = bridgeToolSchemaViolations(harnessParameters, kernelSchemasOf(), toolNames);
     expect(report.violations, `\n${report.violations.join("\n")}`).toEqual([]);
   });
 
-  it("B-基3／B-拓1 反方向的差异只有版式聚类六个参数的单值枚举（登记不动，多出来的要处置）", async () => {
+  it("B-基3／B-拓1 反方向差异：旧流程工具退役后无未处置差异（notes 空集）", async () => {
     await collect();
     const report = bridgeToolSchemaViolations(harnessParameters, kernelSchemasOf(), toolNames);
-    const prefix = "atf_style_cluster_execute.cluster_params.";
-    expect(report.notes).toEqual([
-      `${prefix}algorithm_version：内核表枚举 "bbox_layout_v1"，harness 未限制`,
-      `${prefix}granularity：内核表枚举 "page"，harness 未限制`,
-      `${prefix}metric：内核表枚举 "cosine"，harness 未限制`,
-      `${prefix}linkage：内核表枚举 "average"，harness 未限制`,
-      `${prefix}threshold：内核表枚举 "auto_candidates"，harness 未限制`,
-      `${prefix}min_cluster_size：内核表枚举 "1"，harness 未限制`,
-    ]);
+    expect(report.notes).toEqual([]);
   });
 
   it("B-基3／B-修3 经装配后再比：工具对象对外的 parameters（模型实际拿到的那份）同样对得上", async () => {
@@ -129,23 +121,23 @@ describeIfKernel(`B-基3／B-基4 桥接类工具两份参数表对账 ${where}`
     expect(violations.some((line) => line.includes(`${RESOLVE_TOOL}：harness 必填 "run_id"`))).toBe(true);
   });
 
-  it("B-基4 阴性对照②：harness 表给闸门工具多要一个内核表没有的键 → 红并写明 harness 必填", async () => {
+  it("B-基4 阴性对照②：harness 表给事实扫描工具多要一个内核表没有的键 → 红并写明 harness 必填", async () => {
     await collect();
     const harness = cloneHarness();
-    const gate = harness["atf_gate"]!;
-    gate["required"] = [...(gate["required"] as string[]), "extra_key"];
-    (gate["properties"] as Record<string, unknown>)["extra_key"] = { type: "string" };
+    const factScan = harness["atf_fact_scan"]!;
+    factScan["required"] = [...(factScan["required"] as string[]), "extra_key"];
+    (factScan["properties"] as Record<string, unknown>)["extra_key"] = { type: "string" };
     const { violations } = bridgeToolSchemaViolations(harness, kernelSchemasOf(), toolNames);
-    expect(violations.some((line) => line.includes('atf_gate：harness 必填 "extra_key"'))).toBe(true);
+    expect(violations.some((line) => line.includes('atf_fact_scan：harness 必填 "extra_key"'))).toBe(true);
   });
 
-  it("B-基4 阴性对照③：内核表给闸门工具新增一个 harness 表没有的键 → 红并写明内核多出", async () => {
+  it("B-基4 阴性对照③：内核表给事实扫描工具新增一个 harness 表没有的键 → 红并写明内核多出", async () => {
     await collect();
     const kernel = clone(kernelSchemasOf());
-    const gate = kernel["atf_gate"]!;
-    (gate["properties"] as Record<string, unknown>)["extra_kernel_key"] = { type: "string" };
+    const factScan = kernel["atf_fact_scan"]!;
+    (factScan["properties"] as Record<string, unknown>)["extra_kernel_key"] = { type: "string" };
     const { violations } = bridgeToolSchemaViolations(harnessParameters, kernel, toolNames);
-    expect(violations.some((line) => line.includes('atf_gate：内核表有 "extra_kernel_key"'))).toBe(true);
+    expect(violations.some((line) => line.includes('atf_fact_scan：内核表有 "extra_kernel_key"'))).toBe(true);
   });
 
   it("B-基4 阴性对照④：内核 tools/list 缺一个桥接方法 → 红（fail-closed，不静默跳过）", async () => {

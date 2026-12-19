@@ -14,9 +14,9 @@ import { labelQcResumeHintOf } from "../../packages/extensions/atf-tools/src/pip
 import { TOOL_DEFINITIONS } from "@atf/dsh-atf-core";
 
 describe("F14 裁决入口在 DSH 面可达", () => {
-  it("MODEL_TOOL_NAMES 同时含 inspect 与 resolve（只给 inspect＝只能看不能裁）", () => {
-    expect(MODEL_TOOL_NAMES).toContain("atf_label_qc_inspect");
+  it("MODEL_TOOL_NAMES 含 resolve（inspect 已随旧流程工具退役）", () => {
     expect(MODEL_TOOL_NAMES).toContain("atf_label_qc_resolve");
+    expect(MODEL_TOOL_NAMES).not.toContain("atf_label_qc_inspect");
   });
 
   it("resolve 的定义与参数面真实存在（不是只加了名单）", () => {

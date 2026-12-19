@@ -6,8 +6,8 @@
  * 同步器 scanRunDir——有记录的段直接 done，启发式文件锚降级为兜底（monitor.json
  * 输出形状不变，schema 零 bump）。
  *
- * 挂点核实结论（段↔工具，本批实装；D96 键名对齐内核段名后更新）：register←atf_admit_data；
- * label_qc←atf_label_qc_inspect；experiment_setup←atf_config_confirm；publish←atf_publish_confirm；
+ * 挂点归段不归工具（旧流程工具退役后行为无损）：register/label_qc 段事实由
+ * pipelineFace 按段写；experiment_setup←atf_config_confirm；publish←atf_publish_confirm；
  * training_prep←atf_pipeline_stage（内核段触发）；training←atf_run_training
  * （启动确认即记「训练已放行启动」事实（完成语义另由 D50 training/completion.json 承载——
  * status ok 时本轨幂等复核登记，status failed 不登记不伪装完成））；evaluate←atf_evaluate

@@ -111,9 +111,10 @@ describe("批㊶-I 部署模板（产品级单源——审批映射／goal 收�
     const policy = atfTools?.config?.approvalPolicy;
     expect(policy?.preset).toBe("atf-training");
     // 10-26 两轴 4 项 → D170v2 步3(11-01)链内可逆写面扩至 7 项（裁决/准入/门禁记录免审）
+    // → 2026-12-19 旧流程工具退役删准入/闸门两件，收窄至 5 项
     expect(policy?.chainTools).toEqual([
       "atf_pipeline_stage", "atf_config_confirm", "atf_training_preflight", "atf_records_query",
-      "atf_label_qc_resolve", "atf_admit_data", "atf_gate",
+      "atf_label_qc_resolve",
     ]);
     for (const governed of ["atf_run_training", "atf_publish_confirm", "atf_publish_model", "atf_scratch_exec", "atf_quantize_annotations"]) { // 2026-11-29：两个退役的训练启动入口自名单去掉
       expect(policy?.chainTools ?? []).not.toContain(governed);

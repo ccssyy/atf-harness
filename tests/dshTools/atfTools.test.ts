@@ -100,7 +100,8 @@ describe("atf-tools 注册面（11 工具清单＝指令要求）", () => {
     //   （atf_fact_scan/atf_data_admission_request/atf_preparation_propose/
     //    atf_style_cluster_execute 经 MCP tools/list 进 DSH 面）→ registered 15→19。
     // 2026-11-29：训练编排执行点（atf_launch_execute）退役，自 MODEL_TOOL_NAMES 去掉 → 16→15。
-    expect(registered).toHaveLength(15);
+    // 2026-12-19：旧流程工具退役（6 件退出定义与 MODEL_TOOL_NAMES）→ 15→9。
+    expect(registered).toHaveLength(9);
     await manager.close();
   });
 
@@ -137,35 +138,6 @@ describe("atf-tools 桥接面（真 mock 桥——契约忠实对端）", () => 
     expect(result).not.toHaveProperty("error");
     // mock 对端的 workspace_status 返回内含 scope_ref（契约 v2）——原样序列化给模型
     expect(JSON.stringify(result)).toContain("scope_ref");
-  }, 20_000);
-
-  it("atf_gate query：只读免审批直通桥接（requiresApprovalFor 谓词语义保留）", async () => {
-    const tools = await buildMcpTools(noApprovalCtx, manager, localRoots); // 无审批服务——query 仍应成功（免审批）
-    const result = (await findTool(tools, "atf_gate").execute({ gate: "G1（数据准入闸，命名分流）", action: "query" }, fakeExec)) as Record<string, unknown>;
-    expect(result).not.toHaveProperty("error");
-  }, 20_000);
-
-
-  it("atf_admit_data：chain_advance 直通触桥（审批面 rejected 不再拦截——ADR-0022）", async () => {
-    const tools = await buildMcpTools(approvalCtx("rejected"), manager, localRoots);
-    const result = (await findTool(tools, "atf_admit_data").execute({ source_root: "/tmp/a", split_root: "/tmp/b" }, fakeExec)) as Record<string, unknown>;
-    expect(result).not.toMatchObject({ error: "approval_denied" });
-    // 触桥实证：mock 对端业务校验结果（invalid_params）回流，而非审批拒绝
-    expect(JSON.stringify(result)).toContain("invalid_params");
-  }, 20_000);
-
-
-  it("atf_label_qc_inspect：审批 allowed-once → 触桥（契约参数面）", async () => {
-    const tools = await buildMcpTools(approvalCtx("allowed-once"), manager, localRoots);
-    const result = (await findTool(tools, "atf_label_qc_inspect").execute({ dataset_id: "ds-mock" }, fakeExec)) as Record<string, unknown>;
-    expect(JSON.stringify(result).length).toBeGreaterThan(0);
-  }, 20_000);
-
-  it("atf_gate advance：直通触桥（approval unavailable 不再 fail-closed——ADR-0022；对端业务拒绝结构化回流）", async () => {
-    const tools = await buildMcpTools(approvalCtx("unavailable"), manager, localRoots);
-    const result = (await findTool(tools, "atf_gate").execute({ gate: "G1（数据准入闸，命名分流）", action: "advance", evidence_refs: ["sha256:deadbeef"] }, fakeExec)) as Record<string, unknown>;
-    expect(result).not.toMatchObject({ error: "approval_denied" });
-    expect(JSON.stringify(result)).toContain("unknown_gate");
   }, 20_000);
 
   afterAll(async () => {

@@ -17,8 +17,7 @@ describe("D243 user_decision 确认卡兜底（ADR-0022 后）", () => {
   });
 
   it("对照:chain_advance 类恒直通（ADR-0022 拦截退役;直通留痕在消费点）", () => {
-    const admit = TOOL_DEFINITIONS.find((d) => d.name === "atf_admit_data");
-    expect(admit).toBeTruthy();
-    expect(requiresUserConfirmationOf(admit!, {})).toBe(false);
+    const pipelineStage = { name: "atf_pipeline_stage" } as Parameters<typeof requiresUserConfirmationOf>[0];
+    expect(requiresUserConfirmationOf(pipelineStage, {})).toBe(false);
   });
 });

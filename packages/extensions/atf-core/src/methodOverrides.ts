@@ -13,10 +13,6 @@
  *  K-Gap-2 接线批（2026-09-21）增两项（方法面 10→12）。
  *  R-3 接线批（2026-09-23）增两项（方法面 12→14，内核 §13.13/§13.14）。 */
 export const TOOL_METHOD_OVERRIDES: Readonly<Record<string, string>> = {
-  atf_data_admission_request: "atf_data_admission.request",
-  atf_preparation_propose: "atf_preparation.propose",
-  atf_style_cluster_execute: "atf_style_cluster.execute",
-  atf_label_qc_inspect: "atf_label_qc.inspect",
   atf_label_qc_resolve: "atf_label_qc.resolve",
 };
 

@@ -248,6 +248,7 @@ describe("投影面护栏：MODEL_TOOL_NAMES ⊆ 契约定义单源（G5 后=TOO
     // preparation_propose/style_cluster_execute 四件经 MCP tools/list 进 DSH 面）
     // 2026-11-29：训练编排执行点（atf_launch_execute）退役——模型面上能启动训练的只剩
     // atf_run_training，桥接面不再列它 → 11→10
-    expect(MODEL_TOOL_NAMES).toHaveLength(10);
+    // 2026-12-19：旧流程工具退役（6 件退出 MODEL_TOOL_NAMES）→ 10→4
+    expect(MODEL_TOOL_NAMES).toHaveLength(4);
   });
 });
