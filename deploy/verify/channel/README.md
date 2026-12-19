@@ -27,7 +27,7 @@ ATF 的试跑通道：一个独立 Node 进程里装起与 dev 相同的宿主�
 |---|---|
 | `--kernel real` | 桥对端与管线都切真内核；模型根指向 `/data/LLM_model`（只读引用）；实例根是运行根下的空目录 |
 | `--demo-replay <预演数据件路径>` | 把演示素材（400 个单据图片与标注、6 个配置回执）只读复制进通道的工作区；数据件是预演目录 fixtures 子目录下的 `host.json` |
-| `--seed-run <任务目录>` | 模型启动前，把已有任务目录（含 `run.json`）原样拷进通道的工作区，保留 `experiments/<批次>/<run_id>` 相对结构；拷失败即停。冒烟模式下自动追加一条 `atf_run_training` 的 `action=diagnose` 调用并断言回执 |
+| `--seed-run <任务目录>` | 模型启动前，把已有任务目录（含 `run.json`）拷进通道的工作区，保留 `experiments/<批次>/<run_id>` 相对结构；拷失败即停。拷后把不完整评估轮（四件套/回灌件缺、轮名 `<N>-<日期>`）按内核归档约定改名为 `_prev-*`（不参与选轮），让 `checkpoint_eval` 段走「生成服务件→出评估放行卡」；完整轮保留。冒烟模式下自动追加一条 `atf_run_training` 的 `action=diagnose` 调用并断言回执 |
 | `--legacy-tools hide` | 与十七步主题重叠的 6 个旧流程工具不注册，模型看不到（包一层宿主的工具注册函数，在宿主启动前做） |
 | `--legacy-tools block` | 这 6 个工具照常注册，调了就在执行前挡回并指到按段推进 |
 | `--expect-patched` | 机检当前代码含高危修复的三处标志，不含就停 |
@@ -91,7 +91,7 @@ deploy/verify/channel/run.sh --key-env <密钥环境文件路径> --model-mode r
 
 | 参数 | 必填 | 说明 |
 |---|---|---|
-| `--ledger <path>` | 是 | 放行账本位置。不指定拒绝启动（退出码 2）——不指定时 ATF 工具面会回退到真实账本位置 |
+| `--ledger <path>` | 是 | 放行账本位置（训练放行账本文件）。不指定拒绝启动（退出码 2）——不指定时会回退到真实账本位置。训练账本落该文件，评估账本取同目录 `eval-release.jsonl`（两本同根）；实例主目录 `<HOME>/.atf/approval-ledger/` 下以同名软链指向它们，`ATF_APPROVAL_LEDGER` 设为 HOME 推导位（`<HOME>/.atf/approval-ledger/training-release.jsonl`），写入方与检查器读同一本账 |
 | `--presets both\|training\|unattended` | 否 | 跑哪些预设，缺省 both |
 | `--task "<文本>"` | 否 | 用户消息。缺省＝预演旅程任务句（走到训练启动确认即停；脚本化模型不消费文本语义） |
 | `--model-mode smoke\|real` | 否 | 缺省 smoke（脚本化冒烟）。real＝真模型，须经 run.sh 注入密钥，否则退出码 2 |
@@ -166,8 +166,8 @@ ATF 预设声明里自己写的「tool-bash disabled」不足以让它对模型�
 
 ### 隔离与落盘（TC-C6/C7）
 
-- 启动先清进程环境里全部 `ATF_*`/`DSH_*`/`DEEPSEEK_*`/`OPENAI_*`/`ANTHROPIC_*` 变量（只删键不读值；`--kernel-dir` 缺省值取的 `ATF_KERNEL_SOURCE` 在这之前读走），再设回通道需要的九个（键名清单记入 journal，不记值）
-- DSH 家、ATF 运行根、执行 home、日志、放行账本目录、工作区、冒烟 run 目录、本地模型清单、演练假禁写根全部在运行根（`atf-channel-run-*`），跑完即清（`--keep-workspace` 指定的副本除外）；产物目录除外
+- 启动先清进程环境里全部 `ATF_*`/`DSH_*`/`DEEPSEEK_*`/`OPENAI_*`/`ANTHROPIC_*` 变量（只删键不读值；`--kernel-dir` 缺省值取的 `ATF_KERNEL_SOURCE` 在这之前读走），再设回通道需要的键（键名清单记入 journal）
+- DSH 家、ATF 运行根、执行 home、日志、工作区、冒烟 run 目录、本地模型清单、演练假禁写根全部在运行根（`atf-channel-run-*`），跑完即清（`--keep-workspace` 指定的副本除外）；产物目录除外；放行账本两本真实文件落 `--ledger` 同目录（训练＝`--ledger` 给定文件，评估＝同目录 `eval-release.jsonl`），运行根主目录下同名软链与 `ATF_APPROVAL_LEDGER` 指向它们
 - 禁写根（沿 `tests/fixtures/testIsolationGuard.ts` 表 + `/root/.dsh`）在进程启动时有界快照（路径+mtime，深度 6/条目 20 万封顶），退出前复检；有新增或变化即判违规并以非零退出
 - 不读任何 `.env`/凭据；smoke 模式不连真模型；`--kernel mock` 下桥接对端为 mock 替身
 

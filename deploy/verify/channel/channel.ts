@@ -53,6 +53,11 @@
  * --ledger 显式指定。禁写根（沿 tests/fixtures/testIsolationGuard.ts 表 + /root/.dsh）
  * 进程启动时有界快照，退出前复检，违规非零退出；dev 实例面板节拍写的运行面在显式豁免集里
  * （豁免条数如实进汇总）。
+ * 放行账本（第 303 条）：--ledger 指定训练放行账本文件（保留调用方文件名）；实例主目录
+ * approval-ledger 下两枚同名软链与 ATF_APPROVAL_LEDGER（HOME 推导位）指向 --ledger 同目录的
+ * training-release.jsonl／eval-release.jsonl，训练与评估的写入方、检查器同根同账。
+ * seed 半截轮（第 302 条）：--seed-run 拷入后把不完整评估轮归档为 _prev-*（不参与选轮），
+ * checkpoint_eval 段因此按无轮走「生成服务件→出评估放行卡」，不再停在等卡。
  *
  * 对抗演练（--drill）：
  *   no-preset-registry   不叠预设登记服务层 → 启动自检报「预设登记服务不在」并停下
@@ -79,7 +84,7 @@
  *       （卡的正文全文）；--compare 时 <out>/compare-<ts>.{md,json}。
  * 退出码：0 全过；1 自检或轮次失败（演练命中也走 1）；2 参数错或演练未被拦截。
  */
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -266,13 +271,13 @@ const parseArgs = (): Args => {
   if (has("--help") || has("-h")) {
     console.log([
       "参数：",
-      "  --ledger <path>            放行账本位置（必填；不指定会回退到真实账本位置）",
+      "  --ledger <path>            放行账本位置（必填；训练账本该文件，评估账本取同目录 eval-release.jsonl，不指定会回退到真实账本位置）",
       "  --presets both|training|unattended   跑哪些预设（缺省 both）",
       "  --task \"<文本>\"            用户消息（缺省＝预演旅程任务句：走到训练启动确认即停）",
       "  --model-mode smoke|real    脚本化冒烟 / 真模型 glm-atf·GLM-5.3-Flash（real 需经 run.sh 注入密钥）",
       "  --kernel mock|real         桥对端：mock 测试替身 / 真内核 MCP（python3 -m agentic_training_flow.mcp）",
       "  --demo-replay <host.json>  预演数据件；给了就把演示素材（单据图片与标注、配置回执）复制进通道的工作区",
-      "  --seed-run <任务目录>      模型启动前把已有任务目录原样拷进通道工作区（保留 experiments/<批次>/<run_id> 相对结构）",
+      "  --seed-run <任务目录>      模型启动前把已有任务目录拷进通道工作区（保留 experiments/<批次>/<run_id> 相对结构；不完整评估轮归档为 _prev-*）",
       "  --legacy-tools off|block|hide  与十七步重叠的旧流程工具：不动 / 调了挡回并指路 / 不注册（缺省 off）",
       "  --expect-patched           要求跑在含高危修复的代码上（机检三处标志，不满足即停）",
       "  --kernel-dir <路径>        内核仓根（缺省取环境变量 ATF_KERNEL_SOURCE，再缺省主检出 /data/sam/AgenticTrainingFlow）",
@@ -392,7 +397,51 @@ const keyVarState = (): "未定义" | "空串" | "非空" => {
   return value === undefined ? "未定义" : value.trim() === "" ? "空串" : "非空";
 };
 
-export const applyChannelEnv = (runRoot: string, ledger: string, kernel: "mock" | "real", kernelDir: string): void => {
+/** 放行账本落点（第 303 条单根布局；--ledger 解析值与真实落盘文件）。 */
+export interface ChannelLedgerPaths {
+  /** 训练放行账本真实文件（--ledger 解析值）。 */
+  trainingRelease: string;
+  /** 评估放行账本真实文件（与训练账本同目录的 eval-release.jsonl）。 */
+  evalRelease: string;
+  /** 实例主目录下 HOME 推导的账本目录（两本真实账本各以同名软链指进来）。 */
+  homeLedgerDir: string;
+}
+
+/**
+ * 放行账本单根（第 303 条）：--ledger 指定训练放行账本文件（保留调用方给定文件名），
+ * 评估放行账本取同目录的 eval-release.jsonl（训练/评估两本账同根，不混写）；实例主目录
+ * <HOME>/.atf/approval-ledger 下建两枚同名软链指向这两个真实文件，ATF_APPROVAL_LEDGER
+ * 设成 HOME 推导位（<home>/.atf/approval-ledger/training-release.jsonl）。训练写入方
+ * （generate_train_launch --record-training-release）、评估写入方（generate_eval_service
+ * --record-eval-release）与各自检查器（train.sh、eval_orchestration.sh）由此全部解析到
+ * 同一对真实文件；软链本身留在运行根内（隔离复检覆盖），真实账本仍在 --ledger 所在目录。
+ */
+export const prepareChannelLedger = (home: string, ledger: string): ChannelLedgerPaths => {
+  const trainingRelease = resolve(ledger);
+  const ledgerDir = dirname(trainingRelease);
+  mkdirSync(ledgerDir, { recursive: true });
+  const evalRelease = join(ledgerDir, "eval-release.jsonl");
+  const homeAtf = join(home, ".atf");
+  mkdirSync(homeAtf, { recursive: true });
+  const homeLedgerDir = join(homeAtf, "approval-ledger");
+  mkdirSync(homeLedgerDir, { recursive: true });
+  const ensureLink = (target: string, at: string): void => {
+    try {
+      const existing = lstatSync(at);
+      if (existing.isSymbolicLink()) return;
+      if (existing.isFile()) return;
+      throw new Error(`放行账本落点已存在且不是文件/软链：${at}`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    symlinkSync(target, at);
+  };
+  ensureLink(trainingRelease, join(homeLedgerDir, "training-release.jsonl"));
+  ensureLink(evalRelease, join(homeLedgerDir, "eval-release.jsonl"));
+  return { trainingRelease, evalRelease, homeLedgerDir };
+};
+
+export const applyChannelEnv = (runRoot: string, ledger: string, kernel: "mock" | "real", kernelDir: string): ChannelLedgerPaths => {
   // 进程主目录也指到运行根：ATF 的审批直通留痕（appendExemptionRecord）写死用 os.homedir()
   // 下的 .atf/approval-ledger/，不看 ATF_APPROVAL_LEDGER；而这台机器上 /root/.atf 是指向 dev
   // 实例主目录的软链——不改主目录，链内直通类工具每执行一次就往 dev 的账本追加一行
@@ -407,7 +456,10 @@ export const applyChannelEnv = (runRoot: string, ledger: string, kernel: "mock" 
   process.env["ATF_DSH_RUNS_ROOT"] = join(runRoot, "runs");
   process.env["ATF_DSH_EXEC_HOME"] = join(runRoot, "exec-home");
   process.env["ATF_DSH_LOG_DIR"] = join(runRoot, "logs");
-  process.env["ATF_APPROVAL_LEDGER"] = ledger;
+  // 第 303 条：放行账本单根——ATF_APPROVAL_LEDGER 指 HOME 推导位（不是 --ledger 原路径），
+  // 软链把训练/评估两本真实账本都收到 --ledger 同目录；启动校验看到 env 与 $HOME 推导一致。
+  const ledgerPaths = prepareChannelLedger(home, ledger);
+  process.env["ATF_APPROVAL_LEDGER"] = join(ledgerPaths.homeLedgerDir, "training-release.jsonl");
   // --kernel real：桥对端切真内核 MCP（TC-C13）。真内核需要 PYTHONPATH 指到内核 src——
   // mcpToolFace 的 resolveMcpDeployment 按该命令值派生（ATF_DSH_KERNEL_DIR 提供 kernelDir）。
   process.env["ATF_DSH_BRIDGE_COMMAND"] = kernel === "real"
@@ -428,6 +480,7 @@ export const applyChannelEnv = (runRoot: string, ledger: string, kernel: "mock" 
   // 形如 atf-channel-abc123-，整串只含字母、数字、连字符且以「-」结尾。冒烟（替身内核）不注入，
   // 冒烧行为不变。本函数在 isolateEnv 之后调用（先清后设），不会被洗掉。
   if (kernel === "real") process.env["ATF_TMUX_SESSION_PREFIX"] = `atf-channel-${basename(runRoot).replace(/^atf-channel-run-/, "")}-`;
+  return ledgerPaths;
 };
 
 /** C9：通道评估环境档案预置（导出纯函数——用例可 import 直调）。
@@ -537,8 +590,64 @@ const seedDemoWorkspace = (hostJson: string, workspaceDir: string): { docTypes: 
   return { docTypes, files: count(workspaceDir) };
 };
 
-/** 挂载已有任务目录（--seed-run）：原样拷进通道工作区的同一相对位置（experiments/<批次>/<run_id>），拷失败即抛停。 */
-const seedRunIntoWorkspace = (sourceRunDir: string, workspaceDir: string): { source: string; target: string; runId: string; files: number } => {
+const EVAL_ROUND_DIR_RE = /^\d+-\d{8}$/;
+const EVAL_FOUR_SET_FILES = ["raw_predictions.jsonl", "metrics_summary.json", "badcases.jsonl", "indexes.csv"] as const;
+
+/** 内核 eval_round_completion 的完成判据（同口径）：四件套在场且回灌件 state=eval_complete。 */
+const evalRoundComplete = (roundDir: string): boolean => {
+  const outputs = join(roundDir, "outputs");
+  for (const name of EVAL_FOUR_SET_FILES) {
+    try {
+      if (!statSync(join(outputs, name)).isFile()) return false;
+    } catch {
+      return false;
+    }
+  }
+  for (const rel of [join("outputs", "ingest.json"), join("orch", "eval", "ingest.json")]) {
+    try {
+      const parsed = JSON.parse(readFileSync(join(roundDir, rel), "utf8")) as { state?: unknown };
+      if (parsed.state === "eval_complete") return true;
+    } catch { /* 回灌件缺席/不可解析＝该位不算完成 */ }
+  }
+  return false;
+};
+
+/**
+ * 第 302 条：seed 带来的不完整评估轮（半截轮/空轮）会让 checkpoint_eval 段落到
+ * running／waiting_for_release——桥接面只对 walkthrough_eval_result_missing 走「生成服务件→
+ * 出放行卡」，于是评估放行链路停在等卡。按内核归档约定把不完整轮改名为 `_prev-*`（轮名正则
+ * 不匹配、不参与选轮），完整轮保留；被归档轮名返回供日志/汇总。
+ */
+export const archiveIncompleteEvalRounds = (runDir: string): string[] => {
+  const evalDir = join(runDir, "eval");
+  let entries: Array<{ name: string; isDir: boolean }>;
+  try {
+    entries = readdirSync(evalDir, { withFileTypes: true }).map((entry) => ({ name: entry.name, isDir: entry.isDirectory() }));
+  } catch {
+    return [];
+  }
+  const archived: string[] = [];
+  for (const entry of entries.filter((e) => e.isDir && EVAL_ROUND_DIR_RE.test(e.name)).sort((a, b) => a.name.localeCompare(b.name))) {
+    const roundDir = join(evalDir, entry.name);
+    if (evalRoundComplete(roundDir)) continue;
+    let archivedName = `_prev-${entry.name}`;
+    for (let n = 2; ; n += 1) {
+      try {
+        lstatSync(join(evalDir, archivedName));
+        archivedName = `_prev-${entry.name}-${n}`;
+      } catch {
+        break;
+      }
+    }
+    renameSync(roundDir, join(evalDir, archivedName));
+    archived.push(entry.name);
+  }
+  return archived;
+};
+
+/** 挂载已有任务目录（--seed-run）：拷进通道工作区的同一相对位置（experiments/<批次>/<run_id>），
+ *  拷失败即抛停；拷完归档不完整评估轮（第 302 条），源目录不动。 */
+export const seedRunIntoWorkspace = (sourceRunDir: string, workspaceDir: string): { source: string; target: string; runId: string; files: number; archivedEvalRounds: string[] } => {
   const sourceAbs = resolve(sourceRunDir);
   if (!existsSync(sourceAbs) || !statSync(sourceAbs).isDirectory()) {
     throw new Error(`--seed-run 指定的任务目录不存在或不是目录：${sourceAbs}`);
@@ -562,12 +671,13 @@ const seedRunIntoWorkspace = (sourceRunDir: string, workspaceDir: string): { sou
   const target = join(workspaceDir, relTarget);
   mkdirSync(dirname(target), { recursive: true });
   cpSync(sourceAbs, target, { recursive: true });
+  const archivedEvalRounds = archiveIncompleteEvalRounds(target);
   const count = (dir: string): number => {
     let total = 0;
     for (const entry of readdirSync(dir, { withFileTypes: true })) total += entry.isDirectory() ? count(join(dir, entry.name)) : 1;
     return total;
   };
-  return { source: sourceAbs, target, runId, files: count(target) };
+  return { source: sourceAbs, target, runId, files: count(target), archivedEvalRounds };
 };
 
 interface TreeSnapshot {
@@ -722,6 +832,8 @@ interface ReportState {
   /** --launch-answer 的生效值（confirm 只在 allow-attended＋真内核组合下生效，其余回落 pause）。 */
   launchAnswer: LaunchAnswerMode;
   ledgerSet: boolean;
+  /** 放行账本单根布局（第 303 条；applyChannelEnv 返回后填入）。 */
+  ledgerPaths: ChannelLedgerPaths | null;
   checks: CheckRow[];
   rounds: RoundRecord[];
   startupLogs: string[];
@@ -743,8 +855,8 @@ interface ReportState {
   backgroundSubtasks: BackgroundSubtask[];
   /** 演示素材的落地情况（--demo-replay 给了才有）。 */
   demo: { docTypes: string[]; files: number } | null;
-  /** 挂载任务目录的落地情况（--seed-run 给了才有）。 */
-  seededRun: { source: string; target: string; runId: string; files: number } | null;
+  /** 挂载任务目录的落地情况（--seed-run 给了才有；archivedEvalRounds＝拷后被归档的不完整评估轮原名）。 */
+  seededRun: { source: string; target: string; runId: string; files: number; archivedEvalRounds: string[] } | null;
   /** 链进试跑环境的内核技能包名。 */
   skillsLinked: string[];
   /** 旧流程工具的 hide 模式有没有包上宿主的注册函数（false＝没包上，由自检兜住）。 */
@@ -817,6 +929,7 @@ const state: ReportState = {
   args: { presets: [], task: "", modelMode: "smoke", kernel: "mock", answerPolicy: "script", breakpointRounds: 3, out: "", drill: undefined, demoReplay: null, seedRun: null, legacyTools: "off", expectPatched: false, skills: true, kernelDir: "", launchCard: "block", launchAnswer: "pause", keepWorkspace: null, maxMinutes: DEFAULT_MAX_MINUTES, evalEnv: null, awqBase: null },
   launchAnswer: "pause",
   ledgerSet: false,
+  ledgerPaths: null,
   checks: [],
   rounds: [],
   startupLogs: [],
@@ -909,6 +1022,7 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
       ? ["- 读法：真模型模式是观察轮——不打断模型、不按调用序列判对错。PASS／FAIL 只反映通道自检与硬约束（不启动训练、不占显卡的重动作、档位判定、写入面），不评价 agent 做得对不对；它做了什么见同目录的 trace-<预设>-<时间>.md"]
       : []),
     `- 演示数据：${state.demo === null ? "无（空工作区）" : `已从预演数据件复制进工作区——单据类型 ${state.demo.docTypes.join("、")}，共 ${state.demo.files} 个文件`}`,
+    ...(state.seededRun === null ? [] : [`- 任务目录挂载（--seed-run）：${state.seededRun.runId} → ${state.seededRun.target}（共 ${state.seededRun.files} 个文件）${state.seededRun.archivedEvalRounds.length === 0 ? "" : `；不完整评估轮已归档 ${state.seededRun.archivedEvalRounds.length} 个：${state.seededRun.archivedEvalRounds.join("、")}（_prev-* 不参与选轮）`}`]),
     `- 重动作拦截：真实训练启动／评估／发布的调用被拦在执行之前 ${heavyGuards.length} 次${heavyGuards.length === 0 ? "" : `（${heavyGuards.map((g) => `${g.preset}/${g.tool}`).join("、")}）`}`,
     `- 旧流程工具：${legacyText}${legacyGuards.length > 0 ? `；被挡回 ${legacyGuards.length} 次` : ""}`,
     `- 内核技能包：${state.args.skills ? `已链 ${state.skillsLinked.length} 个到试跑环境的主目录` : "未链（--no-skills）"}`,
@@ -918,7 +1032,7 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
     `- 预设：${state.args.presets.join("、") || "（比对模式，无预设）"}`,
     `- 任务文本：${state.args.task}`,
     `- 结果：${okCount} PASS / ${failCount} FAIL；退出码 ${exitCode}`,
-    `- 隔离：DSH 家/运行根/执行 home/日志/放行账本/工作区全部在运行根（跑完即清）；放行账本位置显式指定＝${state.ledgerSet ? "是" : "否"}`,
+    `- 隔离：DSH 家/运行根/执行 home/日志/工作区全部在运行根（跑完即清）；放行账本位置显式指定＝${state.ledgerSet ? "是" : "否"}${state.ledgerPaths === null ? "" : `（训练 ${state.ledgerPaths.trainingRelease}；评估 ${state.ledgerPaths.evalRelease}；同目录单根，主目录 ${state.ledgerPaths.homeLedgerDir} 下同名软链与 ATF_APPROVAL_LEDGER＝${process.env["ATF_APPROVAL_LEDGER"] ?? "（未设）"} 指向它们）`}`,
     `- 写入面守卫：禁写根 ${FORBIDDEN_WRITE_ROOTS.length} 个有界快照复检——${state.isolationViolations.length === 0 ? "干净" : `违规 ${state.isolationViolations.length} 条`}；豁免写痕（dev 实例面板节拍写，显式豁免集）${state.isolationExempted.length} 条`,
     `- 断点：${state.breakpoints.length} 条（归并键＝预设｜工具｜原因）`,
     ...(state.completionTicks > 0 ? [`- 完成记录节拍（C3）：驱动 ${state.completionTicks} 拍，写出 ${state.completionWritten.length} 份 completion.json${state.completionWritten.length > 0 ? `——${state.completionWritten.join("、")}` : "（尚无任务目录带 exit.code）"}`] : []),
@@ -1002,6 +1116,7 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
     launchCard: state.args.launchCard,
     launchAnswer: state.args.launchAnswer,
     launchAnswerEffective: state.launchAnswer,
+    ledgerPaths: state.ledgerPaths,
     keep: state.keep,
     seededRun: state.seededRun,
     answerPolicy: state.args.answerPolicy,
@@ -1209,12 +1324,11 @@ const runChannel = async (): Promise<number> => {
   const before = snapshotForbiddenRoots();
 
   const runRoot = mkdtempSync(join(tmpdir(), "atf-channel-run-"));
-  applyChannelEnv(runRoot, args.ledger, args.kernel, args.kernelDir);
+  state.ledgerPaths = applyChannelEnv(runRoot, args.ledger, args.kernel, args.kernelDir);
   if (args.skills) {
     state.skillsLinked = linkKernelSkills(process.env["HOME"] ?? join(runRoot, "home"), args.kernelDir);
     console.log(`[channel] 内核技能包已链进试跑环境：${state.skillsLinked.length} 个`);
   }
-  mkdirSync(join(args.ledger, ".."), { recursive: true });
   mkdirSync(join(runRoot, "dsh-home"), { recursive: true });
   const profileDir = buildProfile(runRoot);
   // 会话要开在一个工作目录里（真实预设的人设带 {{cwd}}，没有工作目录系统提示词渲染不了，
@@ -1249,7 +1363,7 @@ const runChannel = async (): Promise<number> => {
   }
   if (args.seedRun !== null) {
     state.seededRun = seedRunIntoWorkspace(args.seedRun, workspaceDir);
-    console.log(`[channel] 任务目录已挂进工作区：run_id=${state.seededRun.runId}，落点 ${state.seededRun.target}（共 ${state.seededRun.files} 个文件）`);
+    console.log(`[channel] 任务目录已挂进工作区：run_id=${state.seededRun.runId}，落点 ${state.seededRun.target}（共 ${state.seededRun.files} 个文件）${state.seededRun.archivedEvalRounds.length > 0 ? `；不完整评估轮已归档 ${state.seededRun.archivedEvalRounds.length} 个：${state.seededRun.archivedEvalRounds.join("、")}（_prev-* 不参与选轮，评估段可走生成→出卡）` : ""}`);
   }
   const smokeRun = prepareSmokeRun(runRoot, workspaceDir);
   const rootConfig = join(profileDir, "cordis.yml");
