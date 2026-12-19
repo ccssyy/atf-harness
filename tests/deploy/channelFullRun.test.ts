@@ -22,6 +22,7 @@ import {
   parseMaxMinutesArg,
   scanBackgroundSubtaskEvents,
   seedEvalEnvProfile,
+  seedRunIntoWorkspace,
   subtaskStopCheckOf,
   trainingProcessSelfCheck,
   type BackgroundSubtask,
@@ -428,5 +429,93 @@ describe("C9/F6——通道评估环境档案预置（seedEvalEnvProfile 纯函�
     expect(seedEvalEnvProfile(runRoot, null, "/data/awq")).toBeNull();
     expect(seedEvalEnvProfile(runRoot, null, null)).toBeNull();
     expect(existsSync(join(runRoot, ".atf", "env-profiles"))).toBe(false);
+  });
+});
+
+describe("304 --seed-run 随拷 workspace 层段产物（登记链与体检报告）", () => {
+  /** 摆一份带 workspace 层段产物的源现场：run 目录 + datasets/splits/data/publish；另放
+   *  不入随拷范围的 batch/、scratch/ 与另一个 run。 */
+  const makeScene = (root: string): { ws: string; runDir: string } => {
+    const ws = join(root, "workspace-src");
+    const runDir = join(ws, "experiments", "20261217-adhoc", "bl-qc-01");
+    mkdirSync(join(runDir, "training"), { recursive: true });
+    writeFileSync(join(runDir, "run.json"), JSON.stringify({ run_id: "bl-qc-01", experiment_id: "20261217-adhoc" }), "utf8");
+    writeFileSync(join(runDir, "training", "completion.json"), "{}\n", "utf8");
+    const datasetDir = join(ws, "datasets", "walkthrough-bl@133529a46313");
+    mkdirSync(datasetDir, { recursive: true });
+    writeFileSync(join(datasetDir, "registration.json"), "{\"dataset_id\":\"walkthrough-bl\"}\n", "utf8");
+    writeFileSync(join(datasetDir, "label-qc-report.json"), "{\"pending\":1}\n", "utf8");
+    mkdirSync(join(ws, "splits", "walkthrough-bl"), { recursive: true });
+    writeFileSync(join(ws, "splits", "walkthrough-bl", "split_manifest.json"), "{}\n", "utf8");
+    mkdirSync(join(ws, "data", "blocks"), { recursive: true });
+    writeFileSync(join(ws, "data", "blocks", "blocks_inventory.json"), "[]\n", "utf8");
+    writeFileSync(join(ws, "data", "annotation-inventory.json"), "{}\n", "utf8");
+    mkdirSync(join(ws, "publish", "contracts", "bl"), { recursive: true });
+    writeFileSync(join(ws, "publish", "contracts", "bl", "contract-candidate.json"), "{}\n", "utf8");
+    mkdirSync(join(ws, "batch", "bl"), { recursive: true });
+    writeFileSync(join(ws, "batch", "bl", "a.jpg"), "jpg", "utf8");
+    mkdirSync(join(ws, "scratch"), { recursive: true });
+    writeFileSync(join(ws, "scratch", "field-config-bl.json"), "{}\n", "utf8");
+    const otherRun = join(ws, "experiments", "20261217-adhoc", "other-run");
+    mkdirSync(otherRun, { recursive: true });
+    writeFileSync(join(otherRun, "run.json"), JSON.stringify({ run_id: "other-run" }), "utf8");
+    return { ws, runDir };
+  };
+
+  it("随拷 datasets/（registration 与体检报告）、splits/、data/、publish/；不拷其它 run 与 batch/scratch 素材", () => {
+    const root = scratch();
+    const { ws, runDir } = makeScene(root);
+    const targetWs = join(root, "workspace-channel");
+    mkdirSync(targetWs);
+    const seeded = seedRunIntoWorkspace(runDir, targetWs);
+    expect(seeded.runId).toBe("bl-qc-01");
+    expect(seeded.workspaceRoot).toBe(ws);
+    expect(seeded.files).toBe(2);
+    expect(seeded.layers).toEqual([
+      { dir: "datasets", files: 2 },
+      { dir: "splits", files: 1 },
+      { dir: "data", files: 2 },
+      { dir: "publish", files: 1 },
+    ]);
+    // 任务目录仍按 experiments/<批次>/<run_id> 落盘
+    expect(existsSync(join(targetWs, "experiments", "20261217-adhoc", "bl-qc-01", "run.json"))).toBe(true);
+    // 续跑现场带登记链与体检报告
+    expect(readFileSync(join(targetWs, "datasets", "walkthrough-bl@133529a46313", "registration.json"), "utf8")).toBe("{\"dataset_id\":\"walkthrough-bl\"}\n");
+    expect(readFileSync(join(targetWs, "datasets", "walkthrough-bl@133529a46313", "label-qc-report.json"), "utf8")).toBe("{\"pending\":1}\n");
+    expect(existsSync(join(targetWs, "splits", "walkthrough-bl", "split_manifest.json"))).toBe(true);
+    expect(existsSync(join(targetWs, "data", "annotation-inventory.json"))).toBe(true);
+    expect(existsSync(join(targetWs, "publish", "contracts", "bl", "contract-candidate.json"))).toBe(true);
+    // 不扩范围：不拷其它 run，也不碰素材目录
+    expect(existsSync(join(targetWs, "experiments", "20261217-adhoc", "other-run"))).toBe(false);
+    expect(existsSync(join(targetWs, "batch"))).toBe(false);
+    expect(existsSync(join(targetWs, "scratch"))).toBe(false);
+  });
+
+  it("源任务目录不在 <workspace>/experiments/ 下：仍挂任务目录到 experiments/seeded/<run_id>，如实记无层可随拷", () => {
+    const root = scratch();
+    const looseRun = join(root, "copy-of-run");
+    mkdirSync(looseRun, { recursive: true });
+    writeFileSync(join(looseRun, "run.json"), JSON.stringify({ run_id: "loose-01" }), "utf8");
+    const targetWs = join(root, "ws");
+    mkdirSync(targetWs);
+    const seeded = seedRunIntoWorkspace(looseRun, targetWs);
+    expect(seeded.workspaceRoot).toBeNull();
+    expect(seeded.layers).toEqual([]);
+    expect(seeded.target).toBe(join(targetWs, "experiments", "seeded", "loose-01"));
+    expect(existsSync(join(seeded.target, "run.json"))).toBe(true);
+  });
+
+  it("缺目录、缺 run.json、坏 JSON 仍抛错（原 fail-closed 契约不变）", () => {
+    const root = scratch();
+    const targetWs = join(root, "ws");
+    mkdirSync(targetWs);
+    expect(() => seedRunIntoWorkspace(join(root, "absent"), targetWs)).toThrowError(/不存在或不是目录/);
+    const noJson = join(root, "no-json");
+    mkdirSync(noJson);
+    expect(() => seedRunIntoWorkspace(noJson, targetWs)).toThrowError(/缺 run\.json/);
+    const badJson = join(root, "bad-json");
+    mkdirSync(badJson);
+    writeFileSync(join(badJson, "run.json"), "{not json", "utf8");
+    expect(() => seedRunIntoWorkspace(badJson, targetWs)).toThrowError(/不可解析/);
   });
 });

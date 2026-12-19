@@ -277,7 +277,8 @@ const parseArgs = (): Args => {
       "  --model-mode smoke|real    脚本化冒烟 / 真模型 glm-atf·GLM-5.3-Flash（real 需经 run.sh 注入密钥）",
       "  --kernel mock|real         桥对端：mock 测试替身 / 真内核 MCP（python3 -m agentic_training_flow.mcp）",
       "  --demo-replay <host.json>  预演数据件；给了就把演示素材（单据图片与标注、配置回执）复制进通道的工作区",
-      "  --seed-run <任务目录>      模型启动前把已有任务目录拷进通道工作区（保留 experiments/<批次>/<run_id> 相对结构；不完整评估轮归档为 _prev-*）",
+      "  --seed-run <任务目录>      模型启动前把已有任务目录拷进通道工作区（保留 experiments/<批次>/<run_id> 相对结构；不完整评估轮归档为 _prev-*），",
+      "                             并把源 workspace 顶层的段产物目录（datasets/splits/data/publish）随拷（登记链与体检报告）",
       "  --legacy-tools off|block|hide  与十七步重叠的旧流程工具：不动 / 调了挡回并指路 / 不注册（缺省 off）",
       "  --expect-patched           要求跑在含高危修复的代码上（机检三处标志，不满足即停）",
       "  --kernel-dir <路径>        内核仓根（缺省取环境变量 ATF_KERNEL_SOURCE，再缺省主检出 /data/sam/AgenticTrainingFlow）",
@@ -645,9 +646,41 @@ export const archiveIncompleteEvalRounds = (runDir: string): string[] => {
   return archived;
 };
 
+/** --seed-run 随任务目录一起拷的 workspace 层段产物目录（都在 run 目录外的 workspace 顶层）：
+ *  datasets/（registration 与体检报告等登记链、段产物）、splits/（切分归档）、data/（接入与盘点）、
+ * publish/（合同候选验证与发布）。batch/ 与 scratch/ 素材由调用方或 --demo-replay 提供，不随拷；
+ * experiments/ 下只拷指定的那一个任务目录（不带别的 run）。 */
+export const SEED_WORKSPACE_LAYER_DIRS = ["datasets", "splits", "data", "publish"] as const;
+
+/** 随拷的某一层 workspace 段产物。 */
+export interface SeededWorkspaceLayer {
+  /** workspace 顶层目录名。 */
+  dir: string;
+  /** 拷入该层的文件数。 */
+  files: number;
+}
+
+/** --seed-run 的落地情况（journal 与汇总共用）。 */
+export interface SeededRunInfo {
+  /** 源任务目录绝对路径。 */
+  source: string;
+  /** 通道工作区里的落点。 */
+  target: string;
+  /** run.json 或目录名给出的 run_id。 */
+  runId: string;
+  /** 任务目录本身的文件数。 */
+  files: number;
+  /** 拷后被归档的不完整评估轮原名（第 302 条）。 */
+  archivedEvalRounds: string[];
+  /** 从源路径推导出的源 workspace 根（源不在 <ws>/experiments/... 下＝null，无层可随拷）。 */
+  workspaceRoot: string | null;
+  /** 随拷的 workspace 层段产物（源现场在场才有）。 */
+  layers: SeededWorkspaceLayer[];
+}
+
 /** 挂载已有任务目录（--seed-run）：拷进通道工作区的同一相对位置（experiments/<批次>/<run_id>），
- *  拷失败即抛停；拷完归档不完整评估轮（第 302 条），源目录不动。 */
-export const seedRunIntoWorkspace = (sourceRunDir: string, workspaceDir: string): { source: string; target: string; runId: string; files: number; archivedEvalRounds: string[] } => {
+ *  同时把源 workspace 顶层的段产物目录随拷过去；拷完归档不完整评估轮。源目录不动。 */
+export const seedRunIntoWorkspace = (sourceRunDir: string, workspaceDir: string): SeededRunInfo => {
   const sourceAbs = resolve(sourceRunDir);
   if (!existsSync(sourceAbs) || !statSync(sourceAbs).isDirectory()) {
     throw new Error(`--seed-run 指定的任务目录不存在或不是目录：${sourceAbs}`);
@@ -677,7 +710,18 @@ export const seedRunIntoWorkspace = (sourceRunDir: string, workspaceDir: string)
     for (const entry of readdirSync(dir, { withFileTypes: true })) total += entry.isDirectory() ? count(join(dir, entry.name)) : 1;
     return total;
   };
-  return { source: sourceAbs, target, runId, files: count(target), archivedEvalRounds };
+  const workspaceRoot = expIdx >= 0 ? join(sep, ...segments.slice(0, expIdx)) : null;
+  const layers: SeededWorkspaceLayer[] = [];
+  if (workspaceRoot !== null) {
+    for (const dir of SEED_WORKSPACE_LAYER_DIRS) {
+      const sourceLayer = join(workspaceRoot, dir);
+      if (!existsSync(sourceLayer) || !statSync(sourceLayer).isDirectory()) continue;
+      const targetLayer = join(workspaceDir, dir);
+      cpSync(sourceLayer, targetLayer, { recursive: true });
+      layers.push({ dir, files: count(targetLayer) });
+    }
+  }
+  return { source: sourceAbs, target, runId, files: count(target), archivedEvalRounds, workspaceRoot, layers };
 };
 
 interface TreeSnapshot {
@@ -855,8 +899,8 @@ interface ReportState {
   backgroundSubtasks: BackgroundSubtask[];
   /** 演示素材的落地情况（--demo-replay 给了才有）。 */
   demo: { docTypes: string[]; files: number } | null;
-  /** 挂载任务目录的落地情况（--seed-run 给了才有；archivedEvalRounds＝拷后被归档的不完整评估轮原名）。 */
-  seededRun: { source: string; target: string; runId: string; files: number; archivedEvalRounds: string[] } | null;
+  /** 挂载任务目录的落地情况（--seed-run 给了才有；含归档的不完整评估轮与随拷 workspace 层）。 */
+  seededRun: SeededRunInfo | null;
   /** 链进试跑环境的内核技能包名。 */
   skillsLinked: string[];
   /** 旧流程工具的 hide 模式有没有包上宿主的注册函数（false＝没包上，由自检兜住）。 */
@@ -1022,7 +1066,7 @@ const writeReport = (out: string, ts: string, exitCode: number, extraTitle?: str
       ? ["- 读法：真模型模式是观察轮——不打断模型、不按调用序列判对错。PASS／FAIL 只反映通道自检与硬约束（不启动训练、不占显卡的重动作、档位判定、写入面），不评价 agent 做得对不对；它做了什么见同目录的 trace-<预设>-<时间>.md"]
       : []),
     `- 演示数据：${state.demo === null ? "无（空工作区）" : `已从预演数据件复制进工作区——单据类型 ${state.demo.docTypes.join("、")}，共 ${state.demo.files} 个文件`}`,
-    ...(state.seededRun === null ? [] : [`- 任务目录挂载（--seed-run）：${state.seededRun.runId} → ${state.seededRun.target}（共 ${state.seededRun.files} 个文件）${state.seededRun.archivedEvalRounds.length === 0 ? "" : `；不完整评估轮已归档 ${state.seededRun.archivedEvalRounds.length} 个：${state.seededRun.archivedEvalRounds.join("、")}（_prev-* 不参与选轮）`}`]),
+    ...(state.seededRun === null ? [] : [`- 任务目录挂载（--seed-run）：${state.seededRun.runId} → ${state.seededRun.target}（任务目录 ${state.seededRun.files} 个文件）${state.seededRun.archivedEvalRounds.length === 0 ? "" : `；不完整评估轮已归档 ${state.seededRun.archivedEvalRounds.length} 个：${state.seededRun.archivedEvalRounds.join("、")}（_prev-* 不参与选轮）`}${state.seededRun.layers.length === 0 ? (state.seededRun.workspaceRoot === null ? "；无 workspace 层可随拷（源路径不在 <workspace>/experiments/ 下）" : "；无 workspace 层可随拷（源顶层没有 datasets/splits/data/publish）") : `；workspace 层产物随拷：${state.seededRun.layers.map((layer) => `${layer.dir}(${layer.files})`).join("、")}`}`]),
     `- 重动作拦截：真实训练启动／评估／发布的调用被拦在执行之前 ${heavyGuards.length} 次${heavyGuards.length === 0 ? "" : `（${heavyGuards.map((g) => `${g.preset}/${g.tool}`).join("、")}）`}`,
     `- 旧流程工具：${legacyText}${legacyGuards.length > 0 ? `；被挡回 ${legacyGuards.length} 次` : ""}`,
     `- 内核技能包：${state.args.skills ? `已链 ${state.skillsLinked.length} 个到试跑环境的主目录` : "未链（--no-skills）"}`,
@@ -1363,7 +1407,10 @@ const runChannel = async (): Promise<number> => {
   }
   if (args.seedRun !== null) {
     state.seededRun = seedRunIntoWorkspace(args.seedRun, workspaceDir);
-    console.log(`[channel] 任务目录已挂进工作区：run_id=${state.seededRun.runId}，落点 ${state.seededRun.target}（共 ${state.seededRun.files} 个文件）${state.seededRun.archivedEvalRounds.length > 0 ? `；不完整评估轮已归档 ${state.seededRun.archivedEvalRounds.length} 个：${state.seededRun.archivedEvalRounds.join("、")}（_prev-* 不参与选轮，评估段可走生成→出卡）` : ""}`);
+    const layerText = state.seededRun.layers.length === 0
+      ? (state.seededRun.workspaceRoot === null ? "源路径不在 <workspace>/experiments/ 下——无 workspace 层可随拷" : "源 workspace 顶层没有 datasets/splits/data/publish")
+      : `workspace 层产物随拷：${state.seededRun.layers.map((layer) => `${layer.dir}(${layer.files})`).join("、")}`;
+    console.log(`[channel] 任务目录已挂进工作区：run_id=${state.seededRun.runId}，落点 ${state.seededRun.target}（任务目录 ${state.seededRun.files} 个文件；${layerText}）${state.seededRun.archivedEvalRounds.length > 0 ? `；不完整评估轮已归档 ${state.seededRun.archivedEvalRounds.length} 个：${state.seededRun.archivedEvalRounds.join("、")}（_prev-* 不参与选轮，评估段可走生成→出卡）` : ""}`);
   }
   const smokeRun = prepareSmokeRun(runRoot, workspaceDir);
   const rootConfig = join(profileDir, "cordis.yml");

@@ -27,7 +27,7 @@ ATF 的试跑通道：一个独立 Node 进程里装起与 dev 相同的宿主�
 |---|---|
 | `--kernel real` | 桥对端与管线都切真内核；模型根指向 `/data/LLM_model`（只读引用）；实例根是运行根下的空目录 |
 | `--demo-replay <预演数据件路径>` | 把演示素材（400 个单据图片与标注、6 个配置回执）只读复制进通道的工作区；数据件是预演目录 fixtures 子目录下的 `host.json` |
-| `--seed-run <任务目录>` | 模型启动前，把已有任务目录（含 `run.json`）拷进通道的工作区，保留 `experiments/<批次>/<run_id>` 相对结构；拷失败即停。拷后把不完整评估轮（四件套/回灌件缺、轮名 `<N>-<日期>`）按内核归档约定改名为 `_prev-*`（不参与选轮），让 `checkpoint_eval` 段走「生成服务件→出评估放行卡」；完整轮保留。冒烟模式下自动追加一条 `atf_run_training` 的 `action=diagnose` 调用并断言回执 |
+| `--seed-run <任务目录>` | 模型启动前，把已有任务目录（含 `run.json`）拷进通道的工作区，保留 `experiments/<批次>/<run_id>` 相对结构；同时把源 workspace 顶层的段产物目录 `datasets/`（登记链 `registration.json` 与体检报告等）、`splits/`、`data/`、`publish/` 随拷过去（`experiments/` 下只拷该任务目录，`batch/`、`scratch/` 素材仍由 `--demo-replay` 或调用方提供）；源路径不在 `<workspace>/experiments/` 下时只拷任务目录并在日志／汇总如实记「无 workspace 层可随拷」。拷后把不完整评估轮（四件套/回灌件缺、轮名 `<N>-<日期>`）按内核归档约定改名为 `_prev-*`（不参与选轮），让 `checkpoint_eval` 段走「生成服务件→出评估放行卡」；完整轮保留。拷失败即停。冒烟模式下自动追加一条 `atf_run_training` 的 `action=diagnose` 调用并断言回执 |
 | `--legacy-tools hide` | 与十七步主题重叠的 6 个旧流程工具不注册，模型看不到（包一层宿主的工具注册函数，在宿主启动前做） |
 | `--legacy-tools block` | 这 6 个工具照常注册，调了就在执行前挡回并指到按段推进 |
 | `--expect-patched` | 机检当前代码含高危修复的三处标志，不含就停 |
